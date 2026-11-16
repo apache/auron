@@ -43,7 +43,7 @@ use crate::{
     joins::{
         JoinParams,
         bhj::{
-            ProbeSide, filter_cols,
+            ProbeSide, filter_cols, filter_rows_indexed,
             semi_join::{
                 ProbeSide::{L, R},
                 SemiMode::{Anti, Existence, Semi},
@@ -163,15 +163,28 @@ impl<const P: i32> SemiJoiner<P> {
         let Some(filter) = &self.join_params.residual_filter else {
             return Ok(());
         };
-        let (cols, _) = filter_cols(
+        let matched = match filter_rows_indexed(
             filter,
             get_joiner(P).probe_side,
             probed_batch,
             &self.map,
             probe_indices,
             build_indices,
-        )?;
-        for i in filter.apply_rows(cols, probe_indices.len())? {
+        )? {
+            Some(matched) => matched,
+            None => {
+                let (cols, _) = filter_cols(
+                    filter,
+                    get_joiner(P).probe_side,
+                    probed_batch,
+                    &self.map,
+                    probe_indices,
+                    build_indices,
+                )?;
+                filter.apply_rows(cols, probe_indices.len())?
+            }
+        };
+        for i in matched {
             if get_joiner(P).probe_is_join_side {
                 probed_joined.set(probe_indices[i as usize] as usize, true);
             } else {
