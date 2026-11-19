@@ -36,8 +36,12 @@ object ArrowWriter {
   def create(root: VectorSchemaRoot): ArrowWriter = {
     // default initial capacity is too large, which leads to possible OOM
     // use smaller initial capacity
+    create(root, 16)
+  }
+
+  def create(root: VectorSchemaRoot, initialCapacity: Int): ArrowWriter = {
     val children = root.getFieldVectors.asScala.map { vector =>
-      vector.setInitialCapacity(16)
+      vector.setInitialCapacity(initialCapacity)
       vector.allocateNew()
       createFieldWriter(vector)
     }
