@@ -46,6 +46,7 @@ use crate::{
         AggExecMode, AggExpr, GroupingExpr,
         agg::IdxSelection,
         agg_ctx::AggContext,
+        agg_hash_map::AggKeySlice,
         agg_table::{AggTable, OwnedKey},
         spark_udaf_wrapper::SparkUDAFWrapper,
     },
@@ -364,7 +365,7 @@ fn execute_agg_sorted(
             macro_rules! flush_staging {
                 () => {{
                     let batch = agg_ctx.convert_records_to_batch(
-                        &staging_keys,
+                        AggKeySlice::Rows(&staging_keys),
                         &mut staging_acc_table,
                         IdxSelection::Range(0, staging_keys.len()),
                     )?;
