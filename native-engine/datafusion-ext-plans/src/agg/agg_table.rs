@@ -78,6 +78,7 @@ pub struct AggTable {
 impl AggTable {
     pub fn try_new(agg_ctx: Arc<AggContext>, exec_ctx: Arc<ExecutionContext>) -> Result<Self> {
         let hashing_time = exec_ctx.register_timer_metric("hashing_time");
+        let aggregating_time = exec_ctx.register_timer_metric("aggregating_time");
         let merging_time = exec_ctx.register_timer_metric("merging_time");
         let output_time = exec_ctx.register_timer_metric("output_time");
         Ok(Self {
@@ -88,6 +89,7 @@ impl AggTable {
                 exec_ctx.clone(),
                 true,
                 hashing_time.clone(),
+                aggregating_time.clone(),
                 merging_time.clone(),
             )?),
             spills: Mutex::default(),
@@ -388,6 +390,7 @@ pub struct InMemTable {
     exec_ctx: Arc<ExecutionContext>,
     data: InMemData,
     hashing_time: Time,
+    aggregating_time: Time,
     merging_time: Time,
 }
 
@@ -398,18 +401,24 @@ impl InMemTable {
         exec_ctx: Arc<ExecutionContext>,
         is_hashing: bool,
         hashing_time: Time,
+        aggregating_time: Time,
         merging_time: Time,
     ) -> Result<Self> {
         Ok(Self {
             id,
             data: if is_hashing {
-                InMemData::Hashing(HashingData::try_new(agg_ctx.clone(), hashing_time.clone())?)
+                InMemData::Hashing(HashingData::try_new(
+                    agg_ctx.clone(),
+                    hashing_time.clone(),
+                    aggregating_time.clone(),
+                )?)
             } else {
                 InMemData::Merging(MergingData::try_new(agg_ctx.clone(), merging_time.clone())?)
             },
             agg_ctx,
             exec_ctx,
             hashing_time,
+            aggregating_time,
             merging_time,
         })
     }
@@ -419,6 +428,7 @@ impl InMemTable {
         let task_ctx = self.exec_ctx.clone();
         let id = self.id + 1;
         let hashing_time = self.hashing_time.clone();
+        let aggregating_time = self.aggregating_time.clone();
         let merging_time = self.merging_time.clone();
 
         if let Some(udaf_mem_tracker) = agg_ctx.get_udaf_mem_tracker() {
@@ -432,6 +442,7 @@ impl InMemTable {
                 task_ctx,
                 is_hashing,
                 hashing_time,
+                aggregating_time,
                 merging_time,
             )?,
         ))
@@ -477,10 +488,15 @@ pub struct HashingData {
     map: Box<dyn AggHashMap>,
     num_input_records: usize,
     hashing_time: Time,
+    aggregating_time: Time,
 }
 
 impl HashingData {
-    fn try_new(agg_ctx: Arc<AggContext>, hashing_time: Time) -> Result<Self> {
+    fn try_new(
+        agg_ctx: Arc<AggContext>,
+        hashing_time: Time,
+        aggregating_time: Time,
+    ) -> Result<Self> {
         let acc_table = agg_ctx.create_acc_table(0);
         for acc in acc_table.cols() {
             if let Ok(udaf_column) = downcast_any!(acc, AccUDAFBufferRowsColumn) {
@@ -495,6 +511,7 @@ impl HashingData {
             num_input_records: 0,
             agg_ctx,
             hashing_time,
+            aggregating_time,
         })
     }
 
@@ -518,14 +535,15 @@ impl HashingData {
     }
 
     fn update_batch(&mut self, batch: RecordBatch) -> Result<()> {
-        let _timer = self.hashing_time.timer();
-
         let num_rows = batch.num_rows();
         self.num_input_records += num_rows;
 
-        let record_indices = self
-            .agg_ctx
-            .upsert_batch_to_map(self.map.as_mut(), &batch)?;
+        let record_indices = {
+            let _timer = self.hashing_time.timer();
+            self.agg_ctx
+                .upsert_batch_to_map(self.map.as_mut(), &batch)?
+        };
+        let _timer = self.aggregating_time.timer();
         self.agg_ctx.update_batch_to_acc_table(
             &batch,
             &mut self.acc_table,
