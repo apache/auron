@@ -58,7 +58,8 @@ macro_rules! compare_primitive {
         Some(spark_float_cmp($left, $right))
     };
     (partial, $left:expr, $right:expr) => {
-        $left.partial_cmp(&$right)
+        // receiver-swapped so type inference resolves on the concrete side
+        $right.partial_cmp(&$left).map(Ordering::reverse)
     };
 }
 
@@ -137,14 +138,16 @@ impl<P: AggMaxMinParams> Agg for AggMaxMin<P> {
                      ((acc_idx, partial_arg_idx) in (acc_idx, partial_arg_idx)) => {
                          if partial_arg.is_valid(partial_arg_idx) {
                             let partial_value = partial_arg.value(partial_arg_idx);
-                            accs.update_value(acc_idx, partial_value, |v| {
+                            if accs.raw_valid(acc_idx) {
+                                let v = accs.raw_value(acc_idx);
                                 let ord = compare_primitive!($compare, v, partial_value);
-                                if ord == Some(P::ORD) || ord == Some(Ordering::Equal) {
-                                     v
-                                 } else {
-                                     partial_value
-                                 }
-                             });
+                                if ord != Some(P::ORD) && ord != Some(Ordering::Equal) {
+                                    *accs.raw_value_mut(acc_idx) = partial_value;
+                                }
+                            } else {
+                                accs.set_raw_valid(acc_idx, true);
+                                *accs.raw_value_mut(acc_idx) = partial_value;
+                            }
                          }
                      }
                 }
@@ -159,13 +162,15 @@ impl<P: AggMaxMinParams> Agg for AggMaxMin<P> {
                     ((acc_idx, partial_arg_idx) in (acc_idx, partial_arg_idx)) => {
                         if partial_arg.is_valid(partial_arg_idx) {
                             let partial_value = partial_arg.value(partial_arg_idx);
-                            accs.update_value(acc_idx, partial_value, |v| {
-                                if v.partial_cmp(&partial_value) == Some(P::ORD) {
-                                    v
-                                } else {
-                                    partial_value
+                            if accs.raw_valid(acc_idx) {
+                                let v = accs.raw_value(acc_idx);
+                                if v.partial_cmp(&partial_value) != Some(P::ORD) {
+                                    accs.set_raw_value(acc_idx, partial_value);
                                 }
-                            });
+                            } else {
+                                accs.set_raw_valid(acc_idx, true);
+                                accs.set_raw_value(acc_idx, partial_value);
+                            }
                         }
                     }
                 }
@@ -245,15 +250,23 @@ impl<P: AggMaxMinParams> Agg for AggMaxMin<P> {
                 let merging_accs = downcast_any!(merging_accs, mut AccPrimColumn<_>)?;
                 idx_for_zipped! {
                     ((acc_idx, merging_acc_idx) in (acc_idx, merging_acc_idx)) => {
-                        if let Some(merging_value) = merging_accs.value(merging_acc_idx) {
-                            accs.update_value(acc_idx, merging_value, |v| {
+                        let acc_valid = accs.raw_valid(acc_idx);
+                        let merging_acc_valid = merging_accs.raw_valid(merging_acc_idx);
+                        match (merging_acc_valid as u8) << 1 | acc_valid as u8 {
+                            0b10 => {
+                                accs.set_raw_valid(acc_idx, true);
+                                *accs.raw_value_mut(acc_idx) =
+                                    merging_accs.raw_value(merging_acc_idx);
+                            }
+                            0b11 => {
+                                let v = accs.raw_value(acc_idx);
+                                let merging_value = merging_accs.raw_value(merging_acc_idx);
                                 let ord = compare_primitive!($compare, v, merging_value);
-                                if ord == Some(P::ORD) || ord == Some(Ordering::Equal) {
-                                    v
-                                } else {
-                                    merging_value
+                                if ord != Some(P::ORD) && ord != Some(Ordering::Equal) {
+                                    *accs.raw_value_mut(acc_idx) = merging_value;
                                 }
-                            })
+                            }
+                            _ => {}
                         }
                     }
                 }
@@ -266,16 +279,21 @@ impl<P: AggMaxMinParams> Agg for AggMaxMin<P> {
                 let merging_accs = downcast_any!(merging_accs, mut AccBooleanColumn)?;
                 idx_for_zipped! {
                     ((acc_idx, merging_acc_idx) in (acc_idx, merging_acc_idx)) => {
-                        let accs = downcast_any!(accs, mut AccBooleanColumn)?;
-                        let merging_accs = downcast_any!(merging_accs, mut AccBooleanColumn)?;
-                        if let Some(merging_value) = merging_accs.value(merging_acc_idx) {
-                            accs.update_value(acc_idx, merging_value, |v| {
-                                if v.partial_cmp(&merging_value) == Some(P::ORD) {
-                                    v
-                                } else {
-                                    merging_value
+                        let acc_valid = accs.raw_valid(acc_idx);
+                        let merging_acc_valid = merging_accs.raw_valid(merging_acc_idx);
+                        match (merging_acc_valid as u8) << 1 | acc_valid as u8 {
+                            0b10 => {
+                                accs.set_raw_valid(acc_idx, true);
+                                accs.set_raw_value(acc_idx, merging_accs.raw_value(merging_acc_idx));
+                            }
+                            0b11 => {
+                                let v = accs.raw_value(acc_idx);
+                                let merging_value = merging_accs.raw_value(merging_acc_idx);
+                                if v.partial_cmp(&merging_value) != Some(P::ORD) {
+                                    accs.set_raw_value(acc_idx, merging_value);
                                 }
-                            })
+                            }
+                            _ => {}
                         }
                     }
                 }
