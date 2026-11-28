@@ -212,49 +212,16 @@ pub fn array_contains(args: &[ColumnarValue]) -> Result<ColumnarValue> {
 /// position, no match yields 0, and floats treat NaN as equal to NaN and -0.0
 /// as equal to 0.0.
 pub fn array_position(args: &[ColumnarValue]) -> Result<ColumnarValue> {
-    if args.len() != 2 {
-        return df_execution_err!(
-            "array_position requires exactly 2 arguments, got {}",
-            args.len()
-        );
-    }
-    let list_is_scalar = matches!(args[0], ColumnarValue::Scalar(_));
-    let value_is_scalar = matches!(args[1], ColumnarValue::Scalar(_));
-    // Scalars stay a single row so scalar list values are never copied per input
-    // row.
-    let lists = columnar_value_to_list_array(&args[0])?;
-    let values = args[1].to_array(1)?;
-    let num_rows = match (list_is_scalar, value_is_scalar) {
-        (true, _) => values.len(),
-        (false, true) => lists.len(),
-        (false, false) if lists.len() == values.len() => lists.len(),
-        (false, false) => {
-            return df_execution_err!(
-                "array_position requires matching array lengths, got {} and {}",
-                lists.len(),
-                values.len()
-            );
-        }
-    };
-
+    let input = ListValueArgs::try_new("array_position", args)?;
+    let equals = input.element_comparator("array_position")?;
+    let lists = &input.lists;
     let elements = lists.values();
     let element_nulls = elements.logical_nulls();
-    let value_nulls = values.logical_nulls();
-    let equals: DynEqComparator = match (elements.data_type(), values.data_type()) {
-        // all-null inputs never reach the comparator
-        (DataType::Null, _) | (_, DataType::Null) => Box::new(|_, _| false),
-        (left, right) if left != right => {
-            return df_execution_err!(
-                "array_position requires matching element and value types, got {left:?} and {right:?}"
-            );
-        }
-        _ => spark_eq_comparator(elements, &values)?,
-    };
+    let value_nulls = input.values.logical_nulls();
 
     let offsets = lists.value_offsets();
-    let result: ArrayRef = Arc::new(Int64Array::from_iter((0..num_rows).map(|row| {
-        let list_row = if list_is_scalar { 0 } else { row };
-        let value_row = if value_is_scalar { 0 } else { row };
+    let result: ArrayRef = Arc::new(Int64Array::from_iter((0..input.num_rows).map(|row| {
+        let (list_row, value_row) = input.row_indices(row);
         let value_is_null = value_nulls
             .as_ref()
             .is_some_and(|nulls| nulls.is_null(value_row));
@@ -271,13 +238,7 @@ pub fn array_position(args: &[ColumnarValue]) -> Result<ColumnarValue> {
         });
         Some(position.map_or(0, |position| position as i64 + 1))
     })));
-    if list_is_scalar && value_is_scalar {
-        Ok(ColumnarValue::Scalar(ScalarValue::try_from_array(
-            &result, 0,
-        )?))
-    } else {
-        Ok(ColumnarValue::Array(result))
-    }
+    input.to_columnar(result)
 }
 
 pub fn arrays_overlap(args: &[ColumnarValue]) -> Result<ColumnarValue> {
