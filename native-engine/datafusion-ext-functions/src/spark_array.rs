@@ -173,41 +173,29 @@ pub fn array_union(args: &[ColumnarValue]) -> Result<ColumnarValue> {
 }
 
 pub fn array_contains(args: &[ColumnarValue]) -> Result<ColumnarValue> {
-    if args.len() != 2 {
-        return df_execution_err!("array_contains requires exactly 2 arguments");
-    }
-    let list_is_scalar = matches!(args[0], ColumnarValue::Scalar(_));
-    let value_is_scalar = matches!(args[1], ColumnarValue::Scalar(_));
-    // Keep scalar lists in one row to avoid copying their elements per input row.
-    let arrays = args
-        .iter()
-        .map(|arg| arg.to_array(1))
-        .collect::<Result<Vec<_>>>()?;
-    let lists = downcast_any!(&arrays[0], ListArray)?;
+    let input = ListValueArgs::try_new("array_contains", args)?;
+    let equals = input.element_comparator("array_contains")?;
+    let lists = &input.lists;
     let elements = lists.values();
-    let values = &arrays[1];
-    let num_rows = match (list_is_scalar, value_is_scalar) {
-        (true, _) => values.len(),
-        (_, true) => lists.len(),
-        _ if lists.len() == values.len() => lists.len(),
-        _ => return df_execution_err!("array_contains requires matching array lengths"),
-    };
-    if elements.data_type() != values.data_type() {
-        return df_execution_err!("array_contains requires matching element and value types");
-    }
-    let equals = spark_eq_comparator(elements, values)?;
+    let element_nulls = elements.logical_nulls();
+    let value_nulls = input.values.logical_nulls();
 
-    let result: ArrayRef = Arc::new(BooleanArray::from_iter((0..num_rows).map(|row| {
-        let list_row = if list_is_scalar { 0 } else { row };
-        let value_row = if value_is_scalar { 0 } else { row };
-        if lists.is_null(list_row) || values.is_null(value_row) {
+    let result: ArrayRef = Arc::new(BooleanArray::from_iter((0..input.num_rows).map(|row| {
+        let (list_row, value_row) = input.row_indices(row);
+        let value_is_null = value_nulls
+            .as_ref()
+            .is_some_and(|nulls| nulls.is_null(value_row));
+        if lists.is_null(list_row) || value_is_null {
             return None;
         }
         let mut result = Some(false);
         let start = lists.value_offsets()[list_row] as usize;
         let end = lists.value_offsets()[list_row + 1] as usize;
         for index in start..end {
-            if elements.is_null(index) {
+            if element_nulls
+                .as_ref()
+                .is_some_and(|nulls| nulls.is_null(index))
+            {
                 result = None;
             } else if equals(index, value_row) {
                 return Some(true);
@@ -215,13 +203,7 @@ pub fn array_contains(args: &[ColumnarValue]) -> Result<ColumnarValue> {
         }
         result
     })));
-    if list_is_scalar && value_is_scalar {
-        Ok(ColumnarValue::Scalar(ScalarValue::try_from_array(
-            &result, 0,
-        )?))
-    } else {
-        Ok(ColumnarValue::Array(result))
-    }
+    input.to_columnar(result)
 }
 
 pub fn arrays_overlap(args: &[ColumnarValue]) -> Result<ColumnarValue> {
@@ -420,6 +402,73 @@ fn spark_eq_comparator(left: &ArrayRef, right: &ArrayRef) -> Result<DynEqCompara
     })
 }
 
+struct ListValueArgs {
+    lists: ListArray,
+    values: ArrayRef,
+    list_is_scalar: bool,
+    value_is_scalar: bool,
+    num_rows: usize,
+}
+
+impl ListValueArgs {
+    fn try_new(name: &str, args: &[ColumnarValue]) -> Result<Self> {
+        if args.len() != 2 {
+            return df_execution_err!("{name} requires exactly 2 arguments, got {}", args.len());
+        }
+        let list_is_scalar = matches!(args[0], ColumnarValue::Scalar(_));
+        let value_is_scalar = matches!(args[1], ColumnarValue::Scalar(_));
+        let lists = columnar_value_to_list_array(&args[0])?;
+        let values = args[1].to_array(1)?;
+        let num_rows = match (list_is_scalar, value_is_scalar) {
+            (true, _) => values.len(),
+            (false, true) => lists.len(),
+            (false, false) if lists.len() == values.len() => lists.len(),
+            (false, false) => {
+                return df_execution_err!(
+                    "{name} requires matching array lengths, got {} and {}",
+                    lists.len(),
+                    values.len()
+                );
+            }
+        };
+        Ok(Self {
+            lists,
+            values,
+            list_is_scalar,
+            value_is_scalar,
+            num_rows,
+        })
+    }
+
+    fn row_indices(&self, row: usize) -> (usize, usize) {
+        (
+            if self.list_is_scalar { 0 } else { row },
+            if self.value_is_scalar { 0 } else { row },
+        )
+    }
+
+    fn element_comparator(&self, name: &str) -> Result<DynEqComparator> {
+        let elements = self.lists.values();
+        match (elements.data_type(), self.values.data_type()) {
+            (DataType::Null, _) | (_, DataType::Null) => Ok(Box::new(|_, _| false)),
+            (left, right) if left != right => df_execution_err!(
+                "{name} requires matching element and value types, got {left:?} and {right:?}"
+            ),
+            _ => spark_eq_comparator(elements, &self.values),
+        }
+    }
+
+    fn to_columnar(&self, result: ArrayRef) -> Result<ColumnarValue> {
+        if self.list_is_scalar && self.value_is_scalar {
+            Ok(ColumnarValue::Scalar(ScalarValue::try_from_array(
+                &result, 0,
+            )?))
+        } else {
+            Ok(ColumnarValue::Array(result))
+        }
+    }
+}
+
 /// Flatten an array of arrays into a single array.
 pub fn array_flatten(args: &[ColumnarValue]) -> Result<ColumnarValue> {
     if args.len() != 1 {
@@ -476,30 +525,8 @@ pub fn array_flatten(args: &[ColumnarValue]) -> Result<ColumnarValue> {
 /// `array_remove`: a null list or null element yields null, null list entries
 /// are kept, and floats treat NaN as equal to NaN and -0.0 as equal to 0.0.
 pub fn array_remove(args: &[ColumnarValue]) -> Result<ColumnarValue> {
-    if args.len() != 2 {
-        return df_execution_err!(
-            "array_remove requires exactly 2 arguments, got {}",
-            args.len()
-        );
-    }
-    let list_is_scalar = matches!(args[0], ColumnarValue::Scalar(_));
-    let value_is_scalar = matches!(args[1], ColumnarValue::Scalar(_));
-    // Scalars stay a single row so scalar list values are never copied per input
-    // row.
-    let lists = columnar_value_to_list_array(&args[0])?;
-    let values = args[1].to_array(1)?;
-    let num_rows = match (list_is_scalar, value_is_scalar) {
-        (true, _) => values.len(),
-        (false, true) => lists.len(),
-        (false, false) if lists.len() == values.len() => lists.len(),
-        (false, false) => {
-            return df_execution_err!(
-                "array_remove requires matching array lengths, got {} and {}",
-                lists.len(),
-                values.len()
-            );
-        }
-    };
+    let input = ListValueArgs::try_new("array_remove", args)?;
+    let lists = &input.lists;
     let DataType::List(field) = lists.data_type() else {
         return df_execution_err!(
             "array_remove only supports list, got {:?}",
@@ -510,18 +537,8 @@ pub fn array_remove(args: &[ColumnarValue]) -> Result<ColumnarValue> {
 
     let elements = lists.values();
     let element_nulls = elements.logical_nulls();
-    let value_nulls = values.logical_nulls();
-
-    let equals: DynEqComparator = match (elements.data_type(), values.data_type()) {
-        // all-null inputs never reach the comparator
-        (DataType::Null, _) | (_, DataType::Null) => Box::new(|_, _| false),
-        (left, right) if left != right => {
-            return df_execution_err!(
-                "array_remove requires matching element and value types, got {left:?} and {right:?}"
-            );
-        }
-        _ => spark_eq_comparator(elements, &values)?,
-    };
+    let value_nulls = input.values.logical_nulls();
+    let equals = input.element_comparator("array_remove")?;
 
     let next_offset = |len: usize| -> Result<i32> {
         i32::try_from(len)
@@ -531,13 +548,12 @@ pub fn array_remove(args: &[ColumnarValue]) -> Result<ColumnarValue> {
     let visible_len = (list_offsets[lists.len()] - list_offsets[0]) as usize;
     let elements_data = elements.to_data();
     let mut kept = MutableArrayData::new(vec![&elements_data], false, visible_len);
-    let mut offsets = Vec::with_capacity(num_rows + 1);
+    let mut offsets = Vec::with_capacity(input.num_rows + 1);
     offsets.push(0i32);
-    let mut valids = Vec::with_capacity(num_rows);
+    let mut valids = Vec::with_capacity(input.num_rows);
 
-    for row in 0..num_rows {
-        let list_row = if list_is_scalar { 0 } else { row };
-        let value_row = if value_is_scalar { 0 } else { row };
+    for row in 0..input.num_rows {
+        let (list_row, value_row) = input.row_indices(row);
         let value_is_null = value_nulls
             .as_ref()
             .is_some_and(|nulls| nulls.is_null(value_row));
@@ -575,13 +591,7 @@ pub fn array_remove(args: &[ColumnarValue]) -> Result<ColumnarValue> {
         make_array(kept.freeze()),
         Some(NullBuffer::from(valids)),
     )?);
-    if list_is_scalar && value_is_scalar {
-        Ok(ColumnarValue::Scalar(ScalarValue::try_from_array(
-            &result, 0,
-        )?))
-    } else {
-        Ok(ColumnarValue::Array(result))
-    }
+    input.to_columnar(result)
 }
 
 #[cfg(test)]
@@ -1179,6 +1189,34 @@ mod test {
                 ColumnarValue::Array(Arc::new(Int32Array::from(vec![1, 2]))),
             ])
             .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_array_contains_null_typed_inputs() -> Result<()> {
+        let lists: ArrayRef = Arc::new(ListArray::from_iter_primitive::<Int32Type, _, _>(vec![
+            Some(vec![Some(1)]),
+            Some(vec![]),
+        ]));
+        let result = array_contains(&[
+            ColumnarValue::Array(lists),
+            ColumnarValue::Array(Arc::new(NullArray::new(2))),
+        ])?
+        .into_array(2)?;
+        assert_eq!(
+            result.as_ref(),
+            &BooleanArray::from(vec![None::<bool>, None])
+        );
+
+        let result = array_contains(&[
+            ColumnarValue::Array(Arc::new(NullArray::new(2))),
+            ColumnarValue::Array(Arc::new(Int32Array::from(vec![1, 2]))),
+        ])?
+        .into_array(2)?;
+        assert_eq!(
+            result.as_ref(),
+            &BooleanArray::from(vec![None::<bool>, None])
         );
         Ok(())
     }
