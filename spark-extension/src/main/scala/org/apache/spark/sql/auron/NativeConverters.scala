@@ -770,6 +770,12 @@ object NativeConverters extends Logging {
           }
         }
 
+      case e: Pmod if e.dataType == IntegerType && (e.right match {
+            case Literal(n: Int, IntegerType) => n > 0
+            case _ => false
+          }) =>
+        buildExtScalarFunction("Spark_Pmod", e.children, e.dataType)
+
       case e: Remainder =>
         val lhs = e.left
         val rhs = e.right
@@ -932,7 +938,7 @@ object NativeConverters extends Logging {
       case e: Ascii => buildScalarFunction(pb.ScalarFunction.Ascii, e.children, e.dataType)
       case e: BitLength =>
         buildScalarFunction(pb.ScalarFunction.BitLength, e.children, e.dataType)
-      case e: Chr => buildScalarFunction(pb.ScalarFunction.Chr, e.children, e.dataType)
+      case e: Chr => buildExtScalarFunction("Spark_Chr", e.children, e.dataType)
       case e: StringTranslate =>
         buildScalarFunction(pb.ScalarFunction.Translate, e.children, e.dataType)
       case e: StringReplace =>
@@ -1196,6 +1202,9 @@ object NativeConverters extends Logging {
       case e: ArrayContains
           if e.right.dataType.isInstanceOf[AtomicType] && isTypeSupported(e.right.dataType) =>
         buildExtScalarFunction("Spark_ArrayContains", e.children, e.dataType)
+      case e: ArrayPosition
+          if e.right.dataType.isInstanceOf[AtomicType] && isTypeSupported(e.right.dataType) =>
+        buildExtScalarFunction("Spark_ArrayPosition", e.children, e.dataType)
       case e: ArraysOverlap if isTypeSupported(e.left.dataType) && (e.left.dataType match {
             // Spark 3.0's interpreted and code-generated paths compare floats differently.
             case ArrayType(FloatType | DoubleType, _) =>
