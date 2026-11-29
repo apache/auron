@@ -50,6 +50,7 @@ import org.apache.spark.sql.execution.adaptive.{AdaptiveSparkPlanExec, QueryStag
 import org.apache.spark.sql.execution.auron.plan.NativeIcebergTableScanExec
 import org.apache.spark.sql.execution.datasources.v2.BatchScanExec
 import org.apache.spark.sql.execution.ui.SparkListenerDriverAccumUpdates
+import org.apache.spark.sql.types.{DecimalType, DoubleType, FloatType, IntegerType, LongType}
 
 class AuronIcebergIntegrationSuite
     extends org.apache.spark.sql.QueryTest
@@ -591,6 +592,63 @@ class AuronIcebergIntegrationSuite
       }
     }
   }
+
+  Seq(
+    (IntegerType, LongType, -7L, 2147483648L),
+    (FloatType, DoubleType, 1.5d, 1.0000000000000002d),
+    (
+      DecimalType(9, 2),
+      DecimalType(18, 2),
+      new java.math.BigDecimal("-123.45"),
+      new java.math.BigDecimal("12345678.90")))
+    .foreach { case (oldType, newType, oldValue, newValue) =>
+      test(
+        s"iceberg native parquet scan reads mixed files after ${oldType.sql} to ${newType.sql} promotion") {
+        val table = "local.db.t_type_promotion"
+        val oldLiteral = s"CAST('$oldValue' AS ${oldType.sql})"
+        val newLiteral = s"CAST('$newValue' AS ${newType.sql})"
+
+        withTable(table) {
+          sql(s"""CREATE TABLE $table (id INT, v ${oldType.sql}) USING iceberg
+                 |TBLPROPERTIES ('write.format.default' = 'parquet')
+                 |""".stripMargin)
+          sql(s"INSERT INTO $table VALUES (1, $oldLiteral), (2, NULL)")
+          val oldSnapshotId = currentSnapshotId(table)
+          sql(s"ALTER TABLE $table ALTER COLUMN v TYPE ${newType.sql}")
+          sql(s"INSERT INTO $table VALUES (3, $newLiteral), (4, NULL)")
+
+          val iceberg = Spark3Util.loadIcebergTable(spark, table)
+          val newSnapshot = iceberg.currentSnapshot()
+          assert(newSnapshot.snapshotId() != oldSnapshotId)
+          val filesBySnapshot = Seq(iceberg.snapshot(oldSnapshotId), newSnapshot)
+            .map(_.addedDataFiles(iceberg.io()).asScala.map(_.location()).toSet)
+          assert(filesBySnapshot.forall(_.nonEmpty))
+
+          val projected = checkSparkAnswerAndOperator(s"SELECT id, v FROM $table")
+          assert(projected.schema("v").dataType == newType)
+          val scan = executedNativeIcebergTableScanExec(projected)
+          assert(scan.staticPlan.scanTasks.map(_.location).toSet == filesBySnapshot.flatten.toSet)
+          checkAnswer(
+            projected,
+            Seq(Row(1, oldValue), Row(2, null), Row(3, newValue), Row(4, null)))
+
+          checkAnswer(
+            checkSparkAnswerAndOperator(s"SELECT id FROM $table WHERE v >= -1000"),
+            Seq(Row(1), Row(3)))
+          checkAnswer(
+            checkSparkAnswerAndOperator(s"SELECT id FROM $table WHERE v = $newLiteral"),
+            Seq(Row(3)))
+          checkAnswer(
+            checkSparkAnswerAndOperator(s"SELECT id FROM $table WHERE v IS NULL"),
+            Seq(Row(2), Row(4)))
+
+          checkAnswer(
+            checkSparkAnswerAndOperator(
+              s"SELECT id < 3, SUM(v), COUNT(v) FROM $table GROUP BY id < 3"),
+            Seq(Row(true, oldValue, 1L), Row(false, newValue, 1L)))
+        }
+      }
+    }
 
   test("iceberg ORC scan falls back after a top-level column rename") {
     withTable("local.db.t_orc_rename") {
