@@ -21,8 +21,8 @@ import java.text.SimpleDateFormat
 import org.apache.spark.SparkConf
 import org.apache.spark.sql.{AuronQueryTest, Row}
 import org.apache.spark.sql.auron.NativeConverters
-import org.apache.spark.sql.catalyst.expressions.{Alias, GetJsonObject}
-import org.apache.spark.sql.execution.ProjectExec
+import org.apache.spark.sql.catalyst.expressions.{Alias, GetJsonObject, Rand}
+import org.apache.spark.sql.execution.{FilterExec, ProjectExec}
 import org.apache.spark.sql.execution.auron.plan.NativeProjectBase
 import org.apache.spark.sql.functions.{col, split}
 import org.apache.spark.sql.internal.SQLConf
@@ -2117,6 +2117,35 @@ class AuronFunctionSuite extends AuronQueryTest with BaseAuronSQLSuite {
           |    or rand(42) < 0.5)
           |from t_rand
           |""".stripMargin)
+    }
+  }
+
+  test("rand function preserves Spark evaluation in conjunctive filters") {
+    withTable("t_rand") {
+      sql("""create table t_rand using parquet as
+          |select id, case when id % 3 <> 0 then true end as flag from range(0, 97, 1, 1)
+          |""".stripMargin)
+      // Read nulls from a column so Spark cannot replace a null literal in the predicate.
+      val query = """select id from t_rand
+          |where (case when id % 3 = 0 then flag else id % 2 = 0 end)
+          |  and rand(42) < 0.5
+          |""".stripMargin
+      for {
+        codegenMode <- Seq("NO_CODEGEN", "CODEGEN_ONLY")
+        fallbackEnabled <- Seq("false", "true")
+      } {
+        withSQLConf(
+          "spark.sql.codegen.wholeStage" -> (codegenMode == "CODEGEN_ONLY").toString,
+          "spark.sql.codegen.factoryMode" -> codegenMode,
+          "spark.auron.udf.singleChildFallback.enabled" -> fallbackEnabled) {
+          withClue(s"codegen=$codegenMode, singleChildFallback=$fallbackEnabled: ") {
+            val df = checkSparkAnswer(query)
+            assert(collectFirst(df.queryExecution.executedPlan) {
+              case f: FilterExec if f.condition.find(_.isInstanceOf[Rand]).isDefined => f
+            }.isDefined)
+          }
+        }
+      }
     }
   }
 

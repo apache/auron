@@ -281,7 +281,8 @@ object NativeConverters extends Logging {
     override def toString(): String = s"$getClass() dataType:$dataType)"
   }
 
-  private def containsRand(expr: Expression): Boolean = expr.find(_.isInstanceOf[Rand]).isDefined
+  private[auron] def containsRand(expr: Expression): Boolean =
+    expr.find(_.isInstanceOf[Rand]).isDefined
 
   private def requiresSparkRandEvaluation(expr: Expression): Boolean = {
     if (!expr.children.exists(containsRand)) {
