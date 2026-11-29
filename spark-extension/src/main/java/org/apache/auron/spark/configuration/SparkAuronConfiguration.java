@@ -435,6 +435,13 @@ public class SparkAuronConfiguration extends AuronConfiguration {
             .withDescription("Enable BroadcastHashJoinExec operation conversion to native Auron implementations.")
             .withDefaultValue(true);
 
+    public static final ConfigOption<Boolean> BHJ_RUNTIME_RANGE_FILTER_ENABLED = new SQLConfOption<>(Boolean.class)
+            .withKey("auron.bhj.runtimeRangeFilter.enabled")
+            .withCategory("Operator Supports")
+            .withDescription(
+                    "Push build-side integer key bounds from native broadcast inner joins to Parquet V1 scans.")
+            .withDefaultValue(false);
+
     public static final ConfigOption<Boolean> ENABLE_BNLJ = new SQLConfOption<>(Boolean.class)
             .withKey("auron.enable.bnlj")
             .withCategory("Operator Supports")

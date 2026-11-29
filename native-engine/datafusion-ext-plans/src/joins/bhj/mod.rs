@@ -24,6 +24,7 @@ use crate::joins::{
 };
 
 pub mod full_join;
+pub(crate) mod range_filter;
 pub mod semi_join;
 
 #[derive(Clone, Copy, PartialEq, Eq)]

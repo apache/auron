@@ -21,7 +21,7 @@ use arrow::datatypes::{Field, Fields, Schema, SchemaRef};
 use datafusion::{
     common::{Result, Statistics},
     execution::TaskContext,
-    physical_expr::{EquivalenceProperties, PhysicalExprRef},
+    physical_expr::{EquivalenceProperties, PhysicalExprRef, expressions::Column},
     physical_plan::{
         DisplayAs, DisplayFormatType, ExecutionPlan, ExecutionPlanProperties, PlanProperties,
         SendableRecordBatchStream,
@@ -54,6 +54,20 @@ pub struct ProjectExec {
 }
 
 impl ProjectExec {
+    pub(crate) fn direct_input_column(&self, index: usize) -> Option<usize> {
+        if !self.expr.iter().all(|(expr, _)| expr.is::<Column>()) {
+            return None;
+        }
+        Some(self.expr.get(index)?.0.downcast_ref::<Column>()?.index())
+    }
+
+    pub(crate) fn with_equivalent_input(&self, input: Arc<dyn ExecutionPlan>) -> Self {
+        Self {
+            input,
+            ..self.clone()
+        }
+    }
+
     pub fn try_new(
         expr: Vec<(PhysicalExprRef, String)>,
         input: Arc<dyn ExecutionPlan>,

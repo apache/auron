@@ -83,6 +83,7 @@ abstract class NativeParquetScanBase(basedFileScan: FileSourceScanExec)
             .newBuilder()
             .setBaseConf(nativeParquetScanConf)
             .setFsResourceId(resourceId)
+            .setAcceptsJoinRangeFilter(true)
             .addAllPruningPredicates(nativePruningPredicateFilters.asJava)
 
           pb.PhysicalPlanNode

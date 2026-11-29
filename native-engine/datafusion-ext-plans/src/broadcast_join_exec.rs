@@ -65,6 +65,7 @@ use crate::{
                 LProbedFullOuterJoiner, LProbedInnerJoiner, LProbedLeftJoiner, LProbedRightJoiner,
                 RProbedFullOuterJoiner, RProbedInnerJoiner, RProbedLeftJoiner, RProbedRightJoiner,
             },
+            range_filter::probe_with_range_filter,
             semi_join::{
                 LProbedExistenceJoiner, LProbedLeftAntiJoiner, LProbedLeftSemiJoiner,
                 LProbedRightAntiJoiner, LProbedRightSemiJoiner, RProbedExistenceJoiner,
@@ -110,6 +111,7 @@ pub struct BroadcastJoinExec {
     join_filter: Option<JoinFilter>,
     // preserve probe-side row order even when falling back to a hybrid join
     required_reserved_order: bool,
+    range_filter_probe_key_index: Option<usize>,
     metrics: ExecutionPlanMetricsSet,
     props: OnceCell<Arc<PlanProperties>>,
 }
@@ -143,6 +145,7 @@ impl BroadcastJoinExec {
             is_null_aware_anti_join,
             join_filter,
             required_reserved_order: false,
+            range_filter_probe_key_index: None,
             metrics: ExecutionPlanMetricsSet::new(),
             props: OnceCell::new(),
         })
@@ -166,6 +169,17 @@ impl BroadcastJoinExec {
     /// back to a hybrid (bucketed hash) join.
     pub fn with_required_reserved_order(mut self, required_reserved_order: bool) -> Self {
         self.required_reserved_order = required_reserved_order;
+        self
+    }
+
+    pub fn with_range_filter_probe_key_index(mut self, index: Option<usize>) -> Self {
+        if self.build_input == BuildInput::BroadcastHashMap
+            && self.join_type == Inner
+            && self.on.len() == 1
+            && !self.is_null_aware_anti_join
+        {
+            self.range_filter_probe_key_index = index;
+        }
         self
     }
 
@@ -284,6 +298,7 @@ impl BroadcastJoinExec {
         let build_input = self.build_input;
         let cached_build_id = self.cached_build_id.clone();
         let required_reserved_order = self.required_reserved_order;
+        let range_filter_probe_key_index = self.range_filter_probe_key_index;
 
         let exec_ctx_cloned = exec_ctx.clone();
         let output_stream = exec_ctx_cloned.clone().output_with_sender(
@@ -302,6 +317,7 @@ impl BroadcastJoinExec {
                     cached_build_id,
                     build_input,
                     required_reserved_order,
+                    range_filter_probe_key_index,
                     exec_ctx_cloned,
                     sender,
                 )
@@ -385,9 +401,10 @@ impl ExecutionPlan for BroadcastJoinExec {
             self.join_filter.clone(),
         )?;
         plan.build_input = self.build_input;
-        Ok(Arc::new(plan.with_required_reserved_order(
-            self.required_reserved_order,
-        )))
+        Ok(Arc::new(
+            plan.with_required_reserved_order(self.required_reserved_order)
+                .with_range_filter_probe_key_index(self.range_filter_probe_key_index),
+        ))
     }
 
     fn execute(
@@ -941,6 +958,7 @@ async fn execute_join(
     cached_build_id: Option<String>,
     build_input: BuildInput,
     required_reserved_order: bool,
+    range_filter_probe_key_index: Option<usize>,
     exec_ctx: Arc<ExecutionContext>,
     sender: Arc<WrappedRecordBatchSender>,
 ) -> Result<()> {
@@ -1003,6 +1021,11 @@ async fn execute_join(
 
     match built_collected {
         CollectJoinHashMapResult::Map(map) => {
+            let probed_plan = range_filter_probe_key_index
+                .and_then(|index| {
+                    probe_with_range_filter(&probed_plan, index, || map.integer_key_range())
+                })
+                .unwrap_or(probed_plan);
             let joiner = create_joiner(broadcast_side, join_params, map, sender);
             probe_build(
                 probed_plan,

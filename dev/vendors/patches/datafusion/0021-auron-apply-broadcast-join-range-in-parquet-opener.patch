@@ -1,0 +1,86 @@
+diff --git a/datafusion/datasource-parquet/src/opener/legacy.rs b/datafusion/datasource-parquet/src/opener/legacy.rs
+--- a/datafusion/datasource-parquet/src/opener/legacy.rs
++++ b/datafusion/datasource-parquet/src/opener/legacy.rs
+@@ -37,11 +37,14 @@
+ use arrow::datatypes::{FieldRef, Schema, SchemaRef, TimeUnit};
+ use arrow::error::ArrowError;
+ use datafusion_common::encryption::FileDecryptionProperties;
+-use datafusion_common::{DataFusionError, Result, exec_err};
++use datafusion_common::{DataFusionError, Result, ScalarValue, exec_err};
+ use datafusion_datasource::PartitionedFile;
+ use datafusion_datasource::file_stream::{FileOpenFuture, FileOpener};
+ use datafusion_datasource::schema_adapter::SchemaAdapterFactory;
++use datafusion_expr::Operator;
++use datafusion_physical_expr::expressions::{BinaryExpr, Column, Literal};
+ use datafusion_physical_expr::simplifier::PhysicalExprSimplifier;
++use datafusion_physical_expr::utils::conjunction_opt;
+ use datafusion_physical_expr_adapter::PhysicalExprAdapterFactory;
+ use datafusion_physical_expr_common::physical_expr::{
+     PhysicalExpr, is_dynamic_physical_expr,
+@@ -145,6 +148,8 @@
+     pub limit: Option<usize>,
+     /// Optional predicate to apply during the scan
+     pub predicate: Option<Arc<dyn PhysicalExpr>>,
++    /// Projected file column ordinal and inclusive broadcast join bounds.
++    pub join_range_filter: Option<(usize, ScalarValue, ScalarValue)>,
+     /// Schema of the output table without partition columns.
+     /// This is the schema we coerce the physical file schema into.
+     pub logical_file_schema: SchemaRef,
+@@ -209,6 +214,7 @@
+             Arc::clone(&self.logical_file_schema),
+         );
+         let mut predicate = self.predicate.clone();
++        let join_range_filter = self.join_range_filter.clone();
+         let logical_file_schema = Arc::clone(&self.logical_file_schema);
+         let partition_fields = self.partition_fields.clone();
+         let reorder_predicates = self.reorder_filters;
+@@ -369,6 +375,41 @@
+                     })
+                     .transpose()?;
+                 predicate_file_schema = Arc::clone(&physical_file_schema);
++            }
++
++            // The runtime predicate can only use a directly mapped file column.
++            // Check this after reading the footer and independently of static predicates.
++            if let Some((projected_index, min, max)) = join_range_filter
++                && let Some(file_index) =
++                    schema_adapter.map_column_index(projected_index, &physical_file_schema)
++            {
++                let logical = projected_schema.field(projected_index);
++                let physical = physical_file_schema.field(file_index);
++                // Statistics lookup can be case-insensitive. Require an exact, unique
++                // match so it cannot use bounds from a different physical column.
++                if physical.name() == logical.name()
++                    && physical.data_type() == logical.data_type()
++                    && physical_file_schema
++                        .fields()
++                        .iter()
++                        .filter(|field| field.name().eq_ignore_ascii_case(logical.name()))
++                        .count()
++                        == 1
++                    && let Ok(predicate_index) = predicate_file_schema.index_of(logical.name())
++                {
++                    let column = Arc::new(Column::new(logical.name(), predicate_index));
++                    let lower: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
++                        column.clone(),
++                        Operator::GtEq,
++                        Arc::new(Literal::new(min)),
++                    ));
++                    let upper: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
++                        column,
++                        Operator::LtEq,
++                        Arc::new(Literal::new(max)),
++                    ));
++                    predicate = conjunction_opt(predicate.into_iter().chain([lower, upper]));
++                }
+             }
+
+             // Build predicates for this specific file
+@@ -920,6 +961,7 @@
+             batch_size: 1024,
+             limit: None,
+             predicate,
++            join_range_filter: None,
+             logical_file_schema: schema.clone(),
+             partition_fields: vec![],
+             metadata_size_hint: None,

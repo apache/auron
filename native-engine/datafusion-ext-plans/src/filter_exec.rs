@@ -49,6 +49,13 @@ pub struct FilterExec {
 }
 
 impl FilterExec {
+    pub(crate) fn with_equivalent_input(&self, input: Arc<dyn ExecutionPlan>) -> Self {
+        Self {
+            input,
+            ..self.clone()
+        }
+    }
+
     pub fn try_new(
         predicates: Vec<PhysicalExprRef>,
         input: Arc<dyn ExecutionPlan>,

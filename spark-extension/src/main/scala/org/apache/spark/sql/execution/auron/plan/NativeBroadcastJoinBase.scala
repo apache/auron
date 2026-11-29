@@ -28,8 +28,10 @@ import org.apache.spark.sql.auron.NativeRDD
 import org.apache.spark.sql.auron.NativeSupports
 import org.apache.spark.sql.auron.Shims
 import org.apache.spark.sql.auron.join.JoinBuildSides.{JoinBuildLeft, JoinBuildRight, JoinBuildSide}
+import org.apache.spark.sql.catalyst.expressions.AttributeReference
 import org.apache.spark.sql.catalyst.expressions.Expression
 import org.apache.spark.sql.catalyst.plans.FullOuter
+import org.apache.spark.sql.catalyst.plans.Inner
 import org.apache.spark.sql.catalyst.plans.JoinType
 import org.apache.spark.sql.catalyst.plans.LeftAnti
 import org.apache.spark.sql.catalyst.plans.LeftOuter
@@ -40,10 +42,12 @@ import org.apache.spark.sql.catalyst.plans.physical.Partitioning
 import org.apache.spark.sql.execution.BinaryExecNode
 import org.apache.spark.sql.execution.SparkPlan
 import org.apache.spark.sql.execution.metric.SQLMetric
+import org.apache.spark.sql.types.IntegralType
 
 import org.apache.auron.{protobuf => pb}
 import org.apache.auron.metric.SparkMetricNode
 import org.apache.auron.protobuf.JoinOn
+import org.apache.auron.spark.configuration.SparkAuronConfiguration
 
 abstract class NativeBroadcastJoinBase(
     override val left: SparkPlan,
@@ -113,6 +117,24 @@ abstract class NativeBroadcastJoinBase(
   private def nativeJoinFilter =
     condition.map(NativeConverters.convertJoinFilter(_, left.output, right.output))
 
+  private def rangeFilterProbeKeyIndex: Option[Int] = {
+    if (!SparkAuronConfiguration.BHJ_RUNTIME_RANGE_FILTER_ENABLED.get() ||
+      joinType != Inner || leftKeys.size != 1 || rightKeys.size != 1) {
+      return None
+    }
+    val (probe, probeKey, buildKey) = broadcastSide match {
+      case JoinBuildLeft => (right, rightKeys.head, leftKeys.head)
+      case JoinBuildRight => (left, leftKeys.head, rightKeys.head)
+    }
+    probeKey match {
+      case attr: AttributeReference
+          if attr.dataType == buildKey.dataType && attr.dataType.isInstanceOf[IntegralType] =>
+        val index = probe.output.indexWhere(_.exprId == attr.exprId)
+        if (index >= 0) Some(index) else None
+      case _ => None
+    }
+  }
+
   private def nativeBroadcastSide = broadcastSide match {
     case JoinBuildLeft => pb.JoinSide.LEFT_SIDE
     case JoinBuildRight => pb.JoinSide.RIGHT_SIDE
@@ -134,6 +156,7 @@ abstract class NativeBroadcastJoinBase(
     val nativeJoinType = this.nativeJoinType
     val nativeJoinOn = this.nativeJoinOn
     val nativeJoinFilter = this.nativeJoinFilter
+    val rangeFilterProbeKeyIndex = this.rangeFilterProbeKeyIndex
 
     val (probedRDD, builtRDD) = broadcastSide match {
       case JoinBuildLeft => (rightRDD, leftRDD)
@@ -188,6 +211,7 @@ abstract class NativeBroadcastJoinBase(
           .setRequiredReservedOrder(requiredReservedOrder)
           .addAllOn(nativeJoinOn.asJava)
         nativeJoinFilter.foreach(broadcastJoinExec.setFilter)
+        rangeFilterProbeKeyIndex.foreach(broadcastJoinExec.setRangeFilterProbeKeyIndex)
 
         pb.PhysicalPlanNode.newBuilder().setBroadcastJoin(broadcastJoinExec).build()
       },

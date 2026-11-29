@@ -180,11 +180,10 @@ impl PhysicalPlanner {
                     .fold(phys_expr::lit(true), |a, b| {
                         Arc::new(BinaryExpr::new(a, Operator::And, b))
                     });
-                Ok(Arc::new(ParquetExec::new(
-                    conf,
-                    scan.fs_resource_id.clone(),
-                    Some(predicate),
-                )))
+                Ok(Arc::new(
+                    ParquetExec::new(conf, scan.fs_resource_id.clone(), Some(predicate))
+                        .with_accepts_join_range_filter(scan.accepts_join_range_filter),
+                ))
             }
             PhysicalPlanType::OrcScan(scan) => {
                 let conf: FileScanConfig = scan
@@ -444,7 +443,12 @@ impl PhysicalPlanner {
                     plan
                 };
                 Ok(Arc::new(
-                    plan.with_required_reserved_order(required_reserved_order),
+                    plan.with_required_reserved_order(required_reserved_order)
+                        .with_range_filter_probe_key_index(
+                            broadcast_join
+                                .range_filter_probe_key_index
+                                .map(|index| index as usize),
+                        ),
                 ))
             }
             PhysicalPlanType::Union(union) => {

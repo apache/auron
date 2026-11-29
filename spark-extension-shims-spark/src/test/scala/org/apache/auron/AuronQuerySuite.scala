@@ -1056,6 +1056,55 @@ class AuronQuerySuite extends AuronQueryTest with BaseAuronSQLSuite with AuronSQ
     }
   }
 
+  test("native broadcast hash join runtime range filter prunes the Parquet probe") {
+    withTempPath { path =>
+      withTempView("range_filter_probe") {
+        withSQLConf("spark.auron.enabled" -> "false") {
+          // Each output file contains a disjoint range of 100 keys.
+          spark
+            .range(0, 300, 1, 3)
+            .selectExpr("id AS k", "id * 10 AS payload")
+            .write
+            .parquet(path.getCanonicalPath)
+        }
+        withSQLConf(
+          "spark.sql.adaptive.enabled" -> "false",
+          "spark.sql.sources.useV1SourceList" -> "parquet") {
+          spark.read.parquet(path.getCanonicalPath).createOrReplaceTempView("range_filter_probe")
+          val query = """
+            |SELECT /*+ BROADCAST(b) */ p.k, p.payload
+            |FROM range_filter_probe p
+            |JOIN VALUES (120L), (130L) AS b(k) ON p.k = b.k
+            |WHERE p.payload IS NOT NULL
+            |""".stripMargin
+          val expected = Seq(Row(120L, 1200L), Row(130L, 1300L))
+          withSparkConf("spark.auron.parquet.enable.pageFiltering" -> "false") {
+            val scanRows = Seq(false, true).map { enabled =>
+              var outputRows = 0L
+              withSQLConf("spark.auron.bhj.runtimeRangeFilter.enabled" -> enabled.toString) {
+                val df = sql(query)
+                checkAnswer(df, expected)
+                val plan = df.queryExecution.executedPlan
+                val join = plan
+                  .collectFirst {
+                    case j: NativeBroadcastJoinExec if j.broadcastSide == JoinBuildRight => j
+                  }
+                  .getOrElse(
+                    fail(s"expected a native broadcast join building the right side:\n$plan"))
+                val scan = join.left
+                  .collectFirst { case p: NativeParquetScanBase => p }
+                  .getOrElse(fail(s"expected a native Parquet scan on the probe side:\n$plan"))
+                outputRows = scan.metrics("output_rows").value
+              }
+              outputRows
+            }
+            assert(scanRows == Seq(300L, 100L))
+          }
+        }
+      }
+    }
+  }
+
   test("native broadcast hash join supports left outer residual condition") {
     withSQLConf("spark.sql.adaptive.enabled" -> "false") {
       withTable("bhj_left", "bhj_right") {
