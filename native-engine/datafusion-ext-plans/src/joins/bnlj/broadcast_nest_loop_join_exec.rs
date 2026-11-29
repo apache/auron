@@ -15,14 +15,15 @@
 
 use std::{borrow::Borrow, pin::Pin, sync::Arc};
 
-use arrow::array::{RecordBatch, UInt32Array, UInt32Builder};
+use arrow::array::{BinaryArray, RecordBatch, UInt32Array, UInt32Builder};
 use async_trait::async_trait;
-use bitvec::vec::BitVec;
+use bitvec::{slice::BitSlice, vec::BitVec};
 use datafusion::{
     common::{JoinSide, Result, ScalarValue},
     physical_expr::expressions::Literal,
     physical_plan::metrics::Time,
 };
+use datafusion_ext_commons::df_execution_err;
 
 use super::gather::BuildChunk;
 use super::output::{
@@ -30,7 +31,9 @@ use super::output::{
 };
 use crate::{
     broadcast_join_exec::Joiner,
-    common::{execution_context::WrappedLazyBatchSender, lazy::LazyBatchRef},
+    common::{
+        execution_context::WrappedLazyBatchSender, lazy::LazyBatchRef, timer_helper::TimerHelper,
+    },
     joins::{JoinParams, join_hash_map::JoinBuildRows, join_utils::JoinType},
 };
 
@@ -42,6 +45,52 @@ enum Output {
     },
     ProbeSelection,
     BuildSelection,
+}
+
+/// How a nested loop join shares build-side match state across tasks.
+///
+/// Each probe partition sees its own copy of the broadcast rows, so a join whose
+/// result depends on which build rows matched *any* probe row (build-side
+/// semi/anti/existence/outer) cannot be answered by one partition. Such joins run
+/// in two passes: every probe partition `Export`s its local match bitmap, the
+/// driver ORs them, and a single task `Import`s the global bitmap with an empty
+/// probe side to emit the build-side rows.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum BuildMatchedMode {
+    #[default]
+    None,
+    /// Track matches only; `finish` emits one row holding the packed bitmap.
+    Export,
+    /// Start from this packed bitmap (LSB-first, one bit per build row). An
+    /// empty bitmap means no build row matched.
+    Import(Arc<Vec<u8>>),
+}
+
+/// Packs a bitmap LSB-first into bytes, the format used by [`BuildMatchedMode`].
+pub fn pack_build_matched(bits: &BitSlice) -> Vec<u8> {
+    let mut bytes = vec![0u8; bits.len().div_ceil(8)];
+    for idx in bits.iter_ones() {
+        bytes[idx / 8] |= 1 << (idx % 8);
+    }
+    bytes
+}
+
+/// Unpacks a bitmap packed by [`pack_build_matched`]. An empty bitmap means no
+/// build row matched, which is what an empty probe side (no partitions) yields.
+pub(super) fn unpack_build_matched(bytes: &[u8], num_rows: usize) -> Result<BitVec> {
+    if bytes.is_empty() {
+        return Ok(BitVec::repeat(false, num_rows));
+    }
+    if bytes.len() != num_rows.div_ceil(8) {
+        return df_execution_err!(
+            "build matched bitmap has {} bytes, expected {} for {num_rows} build rows",
+            bytes.len(),
+            num_rows.div_ceil(8)
+        );
+    }
+    Ok((0..num_rows)
+        .map(|idx| bytes[idx / 8] & (1 << (idx % 8)) != 0)
+        .collect())
 }
 
 impl Output {
@@ -81,10 +130,58 @@ pub(crate) struct BnljJoiner {
     output: Output,
     can_match: bool,
     build_matched: BitVec,
+    export_build_matched: bool,
     output_rows: usize,
 }
 
 impl BnljJoiner {
+    /// Applies a [`BuildMatchedMode`]. Only joins that track build-side matches
+    /// (build-side semi/anti/existence and build-outer joins) accept a mode.
+    pub(crate) fn with_build_matched_mode(mut self, mode: BuildMatchedMode) -> Result<Self> {
+        let tracks_build = matches!(
+            self.output,
+            Output::BuildSelection
+                | Output::Pairs {
+                    build_outer: true,
+                    ..
+                }
+        );
+        match mode {
+            BuildMatchedMode::None => {}
+            BuildMatchedMode::Export => {
+                if self.output != Output::BuildSelection {
+                    return df_execution_err!(
+                        "exporting build matches requires a build-side semi join, got {:?}",
+                        self.params.join_type
+                    );
+                }
+                self.export_build_matched = true;
+            }
+            BuildMatchedMode::Import(bytes) => {
+                if !tracks_build {
+                    return df_execution_err!(
+                        "importing build matches requires a join that emits build rows, got {:?}",
+                        self.params.join_type
+                    );
+                }
+                self.build_matched = unpack_build_matched(&bytes, self.rows().num_rows())?;
+            }
+        }
+        Ok(self)
+    }
+
+    async fn send_build_matched(&mut self, timer: &Time) -> Result<()> {
+        let packed = pack_build_matched(&self.build_matched);
+        let batch = RecordBatch::try_new(
+            self.params.output_schema.clone(),
+            vec![Arc::new(BinaryArray::from_vec(vec![packed.as_slice()]))],
+        )?;
+        timer
+            .exclude_timer_async(self.sender.send(Arc::new(batch)))
+            .await;
+        self.output_rows += 1;
+        Ok(())
+    }
     pub(crate) fn new(
         broadcast_side: JoinSide,
         mut params: JoinParams,
@@ -117,6 +214,7 @@ impl BnljJoiner {
             output,
             can_match,
             build_matched,
+            export_build_matched: false,
             output_rows: 0,
         }
     }
@@ -347,6 +445,10 @@ impl Joiner for BnljJoiner {
 
     async fn finish(self: Pin<&mut Self>, timer: &Time) -> Result<()> {
         let this = self.get_mut();
+        if this.export_build_matched {
+            let _output_timer = timer.timer();
+            return this.send_build_matched(timer).await;
+        }
         if this.build_matched.is_empty() {
             return Ok(());
         }

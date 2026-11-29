@@ -24,6 +24,7 @@ import org.apache.spark.TaskContext
 import org.apache.spark.sql.Row
 import org.apache.spark.sql.auron.NativeHelper
 import org.apache.spark.sql.auron.Shims
+import org.apache.spark.sql.auron.join.JoinBuildSides
 import org.apache.spark.sql.auron.join.JoinBuildSides.{JoinBuildLeft, JoinBuildRight}
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{Ascending, SortOrder}
@@ -46,12 +47,13 @@ class AuronBroadcastNestedLoopJoinSuite extends AuronJoinConditionTestBase {
       ("right outer", "l", true),
       ("left semi", "r", true),
       ("left anti", "r", true),
-      ("left outer", "l", false),
-      ("right outer", "r", false),
-      ("left semi", "l", false),
-      ("left anti", "l", false),
-      ("full outer", "l", false),
-      ("full outer", "r", false))) {
+      // These return broadcast-side rows, so they need matches from every probe partition.
+      ("left outer", "l", true),
+      ("right outer", "r", true),
+      ("left semi", "l", true),
+      ("left anti", "l", true),
+      ("full outer", "l", true),
+      ("full outer", "r", true))) {
     test(s"conditional BNLJ $joinType building $buildAlias with multiple probe partitions") {
       withSQLConf(
         "spark.sql.adaptive.enabled" -> "false",
@@ -73,10 +75,11 @@ class AuronBroadcastNestedLoopJoinSuite extends AuronJoinConditionTestBase {
             .repartition(2)
             .createOrReplaceTempView("bnlj_right")
 
-          val df = checkSparkAnswer(s"""
+          val query = s"""
               |SELECT /*+ BROADCAST($buildAlias) */ *
               |FROM bnlj_left l $joinType JOIN bnlj_right r ON l.k < r.k
-              |""".stripMargin)
+              |""".stripMargin
+          val df = checkSparkAnswer(query)
           val plan = df.queryExecution.executedPlan
           val nativeJoin = collectFirst(plan) { case join: NativeBroadcastJoinExec => join }
           val sparkJoin = collectFirst(plan) { case join: BroadcastNestedLoopJoinExec => join }
@@ -98,11 +101,74 @@ class AuronBroadcastNestedLoopJoinSuite extends AuronJoinConditionTestBase {
             assert(orderedProbe.outputOrdering.nonEmpty)
             assert(orderedJoin.outputOrdering.isEmpty)
             assert(sparkJoin.isEmpty, plan.toString)
+            // with the feature disabled, joins returning broadcast-side rows fall back
+            withSQLConf("spark.auron.enable.bnlj.broadcastSideOutput" -> "false") {
+              val fallbackPlan = checkSparkAnswer(query).queryExecution.executedPlan
+              val returnsBroadcastRows =
+                !JoinBuildSides.supportsBroadcastJoin(nativeJoin.get.joinType, expectedBuildSide)
+              val fallbackJoin = collectFirst(fallbackPlan) {
+                case join: NativeBroadcastJoinExec =>
+                  join
+              }
+              assert(fallbackJoin.isEmpty == returnsBroadcastRows, fallbackPlan.toString)
+            }
           } else {
             assert(nativeJoin.isEmpty, plan.toString)
             assert(sparkJoin.isDefined, plan.toString)
             assert(Shims.get.getJoinBuildSide(sparkJoin.get) == expectedBuildSide)
           }
+        }
+      }
+    }
+  }
+
+  // Parquet tables, so that both sides are native scans. The right table is written as two
+  // files, read as two partitions; an empty table is read as no partitions.
+  private def withBnljTables(
+      leftRows: Seq[Integer],
+      rightRows: Seq[Integer])(f: => Unit): Unit = {
+    withSQLConf(
+      "spark.sql.adaptive.enabled" -> "false",
+      "spark.sql.files.openCostInBytes" -> (128L * 1024 * 1024).toString,
+      "spark.auron.enable.bnlj" -> "true",
+      "spark.auron.enable.broadcastExchange" -> "true") {
+      withTable("bnlj_left", "bnlj_right") {
+        sql("CREATE TABLE bnlj_left (k INT) USING parquet")
+        sql("CREATE TABLE bnlj_right (k INT) USING parquet")
+        leftRows.toDF("k").coalesce(1).write.insertInto("bnlj_left")
+        if (rightRows.nonEmpty) {
+          rightRows.toDF("k").repartition(2).write.insertInto("bnlj_right")
+        }
+        f
+      }
+    }
+  }
+
+  private def nativeJoinBuildingLeft(
+      df: org.apache.spark.sql.DataFrame): NativeBroadcastJoinExec = {
+    val plan = df.queryExecution.executedPlan
+    val join = collectFirst(plan) { case join: NativeBroadcastJoinExec => join }
+    assert(join.exists(_.broadcastSide == JoinBuildLeft), plan.toString)
+    join.get
+  }
+
+  // apache/auron#1807: a join returning broadcast-side rows must still return them when the
+  // probe side has no partitions or no rows, or when the join has no condition.
+  for ((probeName, rightRows, rightFilter, condition) <- Seq(
+      ("no partitions", Seq.empty[Integer], "true", "l.k < r.k"),
+      ("no rows", Seq[Integer](5, 6), "r.k < 0", "l.k < r.k"),
+      ("no partitions", Seq.empty[Integer], "true", "true"),
+      ("rows", Seq[Integer](2, null, 4), "true", "true"))) {
+    test(s"BNLJ returning broadcast-side rows with a probe side with $probeName, ON $condition") {
+      withBnljTables(Seq[Integer](null, 0, 1, 1, 3), rightRows) {
+        val probe = s"(SELECT * FROM bnlj_right r WHERE $rightFilter)"
+        for (joinType <- Seq("left anti", "left semi", "left outer", "full outer")) {
+          val join = nativeJoinBuildingLeft(checkSparkAnswer(s"""
+              |SELECT /*+ BROADCAST(l) */ *
+              |FROM bnlj_left l $joinType JOIN $probe r ON $condition
+              |""".stripMargin))
+          val probePartitions = NativeHelper.executeNative(join.right).getNumPartitions
+          assert((probePartitions == 0) == rightRows.isEmpty, join.toString)
         }
       }
     }

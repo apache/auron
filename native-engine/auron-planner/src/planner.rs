@@ -66,7 +66,7 @@ use datafusion_ext_plans::{
     },
     agg_exec::AggExec,
     broadcast_join_build_hash_map_exec::BroadcastJoinBuildHashMapExec,
-    broadcast_join_exec::BroadcastJoinExec,
+    broadcast_join_exec::{BroadcastJoinExec, BuildMatchedMode},
     debug_exec::DebugExec,
     empty_partitions_exec::EmptyPartitionsExec,
     expand_exec::ExpandExec,
@@ -443,6 +443,17 @@ impl PhysicalPlanner {
                 } else {
                     plan
                 };
+                let build_matched_mode =
+                    match protobuf::BuildMatchedMode::try_from(broadcast_join.build_matched_mode)
+                        .map_err(|_| proto_error("invalid BuildMatchedMode"))?
+                    {
+                        protobuf::BuildMatchedMode::BuildMatchedNone => BuildMatchedMode::None,
+                        protobuf::BuildMatchedMode::BuildMatchedExport => BuildMatchedMode::Export,
+                        protobuf::BuildMatchedMode::BuildMatchedImport => {
+                            BuildMatchedMode::Import(Arc::new(broadcast_join.build_matched.clone()))
+                        }
+                    };
+                let plan = plan.with_build_matched_mode(build_matched_mode)?;
                 Ok(Arc::new(
                     plan.with_required_reserved_order(required_reserved_order),
                 ))
