@@ -2398,6 +2398,39 @@ class AuronFunctionSuite extends AuronQueryTest with BaseAuronSQLSuite {
     }
   }
 
+  test("make_timestamp falls back for out-of-range seconds columns") {
+    withSQLConf(
+      SQLConf.SESSION_LOCAL_TIMEZONE.key -> "UTC",
+      "spark.sql.ansi.enabled" -> "false") {
+      withTable("t1") {
+        sql(s"create table t1(s $makeTimestampSecondsType) using parquet")
+        sql("insert into t1 values (0), (59.123456), (60), (60.000001), (-0.000001), (null)")
+        if (AuronTestUtils.isSparkV32OrGreater) {
+          sql(
+            "insert into t1 values (4294967296.000000), (4294967296.123456), " +
+              "(-4294967296.000000), (4294.967296)")
+        }
+        val timestamp = "make_timestamp(1970, 1, 1, 0, 0, s, 'UTC')"
+        for (mode <- Seq("CODEGEN_ONLY", "NO_CODEGEN")) {
+          withSQLConf(
+            "spark.sql.codegen.factoryMode" -> mode,
+            "spark.sql.codegen.wholeStage" -> (mode == "CODEGEN_ONLY").toString) {
+            val df = checkSparkAnswerAndOperator(s"select $timestamp from t1")
+            checkSparkAnswerAndOperator(
+              s"select s from t1 where $timestamp = timestamp'1970-01-01 00:00:00'")
+            val converted = NativeConverters.convertExpr(
+              df.queryExecution.analyzed.expressions.head.children.head)
+            assert(converted.hasCase)
+            assert(
+              converted.getCase.getWhenThenExpr(0).getThenExpr.getScalarFunction.getName ==
+                "Spark_MakeTimestamp")
+            assert(converted.getCase.getElseExpr.hasSparkUdfWrapperExpr)
+          }
+        }
+      }
+    }
+  }
+
   test("make_timestamp fixed offset year boundaries and rollover match Spark") {
     withSQLConf("spark.sql.ansi.enabled" -> "false") {
       withTable("t1") {

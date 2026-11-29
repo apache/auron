@@ -67,6 +67,7 @@ import org.apache.spark.sql.types.BooleanType
 import org.apache.spark.sql.types.ByteType
 import org.apache.spark.sql.types.DataType
 import org.apache.spark.sql.types.DateType
+import org.apache.spark.sql.types.Decimal
 import org.apache.spark.sql.types.DecimalType
 import org.apache.spark.sql.types.DoubleType
 import org.apache.spark.sql.types.FloatType
@@ -1567,18 +1568,33 @@ object NativeConverters extends Logging {
     }
     // Preserve Spark's extended-year behavior outside the documented range.
     val (minYear, maxYear) = (1, 9999)
-    if (expr.year.foldable) {
-      val year = expr.year.eval()
-      return if (year == null || (year.asInstanceOf[Int] >= minYear &&
-          year.asInstanceOf[Int] <= maxYear)) {
-        nativeExpr
-      } else {
-        fallback(expr)
-      }
-    }
-    val inRange = And(
+    val yearInRange = And(
       GreaterThanOrEqual(expr.year, Literal(minYear)),
       LessThanOrEqual(expr.year, Literal(maxYear)))
+    // Spark can wrap out-of-range decimal seconds when converting them to Int.
+    val secondsType = expr.sec.dataType.asInstanceOf[DecimalType]
+    val maxSeconds =
+      Literal(Decimal(BigDecimal(60), secondsType.precision, secondsType.scale), secondsType)
+    val secondsInRange = And(
+      GreaterThanOrEqual(expr.sec, Literal.default(secondsType)),
+      LessThanOrEqual(expr.sec, maxSeconds))
+    val (constantBounds, rowBounds) = Seq(yearInRange, secondsInRange).partition(_.foldable)
+    val constantsSupported =
+      try !constantBounds.exists(_.eval() == false)
+      catch {
+        case NonFatal(_) => false
+      }
+    if (!constantsSupported) {
+      return fallback(expr)
+    }
+    if (rowBounds.isEmpty) {
+      return nativeExpr
+    }
+    // Row group statistics cannot evaluate the Spark fallback branch.
+    if (isPruningExpr) {
+      return fallback(expr)
+    }
+    val inRange = rowBounds.reduceLeft(And(_, _))
     buildExprNode {
       _.setCase(
         pb.PhysicalCaseNode

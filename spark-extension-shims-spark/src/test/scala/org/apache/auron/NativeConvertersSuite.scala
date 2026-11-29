@@ -153,7 +153,7 @@ class NativeConvertersSuite
     }
   }
 
-  test("make_timestamp guards years outside the native timezone range") {
+  test("make_timestamp guards years and seconds outside the native range") {
     withSQLConf(
       "spark.auron.enableNativeDateTimeFunctions" -> "true",
       "spark.auron.udf.singleChildFallback.enabled" -> "true") {
@@ -171,6 +171,9 @@ class NativeConvertersSuite
       val future = sql(
         "select make_timestamp(10000, 7, 1, 12, 0, 0, '+05:30')").queryExecution.analyzed.expressions.head.children.head
       assert(NativeConverters.convertExpr(future).hasSparkUdfWrapperExpr)
+      val invalidSeconds = sql(
+        "select make_timestamp(y, 7, 1, 12, 0, 60.000001, '+05:30') from (select 2024 as y)").queryExecution.analyzed.expressions.head.children.head
+      assert(NativeConverters.convertExpr(invalidSeconds).hasSparkUdfWrapperExpr)
     }
   }
 
