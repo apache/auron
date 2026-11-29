@@ -29,6 +29,7 @@ use arrow::{
 };
 use arrow_schema::SchemaRef;
 use async_trait::async_trait;
+use auron_jni_bridge::conf::{self, BooleanConf, IntConf};
 use auron_memmgr::MemManager;
 use datafusion::{
     common::{JoinSide, Result, Statistics},
@@ -53,8 +54,12 @@ use parking_lot::Mutex;
 use crate::{
     broadcast_join_build_hash_map_exec::execute_build_hash_map,
     common::{
-        column_pruning::ExecuteWithColumnPruning,
-        execution_context::{ExecutionContext, WrappedRecordBatchSender},
+        execution_context::{ExecutionContext, WrappedLazyBatchSender},
+        lazy::{
+            LazyBatchRef, LazyBatchStreamAdapter, SendableLazyBatchStream, concat_batches,
+            materialize_stream,
+        },
+        optimized_batch::{ExecuteOptimizedProps, into_lazy_stream, materialize_optimized_stream},
         stream_exec::create_record_batch_stream_exec,
         timer_helper::TimerHelper,
     },
@@ -72,6 +77,7 @@ use crate::{
                 RProbedRightSemiJoiner,
             },
         },
+        bnlj::BnljJoiner,
         bucket_repartitioner::BucketRepartitioner,
         bucketed_group::{
             NUM_BUCKETS, append_bucket_id_column, bucket_schema, remove_last_column,
@@ -80,13 +86,20 @@ use crate::{
         filter_read_columns,
         join_filter::JoinFilter as PreparedJoinFilter,
         join_hash_map::{
-            JoinHashMap, join_data_schema, join_hash_map_schema, peek_is_hybrid_join,
-            split_hash_map_batch_by_group,
+            JoinBuildRows, JoinHashMap, join_data_schema, join_hash_map_schema,
+            peek_is_hybrid_join, split_hash_map_batch_by_group,
         },
         join_utils::{JoinType, JoinType::*},
     },
     sort_exec::create_default_ascending_sort_exec,
 };
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BuildInput {
+    Local,
+    BroadcastHashMap,
+    BroadcastRows,
+}
 
 #[derive(Debug)]
 pub struct BroadcastJoinExec {
@@ -96,8 +109,8 @@ pub struct BroadcastJoinExec {
     join_type: JoinType,
     broadcast_side: JoinSide,
     schema: SchemaRef,
-    is_built: bool, // true for BroadcastHashJoin, false for ShuffledHashJoin
-    cached_build_hash_map_id: Option<String>,
+    build_input: BuildInput,
+    cached_build_id: Option<String>,
     is_null_aware_anti_join: bool,
     join_filter: Option<JoinFilter>,
     // preserve probe-side row order even when falling back to a hybrid join
@@ -115,7 +128,7 @@ impl BroadcastJoinExec {
         join_type: JoinType,
         broadcast_side: JoinSide,
         is_built: bool,
-        cached_build_hash_map_id: Option<String>,
+        cached_build_id: Option<String>,
         is_null_aware_anti_join: bool,
         join_filter: Option<JoinFilter>,
     ) -> Result<Self> {
@@ -126,14 +139,32 @@ impl BroadcastJoinExec {
             join_type,
             broadcast_side,
             schema,
-            is_built,
-            cached_build_hash_map_id,
+            build_input: if is_built {
+                BuildInput::BroadcastHashMap
+            } else {
+                BuildInput::Local
+            },
+            cached_build_id,
             is_null_aware_anti_join,
             join_filter,
             required_reserved_order: false,
             metrics: ExecutionPlanMetricsSet::new(),
             props: OnceCell::new(),
         })
+    }
+
+    /// Consume the original Arrow batches supplied by an identity broadcast exchange.
+    pub fn with_broadcast_rows(mut self) -> Result<Self> {
+        if self.build_input == BuildInput::Local
+            || !self.on.is_empty()
+            || self.is_null_aware_anti_join
+        {
+            return df_execution_err!(
+                "broadcast rows require a keyless broadcast nested loop join"
+            );
+        }
+        self.build_input = BuildInput::BroadcastRows;
+        Ok(self)
     }
 
     /// Keep the probe side's row order in the output, even if this join falls
@@ -160,12 +191,16 @@ impl BroadcastJoinExec {
         let left = self.left.schema();
         let right = self.right.schema();
         (
-            if self.is_built && self.broadcast_side == JoinSide::Left {
+            if self.build_input == BuildInput::BroadcastHashMap
+                && self.broadcast_side == JoinSide::Left
+            {
                 join_data_schema(&left)
             } else {
                 left
             },
-            if self.is_built && self.broadcast_side == JoinSide::Right {
+            if self.build_input == BuildInput::BroadcastHashMap
+                && self.broadcast_side == JoinSide::Right
+            {
                 join_data_schema(&right)
             } else {
                 right
@@ -195,17 +230,12 @@ impl BroadcastJoinExec {
             })
             .collect::<Result<_>>()?;
 
+        let (left_data_schema, right_data_schema) = self.data_schemas();
         let projection = JoinProjection::try_new(
             self.join_type,
             &self.schema,
-            &match self.broadcast_side {
-                JoinSide::Left if self.is_built => join_data_schema(&left_schema),
-                _ => left_schema.clone(),
-            },
-            &match self.broadcast_side {
-                JoinSide::Right if self.is_built => join_data_schema(&right_schema),
-                _ => right_schema.clone(),
-            },
+            &left_data_schema,
+            &right_data_schema,
             projection,
         )?;
 
@@ -233,6 +263,20 @@ impl BroadcastJoinExec {
         context: Arc<TaskContext>,
         projection: Vec<usize>,
     ) -> Result<SendableRecordBatchStream> {
+        Ok(materialize_stream(self.execute_optimized(
+            partition,
+            context,
+            Some(projection),
+        )?))
+    }
+
+    pub fn execute_optimized(
+        &self,
+        partition: usize,
+        context: Arc<TaskContext>,
+        projection: Option<Vec<usize>>,
+    ) -> Result<SendableLazyBatchStream> {
+        let projection = projection.unwrap_or_else(|| (0..self.schema.fields().len()).collect());
         let mut join_params = self.create_join_params(&projection)?;
         let exec_ctx = ExecutionContext::new(
             context,
@@ -256,13 +300,13 @@ impl BroadcastJoinExec {
         let left = self.left.clone();
         let right = self.right.clone();
         let broadcast_side = self.broadcast_side;
-        let is_built = self.is_built;
-        let cached_build_hash_map_id = self.cached_build_hash_map_id.clone();
+        let build_input = self.build_input;
+        let cached_build_id = self.cached_build_id.clone();
         let required_reserved_order = self.required_reserved_order;
 
         let exec_ctx_cloned = exec_ctx.clone();
-        let output_stream = exec_ctx_cloned.clone().output_with_sender(
-            if is_built {
+        let output_stream = exec_ctx_cloned.clone().output_lazy_with_sender(
+            if build_input != BuildInput::Local {
                 "BroadcastJoin"
             } else {
                 "HashJoin"
@@ -274,26 +318,15 @@ impl BroadcastJoinExec {
                     right,
                     join_params,
                     broadcast_side,
-                    cached_build_hash_map_id,
-                    is_built,
+                    cached_build_id,
+                    build_input,
                     required_reserved_order,
                     exec_ctx_cloned,
                     sender,
                 )
             },
         );
-        Ok(exec_ctx.coalesce_with_default_batch_size(output_stream))
-    }
-}
-
-impl ExecuteWithColumnPruning for BroadcastJoinExec {
-    fn execute_projected(
-        &self,
-        partition: usize,
-        context: Arc<TaskContext>,
-        projection: &[usize],
-    ) -> Result<SendableRecordBatchStream> {
-        self.execute_with_projection(partition, context, projection.to_vec())
+        Ok(output_stream)
     }
 }
 
@@ -338,21 +371,31 @@ impl ExecutionPlan for BroadcastJoinExec {
         self: Arc<Self>,
         children: Vec<Arc<dyn ExecutionPlan>>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
-        Ok(Arc::new(
-            Self::try_new(
-                self.schema.clone(),
-                children[0].clone(),
-                children[1].clone(),
-                self.on.iter().cloned().collect(),
-                self.join_type,
-                self.broadcast_side,
-                self.is_built,
-                None,
-                self.is_null_aware_anti_join,
-                self.join_filter.clone(),
-            )?
-            .with_required_reserved_order(self.required_reserved_order),
-        ))
+        let same_build = match self.broadcast_side {
+            JoinSide::Left => Arc::ptr_eq(&self.left, &children[0]),
+            JoinSide::Right => Arc::ptr_eq(&self.right, &children[1]),
+            JoinSide::None => false,
+        };
+        let mut plan = Self::try_new(
+            self.schema.clone(),
+            children[0].clone(),
+            children[1].clone(),
+            self.on.clone(),
+            self.join_type,
+            self.broadcast_side,
+            self.build_input != BuildInput::Local,
+            if same_build {
+                self.cached_build_id.clone()
+            } else {
+                None
+            },
+            self.is_null_aware_anti_join,
+            self.join_filter.clone(),
+        )?;
+        plan.build_input = self.build_input;
+        Ok(Arc::new(plan.with_required_reserved_order(
+            self.required_reserved_order,
+        )))
     }
 
     fn execute(
@@ -374,7 +417,7 @@ impl DisplayAs for BroadcastJoinExec {
         write!(
             f,
             "{}",
-            if self.is_built {
+            if self.build_input != BuildInput::Local {
                 "BroadcastJoin"
             } else {
                 "HashJoin"
@@ -387,9 +430,18 @@ fn create_joiner(
     broadcast_side: JoinSide,
     join_params: JoinParams,
     map: Arc<JoinHashMap>,
-    sender: Arc<WrappedRecordBatchSender>,
-) -> Pin<Box<dyn Joiner + Send>> {
-    match broadcast_side {
+    sender: Arc<WrappedLazyBatchSender>,
+) -> Result<Pin<Box<dyn Joiner + Send>>> {
+    if join_params.left_keys.is_empty() {
+        let rows = Arc::new(map.materialized_build_rows()?);
+        return Ok(Box::pin(BnljJoiner::new(
+            broadcast_side,
+            join_params,
+            rows,
+            sender,
+        )));
+    }
+    Ok(match broadcast_side {
         JoinSide::Left => match join_params.join_type {
             Inner => Box::pin(RProbedInnerJoiner::new(join_params, map, sender)),
             Left => Box::pin(RProbedLeftJoiner::new(join_params, map, sender)),
@@ -413,28 +465,26 @@ fn create_joiner(
             Existence => Box::pin(LProbedExistenceJoiner::new(join_params, map, sender)),
         },
         JoinSide::None => unreachable!(),
-    }
+    })
 }
 
-async fn execute_join_with_map(
+async fn probe_build(
     probed_plan: Arc<dyn ExecutionPlan>,
-    map: Arc<JoinHashMap>,
-    join_params: JoinParams,
-    broadcast_side: JoinSide,
+    mut joiner: Pin<Box<dyn Joiner + Send>>,
     exec_ctx: Arc<ExecutionContext>,
     probed_side_hash_time: Time,
     probed_side_search_time: Time,
     probed_side_compare_time: Time,
     build_output_time: Time,
-    sender: Arc<WrappedRecordBatchSender>,
 ) -> Result<()> {
     let elapsed_compute = exec_ctx.baseline_metrics().elapsed_compute().clone();
     let _timer = elapsed_compute.timer();
 
-    let mut joiner = create_joiner(broadcast_side, join_params, map, sender);
-
     if !joiner.can_early_stop() {
-        let mut probed = exec_ctx.stat_input(exec_ctx.execute(&probed_plan)?);
+        let mut probed = into_lazy_stream(exec_ctx.execute_optimized(
+            &probed_plan,
+            &ExecuteOptimizedProps::default().with_input_stats(true),
+        )?);
         while !joiner.can_early_stop()
             && let Some(batch) = exec_ctx
                 .baseline_metrics()
@@ -481,7 +531,7 @@ async fn execute_join_with_hybrid_join(
     probed_side_search_time: Time,
     probed_side_compare_time: Time,
     build_output_time: Time,
-    sender: Arc<WrappedRecordBatchSender>,
+    sender: Arc<WrappedLazyBatchSender>,
 ) -> Result<()> {
     let elapsed_compute = exec_ctx.baseline_metrics().elapsed_compute().clone();
     let _timer = elapsed_compute.timer();
@@ -515,22 +565,31 @@ async fn execute_join_with_hybrid_join(
     };
 
     if !required_reserved_order {
-        return run_hybrid_join(
-            probed_plan,
-            built,
-            join_params,
-            broadcast_side,
-            map_keys,
-            probe_keys,
-            false,
-            exec_ctx,
-            probed_side_hash_time,
-            probed_side_search_time,
-            probed_side_compare_time,
-            build_output_time,
-            sender,
-        )
-        .await;
+        let run_ctx = exec_ctx.clone();
+        let mut output = materialize_stream(exec_ctx.output_lazy_with_sender(
+            "HybridJoin",
+            move |collector| {
+                run_hybrid_join(
+                    probed_plan,
+                    built,
+                    join_params,
+                    broadcast_side,
+                    map_keys,
+                    probe_keys,
+                    false,
+                    run_ctx,
+                    probed_side_hash_time,
+                    probed_side_search_time,
+                    probed_side_compare_time,
+                    build_output_time,
+                    collector,
+                )
+            },
+        ));
+        while let Some(batch) = output.next().await.transpose()? {
+            sender.send(Arc::new(batch)).await;
+        }
+        return Ok(());
     }
 
     // Sort the ~ROW_NUM-carrying output back into probe order with a
@@ -540,25 +599,27 @@ async fn execute_join_with_hybrid_join(
     // columns silently corrupts past arrow's 2GB offset limit.
     let augmented_schema = join_params.projection.schema.clone();
     let exec_ctx_join = exec_ctx.clone();
-    let unsorted_stream = exec_ctx
-        .with_new_output_schema(augmented_schema)
-        .output_with_sender("HybridJoin", move |collector| {
-            run_hybrid_join(
-                probed_plan,
-                built,
-                join_params,
-                broadcast_side,
-                map_keys,
-                probe_keys,
-                true,
-                exec_ctx_join,
-                probed_side_hash_time,
-                probed_side_search_time,
-                probed_side_compare_time,
-                build_output_time,
-                collector,
-            )
-        });
+    let unsorted_stream = materialize_stream(
+        exec_ctx
+            .with_new_output_schema(augmented_schema)
+            .output_lazy_with_sender("HybridJoin", move |collector| {
+                run_hybrid_join(
+                    probed_plan,
+                    built,
+                    join_params,
+                    broadcast_side,
+                    map_keys,
+                    probe_keys,
+                    true,
+                    exec_ctx_join,
+                    probed_side_hash_time,
+                    probed_side_search_time,
+                    probed_side_compare_time,
+                    build_output_time,
+                    collector,
+                )
+            }),
+    );
 
     let unsorted_exec = create_record_batch_stream_exec(unsorted_stream, exec_ctx.partition_id())?;
     let row_num_col: PhysicalExprRef = Arc::new(Column::new(ROW_NUM_COLUMN_NAME, row_num_col_idx));
@@ -585,7 +646,10 @@ async fn execute_join_with_hybrid_join(
                     .map(|(_, col)| col.clone())
                     .collect();
                 sender
-                    .send(RecordBatch::try_new(output_schema.clone(), data_columns)?)
+                    .send(Arc::new(RecordBatch::try_new(
+                        output_schema.clone(),
+                        data_columns,
+                    )?))
                     .await;
             }
             Result::<()>::Ok(())
@@ -609,7 +673,7 @@ async fn run_hybrid_join(
     probed_side_search_time: Time,
     probed_side_compare_time: Time,
     build_output_time: Time,
-    sender: Arc<WrappedRecordBatchSender>,
+    sender: Arc<WrappedLazyBatchSender>,
 ) -> Result<()> {
     // hash-map-batch schema (data columns + ~TABLE) for the empty
     // JoinHashMap used by the probe-only tail group.
@@ -630,7 +694,10 @@ async fn run_hybrid_join(
         bucket_schema(&probed_schema)
     };
     let mut next_row_num = 0u64;
-    let mut bucketed_probe_input = exec_ctx.execute(&probed_plan)?.map(move |batch| {
+    let mut bucketed_probe_input = materialize_optimized_stream(
+        exec_ctx.execute_optimized(&probed_plan, &ExecuteOptimizedProps::default())?,
+    )
+    .map(move |batch| {
         batch.and_then(|batch| {
             let batch = if required_reserved_order {
                 append_row_num_column(batch, &mut next_row_num)?
@@ -696,7 +763,12 @@ async fn run_hybrid_join(
         } else {
             JoinHashMap::load_from_hash_map_batches(group_batches, &map_keys)?
         });
-        let mut joiner = create_joiner(broadcast_side, join_params.clone(), map, sender.clone());
+        // NULL-aware anti joins have one key. Its NULLs are in bucket 0,
+        // so they are encountered before any probe rows can be emitted.
+        if join_params.is_null_aware_anti_join && map.has_null_keys() {
+            return Ok(());
+        }
+        let mut joiner = create_joiner(broadcast_side, join_params.clone(), map, sender.clone())?;
 
         // probe data left over from the previous group, if it belongs here
         if let Some(pending) = pending_probe.take() {
@@ -706,7 +778,7 @@ async fn run_hybrid_join(
                 joiner
                     .as_mut()
                     .join(
-                        remove_last_column(lo),
+                        Arc::new(remove_last_column(lo)),
                         &probed_side_hash_time,
                         &probed_side_search_time,
                         &probed_side_compare_time,
@@ -730,7 +802,7 @@ async fn run_hybrid_join(
                         joiner
                             .as_mut()
                             .join(
-                                remove_last_column(lo),
+                                Arc::new(remove_last_column(lo)),
                                 &probed_side_hash_time,
                                 &probed_side_search_time,
                                 &probed_side_compare_time,
@@ -758,13 +830,13 @@ async fn run_hybrid_join(
     // still be visited once, to preserve outer/anti/existence semantics.
     if pending_probe.is_some() || !probe_exhausted {
         let empty_map = Arc::new(JoinHashMap::create_empty(hash_map_schema, &map_keys)?);
-        let mut joiner = create_joiner(broadcast_side, join_params, empty_map, sender);
+        let mut joiner = create_joiner(broadcast_side, join_params, empty_map, sender)?;
 
         if let Some(pending) = pending_probe.take() {
             joiner
                 .as_mut()
                 .join(
-                    remove_last_column(pending),
+                    Arc::new(remove_last_column(pending)),
                     &probed_side_hash_time,
                     &probed_side_search_time,
                     &probed_side_compare_time,
@@ -778,7 +850,7 @@ async fn run_hybrid_join(
                     joiner
                         .as_mut()
                         .join(
-                            remove_last_column(batch),
+                            Arc::new(remove_last_column(batch)),
                             &probed_side_hash_time,
                             &probed_side_search_time,
                             &probed_side_compare_time,
@@ -900,11 +972,11 @@ async fn execute_join(
     right: Arc<dyn ExecutionPlan>,
     join_params: JoinParams,
     broadcast_side: JoinSide,
-    cached_build_hash_map_id: Option<String>,
-    is_built: bool,
+    cached_build_id: Option<String>,
+    build_input: BuildInput,
     required_reserved_order: bool,
     exec_ctx: Arc<ExecutionContext>,
-    sender: Arc<WrappedRecordBatchSender>,
+    sender: Arc<WrappedLazyBatchSender>,
 ) -> Result<()> {
     let build_time = exec_ctx.register_timer_metric("build_hash_map_time");
     let probed_side_hash_time = exec_ctx.register_timer_metric("probed_side_hash_time");
@@ -917,6 +989,21 @@ async fn execute_join(
         JoinSide::Right => (left, right),
         JoinSide::None => unreachable!(),
     };
+    if build_input == BuildInput::BroadcastRows {
+        let rows =
+            collect_broadcast_rows(cached_build_id.as_deref(), &exec_ctx, &built_plan).await?;
+        let joiner = BnljJoiner::new(broadcast_side, join_params, rows, sender);
+        return probe_build(
+            probed_plan,
+            Box::pin(joiner),
+            exec_ctx,
+            probed_side_hash_time,
+            probed_side_search_time,
+            probed_side_compare_time,
+            build_output_time,
+        )
+        .await;
+    }
     let map_keys = match broadcast_side {
         JoinSide::Left => join_params.left_keys.clone(),
         JoinSide::Right => join_params.right_keys.clone(),
@@ -928,41 +1015,34 @@ async fn execute_join(
         JoinSide::None => unreachable!(),
     };
 
-    let built_input = if is_built {
-        exec_ctx.stat_input(exec_ctx.execute(&built_plan)?)
+    let built_collected = if build_input == BuildInput::BroadcastHashMap {
+        let built_input = exec_ctx.stat_input(materialize_optimized_stream(
+            exec_ctx.execute_optimized(&built_plan, &ExecuteOptimizedProps::default())?,
+        ));
+        collect_join_hash_map(
+            Box::pin(built_input.peekable()),
+            cached_build_id,
+            &map_keys,
+            build_time,
+        )
+        .await?
     } else {
-        let data_input = exec_ctx.stat_input(exec_ctx.execute(&built_plan)?);
-        let built_schema = join_hash_map_schema(&data_input.schema());
-        execute_build_hash_map(
-            data_input,
-            map_keys.clone(),
-            exec_ctx.with_new_output_schema(built_schema),
-            build_time.clone(),
-        )?
+        collect_lazy_build(built_plan, &map_keys, exec_ctx.clone(), build_time).await?
     };
-    let built_collected = collect_join_hash_map(
-        Box::pin(built_input.peekable()),
-        cached_build_hash_map_id.filter(|_| is_built),
-        &map_keys,
-        build_time,
-    )
-    .await?;
 
     match built_collected {
         CollectJoinHashMapResult::Map(map) => {
-            let join_with_map = execute_join_with_map(
+            let joiner = create_joiner(broadcast_side, join_params, map, sender)?;
+            probe_build(
                 probed_plan,
-                map,
-                join_params,
-                broadcast_side,
+                joiner,
                 exec_ctx,
                 probed_side_hash_time,
                 probed_side_search_time,
                 probed_side_compare_time,
                 build_output_time,
-                sender,
-            );
-            join_with_map.await?;
+            )
+            .await?;
         }
         CollectJoinHashMapResult::BucketedGroups(stream) => {
             let built_input = Box::pin(RecordBatchStreamAdapter::new(
@@ -990,18 +1070,97 @@ async fn execute_join(
     Ok(())
 }
 
+async fn collect_lazy_build(
+    plan: Arc<dyn ExecutionPlan>,
+    keys: &[PhysicalExprRef],
+    exec_ctx: Arc<ExecutionContext>,
+    build_time: Time,
+) -> Result<CollectJoinHashMapResult> {
+    let mut input = into_lazy_stream(exec_ctx.execute_optimized(
+        &plan,
+        &ExecuteOptimizedProps::default().with_input_stats(true),
+    )?);
+    let schema = input.schema();
+    let hybrid_enabled = conf::HYBRID_JOIN_ENABLE.value().unwrap_or(false);
+    let row_threshold = conf::HYBRID_JOIN_ROWS_THRESHOLD.value().unwrap_or(i32::MAX) as usize;
+    let mem_threshold = conf::HYBRID_JOIN_MEM_SIZE_THRESHOLD
+        .value()
+        .unwrap_or(i32::MAX) as usize;
+    let mut batches = Vec::new();
+    let mut rows = 0usize;
+    let mut bytes = 0usize;
+    while let Some(batch) = build_time
+        .exclude_timer_async(input.next())
+        .await
+        .transpose()?
+    {
+        rows = rows.saturating_add(batch.num_rows());
+        bytes = bytes.saturating_add(batch.get_estimated_materialized_mem_size());
+        batches.push(batch);
+        if hybrid_enabled && (rows > row_threshold || bytes > mem_threshold) {
+            let replay = LazyBatchStreamAdapter::new(
+                schema.clone(),
+                futures::stream::iter(batches.into_iter().map(Ok)).chain(input),
+            );
+            let built_schema = join_hash_map_schema(&schema);
+            let built = execute_build_hash_map(
+                materialize_stream(Box::pin(replay)),
+                keys.to_vec(),
+                exec_ctx.with_new_output_schema(built_schema),
+                build_time.clone(),
+            )?;
+            return collect_join_hash_map(Box::pin(built.peekable()), None, keys, build_time).await;
+        }
+    }
+    build_time.with_timer(|| {
+        let batch = concat_batches(schema, &batches)?;
+        Ok(CollectJoinHashMapResult::Map(Arc::new(
+            JoinHashMap::create_from_lazy_batches(vec![batch], keys)?,
+        )))
+    })
+}
+
 enum CollectJoinHashMapResult {
     Map(Arc<JoinHashMap>),
     BucketedGroups(Pin<Box<Peekable<SendableRecordBatchStream>>>),
 }
 
+async fn collect_broadcast_rows(
+    cached_id: Option<&str>,
+    exec_ctx: &Arc<ExecutionContext>,
+    plan: &Arc<dyn ExecutionPlan>,
+) -> Result<Arc<JoinBuildRows>> {
+    let collect = || async {
+        let input = exec_ctx.stat_input(materialize_optimized_stream(
+            exec_ctx.execute_optimized(plan, &ExecuteOptimizedProps::default())?,
+        ));
+        let schema = input.schema();
+        Ok(Arc::new(JoinBuildRows::try_new(
+            input.try_collect().await?,
+            schema,
+        )?))
+    };
+    let Some(id) = cached_id else {
+        return collect().await;
+    };
+    static ROWS: BuildCache<JoinBuildRows> = OnceCell::new();
+    let slot = cache_slot(&ROWS, id);
+    let mut slot = slot.lock().await;
+    if let Some(rows) = slot.upgrade() {
+        return Ok(rows);
+    }
+    let rows = collect().await?;
+    *slot = Arc::downgrade(&rows);
+    Ok(rows)
+}
+
 async fn collect_join_hash_map(
     input: Pin<Box<Peekable<SendableRecordBatchStream>>>,
-    cached_build_hash_map_id: Option<String>,
+    cached_build_id: Option<String>,
     key_exprs: &[PhysicalExprRef],
     build_time: Time,
 ) -> Result<CollectJoinHashMapResult> {
-    Ok(match cached_build_hash_map_id {
+    Ok(match cached_build_id {
         Some(cached_id) => {
             get_cached_join_hash_map(&cached_id, || async {
                 collect_join_hash_map_without_caching(input, key_exprs, build_time).await
@@ -1054,7 +1213,7 @@ async fn collect_join_hash_map_without_caching(
 pub trait Joiner {
     async fn join(
         self: Pin<&mut Self>,
-        probed_batch: RecordBatch,
+        probed_batch: LazyBatchRef,
         probed_side_hash_time: &Time,
         probed_side_search_time: &Time,
         probed_side_compare_time: &Time,
@@ -1070,25 +1229,27 @@ pub trait Joiner {
     fn num_output_rows(&self) -> usize;
 }
 
+type CacheSlot<T> = Arc<tokio::sync::Mutex<Weak<T>>>;
+type BuildCache<T> = OnceCell<Mutex<HashMap<String, CacheSlot<T>>>>;
+
+fn cache_slot<T>(cache: &BuildCache<T>, id: &str) -> CacheSlot<T> {
+    let mut slots = cache.get_or_init(Mutex::default).lock();
+    if let Some(slot) = slots.get(id) {
+        return Arc::clone(slot);
+    }
+    // Keep both in-flight initializers and relations still used by a joiner.
+    slots.retain(|_, slot| {
+        Arc::strong_count(slot) > 1 || slot.try_lock().is_ok_and(|v| v.strong_count() > 0)
+    });
+    slots.entry(id.to_owned()).or_default().clone()
+}
+
 async fn get_cached_join_hash_map<Fut: Future<Output = Result<CollectJoinHashMapResult>> + Send>(
     cached_id: &str,
     init: impl FnOnce() -> Fut,
 ) -> Result<CollectJoinHashMapResult> {
-    type Slot = Arc<tokio::sync::Mutex<Weak<JoinHashMap>>>;
-    static CACHED_JOIN_HASH_MAP: OnceCell<Arc<Mutex<HashMap<String, Slot>>>> = OnceCell::new();
-
-    // remove expire keys and insert new key
-    let slot = {
-        let cached_join_hash_map = CACHED_JOIN_HASH_MAP.get_or_init(|| Arc::default());
-        let mut cached_join_hash_map = cached_join_hash_map.lock();
-
-        cached_join_hash_map.retain(|_, v| Arc::strong_count(v) > 0);
-        cached_join_hash_map
-            .entry(cached_id.to_string())
-            .or_default()
-            .clone()
-    };
-
+    static CACHED_JOIN_HASH_MAP: BuildCache<JoinHashMap> = OnceCell::new();
+    let slot = cache_slot(&CACHED_JOIN_HASH_MAP, cached_id);
     let mut slot = slot.lock().await;
     if let Some(cached) = slot.upgrade() {
         log::info!("got cached broadcast join hash map: ${cached_id}");
@@ -1114,7 +1275,7 @@ async fn get_cached_join_hash_map<Fut: Future<Output = Result<CollectJoinHashMap
 #[cfg(test)]
 mod fuzztest {
     use arrow::{
-        array::{Array, ArrayRef, Int32Array},
+        array::{Array, ArrayRef, Int32Array, NullArray},
         datatypes::{Field, Schema},
     };
     use auron_memmgr::MemManager;
@@ -1124,7 +1285,7 @@ mod fuzztest {
         prelude::SessionContext,
     };
     use datafusion_ext_commons::arrow::coalesce::coalesce_batches_unchecked;
-    use rand::{Rng, SeedableRng};
+    use rand::{Rng, RngExt, SeedableRng};
 
     use super::*;
     use crate::joins::bucketed_group::{BucketGroupBuilder, append_bucket_id_column};
@@ -1369,6 +1530,276 @@ mod fuzztest {
              key_range={key_range}",
         );
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn null_aware_anti_join_build_nulls() -> Result<()> {
+        MemManager::init(10_000_000);
+        let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int32, true)]));
+        let key = Arc::new(Column::new("k", 0)) as PhysicalExprRef;
+        let batch = |values: Vec<Option<i32>>| {
+            RecordBatch::try_new(schema.clone(), vec![Arc::new(Int32Array::from(values))])
+        };
+        let probe = batch(vec![Some(1), None, Some(2), Some(3)])?;
+        for (values, expected) in [
+            (vec![Some(1), None], vec![]),
+            (vec![None], vec![]),
+            (vec![Some(1)], vec![Some(2), Some(3)]),
+            (vec![], vec![Some(1), None, Some(2), Some(3)]),
+        ] {
+            let build = batch(values.clone())?;
+            for path in ["direct", "hash map", "hybrid"] {
+                let built = if path == "direct" {
+                    memory(build.clone())
+                } else {
+                    let groups = if path == "hybrid" {
+                        build_bucketed_group_batches(build.clone(), key.clone(), 1)?
+                    } else {
+                        JoinHashMap::create_from_data_batch(
+                            build.clone(),
+                            std::slice::from_ref(&key),
+                        )?
+                        .into_hash_map_batches(None)?
+                    };
+                    Arc::new(TestMemoryExec::try_new(
+                        &[groups],
+                        join_hash_map_schema(&schema),
+                        None,
+                    )?) as Arc<dyn ExecutionPlan>
+                };
+                let join = BroadcastJoinExec::try_new(
+                    schema.clone(),
+                    memory(probe.clone()),
+                    built,
+                    vec![(key.clone(), key.clone())],
+                    JoinType::LeftAnti,
+                    JoinSide::Right,
+                    path != "direct",
+                    None,
+                    true,
+                    None,
+                )?;
+                let output = collect(join.execute(0, SessionContext::new().task_ctx())?).await?;
+                assert_eq!(
+                    to_sorted_rows(output),
+                    to_sorted_rows(vec![batch(expected.clone())?]),
+                    "build={values:?}, path={path}",
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn null_aware_anti_join_void_keys() -> Result<()> {
+        MemManager::init(10_000_000);
+        let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Null, true)]));
+        let key = Arc::new(Column::new("k", 0)) as PhysicalExprRef;
+        let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(NullArray::new(1))])?;
+        for build_rows in [0, 1] {
+            let build = batch.slice(0, build_rows);
+            for hybrid in [false, true] {
+                let built = if hybrid {
+                    Arc::new(TestMemoryExec::try_new(
+                        &[build_bucketed_group_batches(build.clone(), key.clone(), 1)?],
+                        join_hash_map_schema(&schema),
+                        None,
+                    )?) as Arc<dyn ExecutionPlan>
+                } else {
+                    memory(build.clone())
+                };
+                let join = BroadcastJoinExec::try_new(
+                    schema.clone(),
+                    memory(batch.clone()),
+                    built,
+                    vec![(key.clone(), key.clone())],
+                    JoinType::LeftAnti,
+                    JoinSide::Right,
+                    hybrid,
+                    None,
+                    true,
+                    None,
+                )?;
+                let output = collect(join.execute(0, SessionContext::new().task_ctx())?).await?;
+                assert_eq!(
+                    output.iter().map(|batch| batch.num_rows()).sum::<usize>(),
+                    usize::from(build_rows == 0),
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn lazy_hash_join_project_chain_preserves_payload_source() -> Result<()> {
+        for broadcast in [false, true] {
+            run_lazy_hash_join_project_chain(broadcast).await?;
+        }
+        Ok(())
+    }
+
+    async fn run_lazy_hash_join_project_chain(broadcast: bool) -> Result<()> {
+        use crate::project_exec::ProjectExec;
+
+        let left = gen_batch("l", &mut rand::rngs::StdRng::seed_from_u64(9), 8, 1);
+        let matched_left = left
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int32Array>()
+            .expect("keys")
+            .iter()
+            .filter(|key| *key == Some(0))
+            .count();
+        let right = batch_for_lazy_chain("r", vec![0, 0], vec![41, 42])?;
+        let mut sources = vec![right.column(1).clone()];
+        let right_schema = right.schema();
+        let right = if broadcast {
+            let other = batch_for_lazy_chain("r", vec![0], vec![43])?;
+            sources.push(other.column(1).clone());
+            let key: PhysicalExprRef = Arc::new(Column::new("rk", 0));
+            let batches = JoinHashMap::create_from_data_batches(vec![right, other], &[key])?
+                .into_hash_map_batches(None)?;
+            Arc::new(TestMemoryExec::try_new(
+                &[batches],
+                join_hash_map_schema(&right_schema),
+                None,
+            )?) as Arc<dyn ExecutionPlan>
+        } else {
+            memory(right)
+        };
+        let schema = Arc::new(
+            build_join_schema(
+                &left.schema(),
+                &right_schema,
+                &datafusion::logical_expr::JoinType::Inner,
+            )
+            .0,
+        );
+        let first: Arc<dyn ExecutionPlan> = Arc::new(BroadcastJoinExec::try_new(
+            schema,
+            memory(left),
+            right,
+            vec![(
+                Arc::new(Column::new("lk", 0)),
+                Arc::new(Column::new("rk", 0)),
+            )],
+            JoinType::Inner,
+            JoinSide::Right,
+            broadcast,
+            None,
+            false,
+            None,
+        )?);
+        let project: Arc<dyn ExecutionPlan> = Arc::new(ProjectExec::try_new(
+            vec![
+                (Arc::new(Column::new("lk", 0)), "key".to_owned()),
+                (Arc::new(Column::new("rv", 3)), "payload".to_owned()),
+            ],
+            first,
+        )?);
+        for build_project in [false, true] {
+            let third = batch_for_lazy_chain("t", vec![0], vec![7])?;
+            let (left, right, on, payload_index, side) = if build_project {
+                (
+                    memory(third),
+                    project.clone(),
+                    vec![(
+                        Arc::new(Column::new("tk", 0)) as PhysicalExprRef,
+                        Arc::new(Column::new("key", 0)) as PhysicalExprRef,
+                    )],
+                    3,
+                    JoinSide::Right,
+                )
+            } else {
+                (
+                    project.clone(),
+                    memory(third),
+                    vec![(
+                        Arc::new(Column::new("key", 0)) as PhysicalExprRef,
+                        Arc::new(Column::new("tk", 0)) as PhysicalExprRef,
+                    )],
+                    1,
+                    JoinSide::Right,
+                )
+            };
+            let output_schema = Arc::new(
+                build_join_schema(
+                    &left.schema(),
+                    &right.schema(),
+                    &datafusion::logical_expr::JoinType::Inner,
+                )
+                .0,
+            );
+            let second = BroadcastJoinExec::try_new(
+                output_schema,
+                left,
+                right,
+                on,
+                JoinType::Inner,
+                side,
+                false,
+                None,
+                false,
+                None,
+            )?;
+            let mut output = second.execute_optimized(0, SessionContext::new().task_ctx(), None)?;
+            let mut rows = 0;
+            let mut values_seen = Vec::new();
+            let mut payloads = Vec::new();
+            while let Some(batch) = output.next().await.transpose()? {
+                let payload = batch.get_column(payload_index)?;
+                for source in &sources {
+                    assert!(Arc::strong_count(source) > 1);
+                }
+                let materialized = payload.materialize()?;
+                let values = materialized
+                    .as_any()
+                    .downcast_ref::<Int32Array>()
+                    .expect("payload type");
+                assert!(values.iter().flatten().all(|v| (41..=43).contains(&v)));
+                values_seen.extend(values.iter().map(|value| value.expect("matched payload")));
+                rows += batch.num_rows();
+                payloads.push(payload);
+            }
+            drop(output);
+            drop(second);
+            let mut expected = (0..matched_left)
+                .flat_map(|_| {
+                    if broadcast {
+                        vec![41, 42, 43]
+                    } else {
+                        vec![41, 42]
+                    }
+                })
+                .collect::<Vec<_>>();
+            values_seen.sort_unstable();
+            expected.sort_unstable();
+            assert_eq!(values_seen, expected);
+            assert_eq!(rows, matched_left * if broadcast { 3 } else { 2 });
+            let counts = sources.iter().map(Arc::strong_count).collect::<Vec<_>>();
+            drop(payloads);
+            for (source, count) in sources.iter().zip(counts) {
+                // memoized payload columns replace their lazy source at first
+                // materialization, so dropping the column references afterwards
+                // must not change the source refcount
+                assert_eq!(Arc::strong_count(source), count);
+            }
+        }
+        Ok(())
+    }
+
+    fn batch_for_lazy_chain(prefix: &str, keys: Vec<i32>, values: Vec<i32>) -> Result<RecordBatch> {
+        RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new(format!("{prefix}k"), DataType::Int32, true),
+                Field::new(format!("{prefix}v"), DataType::Int32, true),
+            ])),
+            vec![
+                Arc::new(Int32Array::from(keys)),
+                Arc::new(Int32Array::from(values)),
+            ],
+        )
+        .map_err(Into::into)
     }
 
     #[tokio::test]

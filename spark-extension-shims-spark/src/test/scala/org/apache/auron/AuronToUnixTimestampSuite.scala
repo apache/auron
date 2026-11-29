@@ -284,6 +284,28 @@ class AuronToUnixTimestampSuite extends AuronQueryTest with BaseAuronSQLSuite {
     }
   }
 
+  if (nativeStringParsing && SparkVersionUtil.SPARK_RUNTIME_VERSION < "3.4") {
+    test("try_add catches timestamp parse errors with single-child fallback") {
+      withSQLConf(
+        SQLConf.ANSI_ENABLED.key -> "true",
+        "spark.auron.udf.singleChildFallback.enabled" -> "true") {
+        withTable("t_unix_try_add") {
+          sql("create table t_unix_try_add(s string) using parquet")
+          sql("""insert into t_unix_try_add values
+              |  ('1970-01-01 00:00:00'), ('2021-02-29 00:00:00'), (null)
+              |""".stripMargin)
+          val parse = "try_add(to_unix_timestamp(s), 1L)"
+          val nested = s"$parse + try_add(length(s), 2L)"
+          for ((expr, expected) <- Seq(parse -> 1L, nested -> 22L)) {
+            val query = s"select $expr from t_unix_try_add"
+            checkSparkAnswerAndOperator(query)
+            checkAnswer(sql(query), Seq(Row(expected), Row(null), Row(null)))
+          }
+        }
+      }
+    }
+  }
+
   test("unsupported formats policies time zones and disabled native datetime fall back") {
     withTable("t_unix_fallback") {
       sql("create table t_unix_fallback(s string, fmt string, dt date) using parquet")

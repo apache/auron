@@ -96,6 +96,7 @@ import org.apache.spark.sql.execution.auron.plan.NativeUnionBase
 import org.apache.spark.sql.execution.auron.plan.NativeUnionExec
 import org.apache.spark.sql.execution.auron.plan.NativeWindowBase
 import org.apache.spark.sql.execution.auron.plan.NativeWindowExec
+import org.apache.spark.sql.execution.auron.plan.Util
 import org.apache.spark.sql.execution.auron.shuffle.{AuronBlockStoreShuffleReaderBase, AuronRssShuffleManagerBase, RssPartitionWriterBase}
 import org.apache.spark.sql.execution.datasources.PartitionedFile
 import org.apache.spark.sql.execution.datasources.v2.BatchScanExec
@@ -543,6 +544,10 @@ class ShimsImpl extends Shims with Logging {
       case plan: NativeSupports => plan.executeNative()
       case plan if isAQEShuffleRead(plan) => executeNativeAQEShuffleReader(plan)
       case plan: QueryStageExec => executeNative(plan.plan)
+      // Spark can reuse an exchange after native conversion, giving this consumer new exprIds.
+      case ReusedExchangeExec(output, exchange: NativeSupports) if output != exchange.output =>
+        val newNames = output.map(Util.getFieldNameByExprId)
+        createNativeRenameColumnsExec(exchange, newNames).executeNative()
       case plan: ReusedExchangeExec => executeNative(plan.child)
       case _ =>
         throw new SparkException(s"Underlying plan is not NativeSupports: ${plan}")
@@ -707,6 +712,10 @@ class ShimsImpl extends Shims with Logging {
       case e: TaggingExpression =>
         Some(NativeConverters.convertExprWithFallback(e.child, isPruningExpr, fallback))
       case e =>
+        convertCollationAwareMurmur3Hash(e, isPruningExpr, fallback) match {
+          case Some(v) => return Some(v)
+          case None =>
+        }
         convertFloatingArrayNormalization(e, isPruningExpr, fallback) match {
           case Some(v) => return Some(v)
           case None =>
@@ -720,6 +729,46 @@ class ShimsImpl extends Shims with Logging {
           case None =>
         }
         None
+    }
+  }
+
+  @sparkver("3.0 / 3.1 / 3.2 / 3.3 / 3.4 / 3.5")
+  @nowarn("cat=unused")
+  private def convertCollationAwareMurmur3Hash(
+      e: Expression,
+      isPruningExpr: Boolean,
+      fallback: Expression => pb.PhysicalExprNode): Option[pb.PhysicalExprNode] = None
+
+  @sparkver("4.0 / 4.1 / 4.2")
+  private def convertCollationAwareMurmur3Hash(
+      e: Expression,
+      isPruningExpr: Boolean,
+      fallback: Expression => pb.PhysicalExprNode): Option[pb.PhysicalExprNode] = {
+    import org.apache.spark.sql.catalyst.expressions.CollationAwareMurmur3Hash
+    import org.apache.spark.sql.types.{MapType, StructType}
+
+    def supportsBinaryEquality(dataType: DataType): Boolean = dataType match {
+      case stringType: StringType => stringType.supportsBinaryEquality
+      case ArrayType(elementType, _) => supportsBinaryEquality(elementType)
+      case MapType(keyType, valueType, _) =>
+        supportsBinaryEquality(keyType) && supportsBinaryEquality(valueType)
+      case structType: StructType =>
+        structType.fields.forall(field => supportsBinaryEquality(field.dataType))
+      case _ => true
+    }
+
+    e match {
+      case hash: CollationAwareMurmur3Hash
+          if hash.seed == 42 && hash.children.forall(child =>
+            supportsBinaryEquality(child.dataType)) =>
+        Some(
+          NativeConverters.buildExtScalarFunctionNode(
+            "Spark_Murmur3Hash",
+            hash.children,
+            IntegerType,
+            isPruningExpr,
+            fallback))
+      case _ => None
     }
   }
 
