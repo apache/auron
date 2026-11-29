@@ -25,9 +25,10 @@ import scala.collection.JavaConverters._
 import scala.util.control.NonFatal
 
 import org.apache.hadoop.fs.Path
-import org.apache.iceberg.{AddedRowsScanTask, ChangelogScanTask, DataFiles, DeletedDataFileScanTask, FileFormat, FileScanTask, MetadataColumns, PartitionData, ScanTask}
+import org.apache.iceberg.{AddedRowsScanTask, ChangelogScanTask, DataFiles, DeletedDataFileScanTask, FileFormat, FileScanTask, MetadataColumns, PartitionData, ScanTask, Table, TableProperties}
 import org.apache.iceberg.data.{GenericAppenderFactory, GenericRecord, Record}
 import org.apache.iceberg.deletes.PositionDelete
+import org.apache.iceberg.mapping.{MappingUtil, NameMappingParser}
 import org.apache.iceberg.spark.Spark3Util
 import org.apache.parquet.column.ParquetProperties.WriterVersion
 import org.apache.parquet.example.data.simple.SimpleGroupFactory
@@ -53,6 +54,138 @@ import org.apache.spark.sql.execution.ui.SparkListenerDriverAccumUpdates
 class AuronIcebergIntegrationSuite
     extends org.apache.spark.sql.QueryTest
     with BaseAuronIcebergSuite {
+
+  private val mappingProperty = TableProperties.DEFAULT_NAME_MAPPING
+  private val nameMappingFallbackReason =
+    "Iceberg name mapping (schema.name-mapping.default) is not supported by native scans."
+
+  test("imported parquet without field IDs remains readable with name mapping") {
+    withImportedParquet("local.db.t_mapping_import") { _ =>
+      checkNameMappingFallback(
+        "select id, value from local.db.t_mapping_import",
+        Seq(Row(1, "old")))
+      checkNameMappingFallback(
+        "select id from local.db.t_mapping_import where value = 'old'",
+        Seq(Row(1)))
+    }
+  }
+
+  for (changelog <- Seq(false, true)) {
+    test(s"imported parquet name mapping preserves renamed aliases: changelog=$changelog") {
+      val tableName = s"local.db.t_mapping_rename_$changelog"
+      withImportedParquet(tableName) { table =>
+        val fieldId = table.schema().findField("value").fieldId()
+        sql(s"alter table $tableName rename column value to renamed")
+        table.refresh()
+        val mapping = NameMappingParser.fromJson(table.properties().get(mappingProperty))
+        assert(mapping.find("value").id().intValue() == fieldId)
+        assert(mapping.find("renamed").id().intValue() == fieldId)
+        sql(s"insert into $tableName values (2, 'new')")
+
+        val source = if (changelog) s"$tableName.changes" else tableName
+        val scan = sql(s"select id, renamed from $source").queryExecution.sparkPlan.collectFirst {
+          case scan: BatchScanExec => scan
+        }.get
+        assert(IcebergScanSupport.plan(scan).isEmpty)
+        val copied = IcebergScanSupport.withRuntimeFilters(scan, Seq(Literal(true)))
+        assert(copied.runtimeFilters.nonEmpty)
+        assert(IcebergScanSupport.plan(copied, useRuntimeFilters = true).isEmpty)
+        assert(IcebergScanSupport.fallbackReason(copied).contains(nameMappingFallbackReason))
+
+        checkNameMappingFallback(
+          s"select id, renamed from $source",
+          Seq(Row(1, "old"), Row(2, "new")))
+        checkNameMappingFallback(s"select id from $source where renamed = 'old'", Seq(Row(1)))
+        checkNameMappingFallback(s"select id from $source where renamed is null", Seq.empty)
+        if (changelog) {
+          checkNameMappingFallback(
+            s"select id, _change_type from $source",
+            Seq(Row(1, "INSERT"), Row(2, "INSERT")))
+        }
+      }
+    }
+
+    test(s"imported parquet name mapping isolates a re-added column: changelog=$changelog") {
+      val tableName = s"local.db.t_mapping_drop_add_$changelog"
+      withImportedParquet(tableName) { table =>
+        val idFieldId = table.schema().findField("id").fieldId()
+        val oldFieldId = table.schema().findField("value").fieldId()
+        sql(s"alter table $tableName drop column value")
+        sql(s"alter table $tableName add column value string")
+        table.refresh()
+        val newFieldId = table.schema().findField("value").fieldId()
+        assert(newFieldId != oldFieldId)
+        // Schema updates reassign names; keep the imported name owned by the dropped field.
+        table
+          .updateProperties()
+          .set(
+            mappingProperty,
+            s"""[{"field-id":$idFieldId,"names":["id"]},
+             |{"field-id":$oldFieldId,"names":["value"]},
+             |{"field-id":$newFieldId,"names":[]}]""".stripMargin)
+          .commit()
+        spark.catalog.refreshTable(tableName)
+        table.refresh()
+        val mapping = NameMappingParser.fromJson(table.properties().get(mappingProperty))
+        assert(mapping.find("value").id().intValue() == oldFieldId)
+        assert(mapping.find(newFieldId).names().isEmpty)
+        sql(s"insert into $tableName values (2, 'new')")
+
+        val source = if (changelog) s"$tableName.changes" else tableName
+        checkNameMappingFallback(
+          s"select id, value from $source",
+          Seq(Row(1, null), Row(2, "new")))
+        checkNameMappingFallback(s"select value from $source", Seq(Row(null), Row("new")))
+        checkNameMappingFallback(s"select id from $source where value is null", Seq(Row(1)))
+        checkNameMappingFallback(s"select id from $source where value = 'old'", Seq.empty)
+        checkNameMappingFallback(s"select id from $source where value = 'new'", Seq(Row(2)))
+      }
+    }
+  }
+
+  test("imported parquet name mapping preserves aliases in full-data-file delete changelog") {
+    val tableName = "local.db.t_mapping_delete_changes"
+    withImportedParquet(tableName) { _ =>
+      sql(s"alter table $tableName rename column value to renamed")
+      sql(s"insert into $tableName values (2, 'new')")
+      sql(s"delete from $tableName")
+
+      val query = s"select id, renamed, _change_type from $tableName.changes"
+      val tasks = changelogScanTasks(query)
+      assert(tasks.exists(_.isInstanceOf[AddedRowsScanTask]))
+      assert(tasks.count(_.isInstanceOf[DeletedDataFileScanTask]) == 2)
+      checkNameMappingFallback(
+        query,
+        Seq(
+          Row(1, "old", "INSERT"),
+          Row(2, "new", "INSERT"),
+          Row(1, "old", "DELETE"),
+          Row(2, "new", "DELETE")))
+      checkNameMappingFallback(
+        s"select id from $tableName.changes where renamed = 'old'",
+        Seq(Row(1), Row(1)))
+    }
+  }
+
+  test("field-ID parquet stays native without name mapping and falls back when it is set") {
+    val tableName = "local.db.t_mapping_field_ids"
+    withTable(tableName) {
+      sql(s"create table $tableName (id int, value string) using iceberg")
+      sql(s"insert into $tableName values (1, 'native')")
+      val table = Spark3Util.loadIcebergTable(spark, tableName)
+      assert(!table.properties().containsKey(mappingProperty))
+      val df = sql(s"select id, value from $tableName")
+      checkAnswer(df, Seq(Row(1, "native")))
+      assert(df.queryExecution.executedPlan.toString().contains("NativeIcebergTableScan"))
+
+      table
+        .updateProperties()
+        .set(mappingProperty, NameMappingParser.toJson(MappingUtil.create(table.schema())))
+        .commit()
+      spark.catalog.refreshTable(tableName)
+      checkNameMappingFallback(s"select id, value from $tableName", Seq(Row(1, "native")))
+    }
+  }
 
   test("iceberg native scan with auron.enable.iceberg.scan=false") {
     withTable("local.db.t2") {
@@ -106,44 +239,122 @@ class AuronIcebergIntegrationSuite
     withTable("local.db.t_metrics") {
       sql("create table local.db.t_metrics using iceberg as select 1 as id, 'a' as v")
       withSQLConf("spark.sql.adaptive.enabled" -> "false") {
-        val df = sql("select * from local.db.t_metrics")
-        val nativeScan = executedNativeIcebergTableScanExec(df)
-        val metricIds = Map(
-          "numPartitions" -> nativeScan.metrics("numPartitions").id,
-          "numFiles" -> nativeScan.metrics("numFiles").id)
-        val driverMetricUpdates = new ConcurrentLinkedQueue[(Long, Long)]()
-        val driverMetricUpdatesPosted = new CountDownLatch(1)
-        val listener = new SparkListener {
-          override def onOtherEvent(event: SparkListenerEvent): Unit = event match {
-            case SparkListenerDriverAccumUpdates(_, updates) =>
-              updates.foreach { case (metricId, value) =>
-                driverMetricUpdates.add(metricId -> value)
-              }
-              val updatedMetricIds = driverMetricUpdates.iterator().asScala.map(_._1).toSet
-              if (metricIds.values.forall(updatedMetricIds.contains)) {
-                driverMetricUpdatesPosted.countDown()
-              }
-            case _ =>
+        checkNativeScanMetrics(sql("select * from local.db.t_metrics"), Seq(Row(1, "a")), 1L, 1L)
+      }
+    }
+  }
+
+  test("iceberg snapshot scan metrics count distinct data files across ranges") {
+    withTable("local.db.t_metrics_ranges", "local.db.t_metrics_dim") {
+      sql("""CREATE TABLE local.db.t_metrics_ranges (id INT, p INT)
+          |USING iceberg PARTITIONED BY (p)
+          |TBLPROPERTIES ('read.split.target-size' = '1024', 'read.split.open-file-cost' = '0')
+          |""".stripMargin)
+      val table = Spark3Util.loadIcebergTable(spark, "local.db.t_metrics_ranges")
+      val rowsPerFile = 1000
+      val parquetSchema =
+        MessageTypeParser.parseMessageType("message metrics { required int32 id = 1; }")
+      val groups = new SimpleGroupFactory(parquetSchema)
+
+      withSQLConf(
+        "spark.sql.adaptive.enabled" -> "false",
+        "spark.sql.files.openCostInBytes" -> "0",
+        "spark.sql.files.minPartitionNum" -> "1") {
+        Seq(1, 2).foreach { fileCount =>
+          val path =
+            new Path(table.locationProvider().newDataLocation(s"metrics-$fileCount/data.parquet"))
+          val writer = ExampleParquetWriter
+            .builder(path)
+            .withConf(spark.sessionState.newHadoopConf())
+            .withType(parquetSchema)
+            .withDictionaryEncoding(false)
+            .withRowGroupSize(1024L)
+            .withMinRowCountForPageSizeCheck(100)
+            .withMaxRowCountForPageSizeCheck(100)
+            .build()
+          try {
+            (0 until rowsPerFile).foreach { index =>
+              writer.write(groups.newGroup().append("id", (fileCount - 1) * rowsPerFile + index))
+            }
+          } finally {
+            writer.close()
+          }
+          val reader = ParquetFileReader.open(
+            HadoopInputFile.fromPath(path, spark.sessionState.newHadoopConf()))
+          val blocks =
+            try reader.getFooter.getBlocks.asScala.toSeq
+            finally reader.close()
+          assert(blocks.size > 1)
+          val partition = new PartitionData(table.spec().partitionType())
+          partition.set(0, Int.box(fileCount))
+          val dataFile = DataFiles
+            .builder(table.spec())
+            .withInputFile(table.io().newInputFile(path.toString))
+            .withPartition(partition)
+            .withRecordCount(rowsPerFile)
+            .withSplitOffsets(blocks.map(block => Long.box(block.getStartingPos)).asJava)
+            .build()
+          table.newAppend().appendFile(dataFile).commit()
+
+          val query = "SELECT id, p FROM local.db.t_metrics_ranges"
+          val expected =
+            (0 until fileCount * rowsPerFile).map(id => Row(id, id / rowsPerFile + 1))
+          withSQLConf("spark.auron.enabled" -> "false") {
+            checkAnswer(sql(query), expected)
+          }
+          Seq("1", "1048576").foreach { maxPartitionBytes =>
+            withSQLConf("spark.sql.files.maxPartitionBytes" -> maxPartitionBytes) {
+              val df = sql(query)
+              val scanTasks = executedNativeIcebergTableScanExec(df).staticPlan.scanTasks
+              val tasksByFile = scanTasks.groupBy(_.location)
+              assert(tasksByFile.size == fileCount)
+              assert(tasksByFile.values.forall(_.size > 1))
+              val expectedPartitions = if (maxPartitionBytes == "1") scanTasks.size else 1
+              checkNativeScanMetrics(df, expected, fileCount, expectedPartitions)
+            }
           }
         }
 
-        spark.sparkContext.addSparkListener(listener)
-        try {
-          checkAnswer(df, Seq(Row(1, "a")))
-          assert(driverMetricUpdatesPosted.await(30, TimeUnit.SECONDS))
-        } finally {
-          spark.sparkContext.removeSparkListener(listener)
+        checkNativeScanMetrics(
+          sql("SELECT id, p FROM local.db.t_metrics_ranges WHERE p = 9"),
+          Seq.empty,
+          0L,
+          0L)
+
+        sql("CREATE TABLE local.db.t_metrics_dim USING iceberg AS SELECT 1 AS id, 2 AS p")
+        withSQLConf(
+          "spark.sql.files.maxPartitionBytes" -> "1048576",
+          "spark.sql.optimizer.dynamicPartitionPruning.enabled" -> "true",
+          "spark.sql.optimizer.dynamicPartitionPruning.reuseBroadcastOnly" -> "true",
+          "spark.sql.autoBroadcastJoinThreshold" -> "1024") {
+          val df = sql("""SELECT /*+ BROADCAST(d) */ f.id, f.p
+              |FROM local.db.t_metrics_ranges f JOIN local.db.t_metrics_dim d ON f.p = d.p
+              |WHERE d.id = 1
+              |""".stripMargin)
+          val scan = executedNativeIcebergTableScanExec(df, "t_metrics_ranges")
+          assert(scan.runtimeFilters.nonEmpty)
+          assert(scan.staticPlan.scanTasks.map(_.location).distinct.size == 2)
+          checkNativeScanMetrics(
+            df,
+            (rowsPerFile until 2 * rowsPerFile).map(id => Row(id, 2)),
+            1L,
+            1L,
+            "t_metrics_ranges")
         }
 
-        val driverMetricValues = driverMetricUpdates
-          .iterator()
-          .asScala
-          .toSeq
-          .groupBy(_._1)
-          .mapValues(_.map(_._2).sum)
-          .toMap
-        assert(driverMetricValues.getOrElse(metricIds("numPartitions"), 0L) > 0)
-        assert(driverMetricValues.getOrElse(metricIds("numFiles"), 0L) > 0)
+        sql("DELETE FROM local.db.t_metrics_ranges WHERE p = 1")
+        val changesQuery = "SELECT id, p, _change_type FROM local.db.t_metrics_ranges.changes"
+        val expectedChanges =
+          (0 until 2 * rowsPerFile).map(id => Row(id, id / rowsPerFile + 1, "INSERT")) ++
+            (0 until rowsPerFile).map(id => Row(id, 1, "DELETE"))
+        withSQLConf("spark.auron.enabled" -> "false") {
+          checkAnswer(sql(changesQuery), expectedChanges)
+        }
+        val changes = sql(changesQuery)
+        val changelogScan = executedNativeIcebergTableScanExec(changes)
+        val changelogTasks = changelogScan.staticPlan.scanTasks
+        assert(changelogTasks.size > changelogTasks.map(_.location).distinct.size)
+        checkNativeScanMetrics(changes, expectedChanges, changelogTasks.size, 1L)
       }
     }
   }
@@ -753,7 +964,7 @@ class AuronIcebergIntegrationSuite
                 assert(scanPlan.pruningPredicates.nonEmpty)
                 assert(df.queryExecution.executedPlan.toString.contains("NativeFilter"))
                 val scan = executedNativeIcebergTableScanExec(df)
-                assert(scan.metrics("numFiles").value == scanPlan.scanTasks.size)
+                assert(scan.metrics("numFiles").value == 1L)
                 // Exclude pruning provided by IS NOT NULL, with page filtering disabled.
                 assert(
                   scan.metrics("output_rows").value < values.count(_.nonEmpty) * rowsPerValue)
@@ -1903,6 +2114,48 @@ class AuronIcebergIntegrationSuite
     df
   }
 
+  private def checkNativeScanMetrics(
+      df: DataFrame,
+      expected: Seq[Row],
+      expectedFiles: Long,
+      expectedPartitions: Long,
+      tableName: String = ""): Unit = {
+    val nativeScan = executedNativeIcebergTableScanExec(df, tableName)
+    val metricIds = Map(
+      "numPartitions" -> nativeScan.metrics("numPartitions").id,
+      "numFiles" -> nativeScan.metrics("numFiles").id)
+    val driverMetricUpdates = new ConcurrentLinkedQueue[(Long, Long)]()
+    val driverMetricUpdatesPosted = new CountDownLatch(1)
+    val listener = new SparkListener {
+      override def onOtherEvent(event: SparkListenerEvent): Unit = event match {
+        case SparkListenerDriverAccumUpdates(_, updates) =>
+          updates.foreach { case (metricId, value) =>
+            driverMetricUpdates.add(metricId -> value)
+          }
+          val updatedMetricIds = driverMetricUpdates.iterator().asScala.map(_._1).toSet
+          if (metricIds.values.forall(updatedMetricIds.contains)) {
+            driverMetricUpdatesPosted.countDown()
+          }
+        case _ =>
+      }
+    }
+
+    spark.sparkContext.addSparkListener(listener)
+    try {
+      checkAnswer(df, expected)
+      assert(driverMetricUpdatesPosted.await(30, TimeUnit.SECONDS))
+    } finally {
+      spark.sparkContext.removeSparkListener(listener)
+    }
+
+    assert(nativeScan.metrics("numFiles").value == expectedFiles)
+    assert(nativeScan.metrics("numPartitions").value == expectedPartitions)
+    assert(nativeScan.executeNative().getNumPartitions == expectedPartitions)
+    val driverMetricValues = driverMetricUpdates.iterator().asScala.toMap
+    assert(driverMetricValues(metricIds("numFiles")) == expectedFiles)
+    assert(driverMetricValues(metricIds("numPartitions")) == expectedPartitions)
+  }
+
   private def checkNativeDppScan(
       df: DataFrame,
       expected: Seq[Row],
@@ -2017,4 +2270,63 @@ class AuronIcebergIntegrationSuite
       assert(df.rdd.getNumPartitions === 1)
     }
   }
+
+  private def withImportedParquet(tableName: String)(f: Table => Unit): Unit = {
+    withTable(tableName) {
+      withTempDir { dir =>
+        sql(s"""create table $tableName (id int, value string) using iceberg
+               |tblproperties ('format-version' = '2')""".stripMargin)
+        val path = new Path(dir.toURI.toString, "imported.parquet")
+        val schema = MessageTypeParser.parseMessageType("""
+            |message imported {
+            |  required int32 id;
+            |  optional binary value (UTF8);
+            |}
+            |""".stripMargin)
+        val conf = spark.sessionState.newHadoopConf()
+        val writer = ExampleParquetWriter.builder(path).withConf(conf).withType(schema).build()
+        try {
+          writer.write(
+            new SimpleGroupFactory(schema).newGroup().append("id", 1).append("value", "old"))
+        } finally {
+          writer.close()
+        }
+        val reader = ParquetFileReader.open(HadoopInputFile.fromPath(path, conf))
+        try {
+          assert(
+            reader.getFooter.getFileMetaData.getSchema.getFields.asScala.forall(_.getId == null))
+        } finally {
+          reader.close()
+        }
+        sql(s"""CALL local.system.add_files(
+               |  table => '${tableName.stripPrefix("local.")}',
+               |  source_table => 'parquet.`${dir.toURI}`')""".stripMargin)
+        val table = Spark3Util.loadIcebergTable(spark, tableName)
+        val mapping = NameMappingParser.fromJson(table.properties().get(mappingProperty))
+        assert(
+          mapping.find("value").id().intValue() == table.schema().findField("value").fieldId())
+        f(table)
+      }
+    }
+  }
+
+  private def checkNameMappingFallback(query: String, expected: Seq[Row]): Unit = {
+    withSQLConf("spark.auron.enabled" -> "false") {
+      val reference = sql(query)
+      checkAnswer(reference, expected)
+      val plan = reference.queryExecution.executedPlan.toString()
+      assert(plan.contains("BatchScan") && !plan.contains("NativeIcebergTableScan"), plan)
+    }
+    withSQLConf("spark.auron.enabled" -> "true", "spark.auron.enable.iceberg.scan" -> "true") {
+      val df = sql(query)
+      checkAnswer(df, expected)
+      val plan = df.queryExecution.executedPlan
+      assert(!plan.toString().contains("NativeIcebergTableScan"), plan)
+      val reason = collectFirst(plan) { case scan: BatchScanExec =>
+        scan.getTagValue(TreeNodeTag[String]("auron.never.convert.reason"))
+      }.flatten
+      assert(reason.contains(nameMappingFallbackReason), s"$reason\n$plan")
+    }
+  }
+
 }

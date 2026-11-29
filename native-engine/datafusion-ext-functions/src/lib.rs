@@ -76,6 +76,7 @@ pub fn create_auron_ext_function(
         "Spark_ArrayUnion" => shared_function!(spark_array::array_union),
         "Spark_ArrayExcept" => shared_function!(spark_array::array_except),
         "Spark_ArrayContains" => shared_function!(spark_array::array_contains),
+        "Spark_ArrayPosition" => shared_function!(spark_array::array_position),
         "Spark_ArraysOverlap" => shared_function!(spark_array::arrays_overlap),
         "Spark_ArrayReverse" => shared_function!(spark_array::array_reverse),
         "Spark_ArrayFlatten" => shared_function!(spark_array::array_flatten),
@@ -88,6 +89,7 @@ pub fn create_auron_ext_function(
         "Spark_MapFromArrays" => shared_function!(spark_map::map_from_arrays),
         "Spark_MapFromEntries" => shared_function!(spark_map::map_from_entries),
         "Spark_StrToMap" => shared_function!(spark_map::str_to_map),
+        "Spark_Chr" => shared_function!(spark_strings::string_chr),
         "Spark_Year" => shared_function!(spark_dates::spark_year),
         "Spark_Month" => shared_function!(spark_dates::spark_month),
         "Spark_Day" => shared_function!(spark_dates::spark_day),
@@ -107,6 +109,7 @@ pub fn create_auron_ext_function(
         "Spark_Second" => shared_function!(spark_dates::spark_second),
         "Spark_MakeDate" => shared_function!(spark_dates::spark_make_date),
         "Spark_MonthsBetween" => shared_function!(spark_dates::spark_months_between),
+        "Spark_FromUnixTime" => shared_function!(spark_dates::spark_from_unixtime),
         "Spark_BrickhouseArrayUnion" => shared_function!(brickhouse::array_union::array_union),
         "Spark_NormalizeNanAndZero" => {
             shared_function!(spark_normalize_nan_and_zero::spark_normalize_nan_and_zero)
@@ -152,6 +155,7 @@ pub fn create_auron_ext_udf(
         "Spark_DateAdd" => Some(spark_fn::datetime::date_add()),
         "Spark_DateSub" => Some(spark_fn::datetime::date_sub()),
         "Spark_LastDay" => Some(spark_fn::datetime::last_day()),
+        "Spark_Pmod" => Some(spark_fn::math::pmod()),
         "Spark_XxHash64" => Some(spark_fn::hash::xxhash64()),
         _ => None,
     };
@@ -558,6 +562,46 @@ mod tests {
         let expected = Decimal128Array::from(vec![Some(0), Some(12_346), None])
             .with_precision_and_scale(29, 4)?;
         assert_eq!(result.as_ref(), &expected);
+        Ok(())
+    }
+
+    #[test]
+    fn pmod_partition_id_expr() -> Result<()> {
+        use datafusion::arrow::array::{Array, Int32Array};
+
+        let udf = create_auron_ext_udf(
+            "Spark_Pmod",
+            0,
+            vec![DataType::Int32, DataType::Int32],
+            DataType::Int32,
+        )?;
+        for values in [
+            ColumnarValue::Array(Arc::new(Int32Array::from(vec![
+                Some(i32::MIN),
+                Some(-1),
+                Some(0),
+                Some(1),
+                Some(i32::MAX),
+                None,
+            ]))),
+            ColumnarValue::Scalar(ScalarValue::Int32(Some(-1))),
+        ] {
+            let expected = match &values {
+                ColumnarValue::Scalar(_) => Int32Array::from(vec![Some(6)]),
+                _ => Int32Array::from(vec![Some(5), Some(6), Some(0), Some(1), Some(1), None]),
+            };
+            let result = udf.invoke_with_args(ScalarFunctionArgs {
+                args: vec![values, ColumnarValue::Scalar(ScalarValue::Int32(Some(7)))],
+                arg_fields: vec![
+                    Arc::new(Field::new("hash", DataType::Int32, true)),
+                    Arc::new(Field::new("partitions", DataType::Int32, false)),
+                ],
+                number_rows: expected.len(),
+                return_field: Arc::new(Field::new("partition_id", DataType::Int32, true)),
+                config_options: Arc::new(ConfigOptions::default()),
+            })?;
+            assert_eq!(result.into_array(expected.len())?.as_ref(), &expected);
+        }
         Ok(())
     }
 
