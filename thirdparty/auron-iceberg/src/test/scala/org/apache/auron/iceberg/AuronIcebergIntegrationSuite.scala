@@ -25,7 +25,7 @@ import scala.collection.JavaConverters._
 import scala.util.control.NonFatal
 
 import org.apache.hadoop.fs.Path
-import org.apache.iceberg.{AddedRowsScanTask, ChangelogScanTask, DataFiles, DeletedDataFileScanTask, FileFormat, FileScanTask, MetadataColumns, PartitionData, ScanTask, Table, TableProperties}
+import org.apache.iceberg.{AddedRowsScanTask, ChangelogScanTask, DataFile, DataFiles, DeletedDataFileScanTask, FileFormat, FileScanTask, MetadataColumns, PartitionData, ScanTask, Table, TableProperties}
 import org.apache.iceberg.data.{GenericAppenderFactory, GenericRecord, Record}
 import org.apache.iceberg.deletes.PositionDelete
 import org.apache.iceberg.expressions.Expressions
@@ -33,12 +33,13 @@ import org.apache.iceberg.mapping.{MappingUtil, NameMappingParser}
 import org.apache.iceberg.spark.Spark3Util
 import org.apache.iceberg.types.Types
 import org.apache.parquet.column.ParquetProperties.WriterVersion
+import org.apache.parquet.example.data.Group
 import org.apache.parquet.example.data.simple.SimpleGroupFactory
 import org.apache.parquet.hadoop.ParquetFileReader
 import org.apache.parquet.hadoop.example.ExampleParquetWriter
 import org.apache.parquet.hadoop.util.HadoopInputFile
 import org.apache.parquet.io.api.Binary
-import org.apache.parquet.schema.MessageTypeParser
+import org.apache.parquet.schema.{MessageType, MessageTypeParser}
 import org.apache.spark.scheduler.{SparkListener, SparkListenerEvent}
 import org.apache.spark.sql.{DataFrame, Row}
 import org.apache.spark.sql.auron.AuronColumnarOverrides
@@ -678,22 +679,48 @@ class AuronIcebergIntegrationSuite
     }
   }
 
-  test(
-    "iceberg native parquet scan resolves an initial default field despite an unrelated missing ID") {
+  test("iceberg native parquet scan honors initial defaults in files with partial field IDs") {
     val tableName = "local.db.t_initial_default_partial_ids"
     withTable(tableName) {
       withTempDir { dir =>
         sql(s"""create table $tableName (id int) using iceberg
                |tblproperties ('format-version' = '3', 'write.format.default' = 'parquet')
                |""".stripMargin)
-        sql(s"insert into $tableName values (1)")
         val table = Spark3Util.loadIcebergTable(spark, tableName)
+        val conf = spark.sessionState.newHadoopConf()
+
+        def writeFile(name: String, schema: MessageType)(rows: Seq[Group]): DataFile = {
+          val path = new Path(dir.toURI.toString, name)
+          val writer = ExampleParquetWriter.builder(path).withConf(conf).withType(schema).build()
+          try rows.foreach(writer.write)
+          finally writer.close()
+          val reader = ParquetFileReader.open(HadoopInputFile.fromPath(path, conf))
+          try assert(reader.getFooter.getFileMetaData.getSchema == schema)
+          finally reader.close()
+          DataFiles
+            .builder(table.spec())
+            .withInputFile(table.io().newInputFile(path.toString))
+            .withRecordCount(rows.size)
+            .build()
+        }
+
+        val id = table.schema().findField("id").fieldId()
+        val oldSchema = MessageTypeParser.parseMessageType(s"""
+            |message old_file {
+            |  required int32 id = $id;
+            |  optional int32 unrelated;
+            |}
+            |""".stripMargin)
+        val oldFile = writeFile("old-partial-ids.parquet", oldSchema)(
+          Seq(
+            new SimpleGroupFactory(oldSchema).newGroup().append("id", 1).append("unrelated", 1)))
+        table.newAppend().appendFile(oldFile).commit()
+
         table
           .updateSchema()
           .addColumn("score", Types.IntegerType.get(), Expressions.lit(7))
           .commit()
         table.refresh()
-        val id = table.schema().findField("id").fieldId()
         val scoreId = table.schema().findField("score").fieldId()
         val schema = MessageTypeParser.parseMessageType(s"""
             |message imported {
@@ -702,28 +729,11 @@ class AuronIcebergIntegrationSuite
             |  optional int32 unrelated;
             |}
             |""".stripMargin)
-        val path = new Path(dir.toURI.toString, "partial-ids.parquet")
-        val conf = spark.sessionState.newHadoopConf()
-        val writer = ExampleParquetWriter.builder(path).withConf(conf).withType(schema).build()
-        try {
-          val groups = new SimpleGroupFactory(schema)
-          writer.write(
-            groups.newGroup().append("id", 2).append("score", 99).append("unrelated", 1))
-          writer.write(groups.newGroup().append("id", 3).append("unrelated", 2))
-        } finally writer.close()
-        val reader = ParquetFileReader.open(HadoopInputFile.fromPath(path, conf))
-        try {
-          val fileSchema = reader.getFooter.getFileMetaData.getSchema
-          assert(fileSchema.getType(fileSchema.getFieldIndex("id")).getId.intValue() == id)
-          assert(
-            fileSchema.getType(fileSchema.getFieldIndex("score")).getId.intValue() == scoreId)
-          assert(fileSchema.getType(fileSchema.getFieldIndex("unrelated")).getId == null)
-        } finally reader.close()
-        val dataFile = DataFiles
-          .builder(table.spec())
-          .withInputFile(table.io().newInputFile(path.toString))
-          .withRecordCount(2)
-          .build()
+        val groups = new SimpleGroupFactory(schema)
+        val dataFile = writeFile("new-partial-ids.parquet", schema)(
+          Seq(
+            groups.newGroup().append("id", 2).append("score", 99).append("unrelated", 1),
+            groups.newGroup().append("id", 3).append("unrelated", 2)))
         table.newAppend().appendFile(dataFile).commit()
         sql(s"refresh table $tableName")
 
@@ -732,6 +742,7 @@ class AuronIcebergIntegrationSuite
           "spark.auron.enable.iceberg.scan" -> "true") {
           for ((query, expected) <- Seq(
               s"select id, score from $tableName" -> Seq(Row(1, 7), Row(2, 99), Row(3, null)),
+              s"select score from $tableName" -> Seq(Row(7), Row(99), Row(null)),
               s"select id from $tableName where score = 99" -> Seq(Row(2)),
               s"select id from $tableName where score = 7" -> Seq(Row(1)),
               s"select id from $tableName where score is null" -> Seq(Row(3)))) {

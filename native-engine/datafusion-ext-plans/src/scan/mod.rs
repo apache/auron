@@ -181,16 +181,18 @@ impl AuronSchemaAdapter {
     fn resolve_column_index(&self, index: usize, file_schema: &Schema) -> Result<Option<usize>> {
         let file_index = self.map_column_index(index, file_schema);
         let field = self.table_schema.field(index);
-        // An unidentified file field could be an earlier name of the defaulted field.
+        // Iceberg resolves a file by field ID as soon as any field has an ID.
+        // Files without IDs need a separate resolution policy before applying defaults.
         if file_index.is_none()
             && initial_default(&self.initial_defaults, field).is_some()
-            && file_schema
-                .fields()
+            && !file_schema.fields().is_empty()
+            && !file_schema
+                .flattened_fields()
                 .iter()
-                .any(|field| !field.metadata().contains_key(PARQUET_FIELD_ID_META_KEY))
+                .any(|field| field.metadata().contains_key(PARQUET_FIELD_ID_META_KEY))
         {
             return df_execution_err!(
-                "Cannot determine whether Iceberg field {} is missing from a Parquet file without complete field IDs",
+                "Cannot determine whether Iceberg field {} is missing from a Parquet file without field IDs",
                 field.name()
             );
         }
@@ -513,6 +515,17 @@ mod tests {
             (
                 vec![field_with_id("value", "2")],
                 vec![Arc::new(Int32Array::from(vec![Some(90)])) as ArrayRef],
+                Some(7),
+            ),
+            (
+                vec![
+                    field_with_id("id", "1"),
+                    Field::new("value", DataType::Int32, true),
+                ],
+                vec![
+                    Arc::new(Int32Array::from(vec![Some(1)])) as ArrayRef,
+                    Arc::new(Int32Array::from(vec![Some(90)])),
+                ],
                 Some(7),
             ),
             (
