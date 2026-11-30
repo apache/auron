@@ -18,17 +18,112 @@ package org.apache.auron
 
 import java.text.SimpleDateFormat
 
+import scala.util.Try
+
+import org.apache.spark.SparkConf
 import org.apache.spark.sql.{AuronQueryTest, Row}
 import org.apache.spark.sql.auron.NativeConverters
-import org.apache.spark.sql.catalyst.expressions.Alias
+import org.apache.spark.sql.catalyst.expressions.{Alias, FromUnixTime, GetJsonObject}
 import org.apache.spark.sql.execution.ProjectExec
 import org.apache.spark.sql.execution.auron.plan.NativeProjectBase
 import org.apache.spark.sql.functions.{col, split}
 import org.apache.spark.sql.internal.SQLConf
 
-import org.apache.auron.util.AuronTestUtils
+import org.apache.auron.util.{AuronTestUtils, SparkVersionUtil}
 
 class AuronFunctionSuite extends AuronQueryTest with BaseAuronSQLSuite {
+
+  test("get_json_object with scalar subquery inputs") {
+    withSQLConf(
+      SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+      "spark.auron.udf.UDFJson.enabled" -> "true") {
+      withTable("t_json_scalar") {
+        spark
+          .range(0, 8, 1, 1)
+          .selectExpr("cast(id as int) as id")
+          .write
+          .format("parquet")
+          .saveAsTable("t_json_scalar")
+        val inputs = Seq(
+          ("""max(concat('{"name":"user_', cast(id as string), '"}'))""", "user_7"),
+          ("max(case when id < 0 then cast(id as string) end)", null))
+        for ((input, expected) <- inputs) {
+          val query = s"""select o.id,
+              |  get_json_object((select $input from range(0, 8, 1, 1)), '$$.name') as name
+              |from t_json_scalar o
+              |""".stripMargin
+          val df = checkSparkAnswer(query)
+          checkAnswer(df, (0 until 8).map(id => Row(id, expected)))
+          val json = collectFirst(df.queryExecution.executedPlan) {
+            case project: NativeProjectBase
+                if project.expressions.exists(_.find(_.isInstanceOf[GetJsonObject]).isDefined) =>
+              project.expressions.flatMap(_.collect { case json: GetJsonObject => json }).head
+          }.getOrElse(fail(s"Missing native JSON projection: ${df.queryExecution.executedPlan}"))
+          assert(NativeConverters.convertExpr(json).hasScalarFunction)
+        }
+      }
+    }
+  }
+
+  test("float comparisons follow Spark NaN and signed zero ordering") {
+    withTable("t_float_ordering") {
+      sql(
+        "create table t_float_ordering (d1 double, d2 double, f1 float, f2 float) using parquet")
+      sql("""insert into t_float_ordering values
+          |  (0.0, -0.0, cast(0.0 as float), cast(-0.0 as float)),
+          |  (cast('NaN' as double), cast('NaN' as double),
+          |   cast('NaN' as float), cast('NaN' as float)),
+          |  (cast('NaN' as double), cast('Infinity' as double),
+          |   cast('NaN' as float), cast('Infinity' as float)),
+          |  (null, 1.0, null, cast(1.0 as float))
+          |""".stripMargin)
+
+      checkSparkAnswerAndOperator("""select
+          |  d1 = d2, not (d1 = d2), d1 < d2, d1 <= d2, d1 > d2, d1 >= d2, d1 <=> d2,
+          |  f1 = f2, not (f1 = f2), f1 < f2, f1 <= f2, f1 > f2, f1 >= f2, f1 <=> f2
+          |from t_float_ordering
+          |""".stripMargin)
+    }
+  }
+
+  test("float scan filters preserve NaN and signed zero results") {
+    Seq("parquet", "orc").foreach { format =>
+      withTable("t_float_scan") {
+        sql(s"create table t_float_scan (d double) using $format")
+        sql("""insert into t_float_scan values
+            |  (0.0), (-0.0), (cast('NaN' as double))
+            |""".stripMargin)
+
+        // Spark 3.0/3.1 ORC pushdown can drop NaN before evaluating this filter.
+        val greaterThan = sql("select d from t_float_scan where d > 100.0")
+        checkAnswer(greaterThan, Seq(Row(Double.NaN)))
+        assertPlanIsNative(greaterThan)
+        checkSparkAnswerAndOperator("select d from t_float_scan where d = 0.0")
+
+        val notIn = sql("select count(*) from t_float_scan where d not in (100.0, 200.0)")
+        checkAnswer(notIn, Seq(Row(3L)))
+        assertPlanIsNative(notIn)
+      }
+    }
+  }
+
+  test("float min and max follow Spark NaN ordering") {
+    withTable("t_float_ordering") {
+      sql("create table t_float_ordering (d double, f float) using parquet")
+      sql("""insert into t_float_ordering values
+          |  (cast('Infinity' as double), cast('Infinity' as float)),
+          |  (cast('NaN' as double), cast('NaN' as float)),
+          |  (-1.0, cast(-1.0 as float)),
+          |  (null, null)
+          |""".stripMargin)
+
+      checkSparkAnswerAndOperator(
+        "select isnan(max(d)), min(d), isnan(max(f)), min(f) from t_float_ordering")
+    }
+  }
+
+  override protected def sparkConf: SparkConf =
+    super.sparkConf.set("spark.auron.enableNativeDateTimeFunctions", "true")
 
   test("sum function with float input") {
     if (AuronTestUtils.isSparkV31OrGreater) {
@@ -235,6 +330,326 @@ class AuronFunctionSuite extends AuronQueryTest with BaseAuronSQLSuite {
     }
   }
 
+  test("array_position function") {
+    withTable("t1") {
+      sql("create table t1(id int, arr array<int>, value int) using parquet")
+      sql("""insert into t1 values
+          |  (0, array(312, 773, 708, 708), 708),
+          |  (1, array(null, 2, null, 2), 2),
+          |  (2, array(1, 2), 3),
+          |  (3, array(), 1),
+          |  (4, null, 1),
+          |  (5, array(1, null), null),
+          |  (6, array(null), 1)
+          |""".stripMargin)
+      val query = "select id, array_position(arr, value) from t1"
+      checkSparkAnswerAndOperator(query)
+      checkAnswer(
+        sql(query),
+        Seq(
+          Row(0, 3L),
+          Row(1, 2L),
+          Row(2, 0L),
+          Row(3, 0L),
+          Row(4, null),
+          Row(5, null),
+          Row(6, 0L)))
+      checkSparkAnswerAndOperator("""select
+          |  array_position(arr, 2),
+          |  array_position(array(1, 2, 3, null, 3), value)
+          |from t1
+          |""".stripMargin)
+    }
+  }
+
+  test("array_position function with atomic element types") {
+    withTable("t1") {
+      sql("""create table t1(
+          |  bytes array<tinyint>, y tinyint,
+          |  shorts array<smallint>, h smallint,
+          |  longs array<bigint>, l bigint,
+          |  strings array<string>, s string,
+          |  bools array<boolean>, b boolean,
+          |  dates array<date>, d date,
+          |  timestamps array<timestamp>, ts timestamp,
+          |  decimals array<decimal(10, 2)>, n decimal(10, 2),
+          |  ints array<int>, w bigint) using parquet
+          |""".stripMargin)
+      sql("""insert into t1 values
+          |  (array(1Y, 2Y, 2Y), 2Y, array(1S, null, 3S), 3S, array(1L, 2L, 1L), 1L,
+          |   array('a', 'b', null, 'a'), 'a', array(false, null, true), true,
+          |   array(date'2024-01-01', date'2024-01-02', null), date'2024-01-02',
+          |   array(timestamp'2024-01-01 00:00:00', timestamp'2024-01-02 12:30:00'),
+          |   timestamp'2024-01-02 12:30:00',
+          |   array(1.10, 2.20, 1.10), 2.20, array(1, 2, 3), 3L),
+          |  (array(3Y), 4Y, array(5S), 6S, array(2L), 3L, array('A'), 'a',
+          |   array(false), true, array(date'2024-01-03'), date'2024-01-04',
+          |   array(timestamp'2024-01-03 00:00:00'), timestamp'2024-01-03 00:00:01',
+          |   array(3.30), 4.40, array(1), 1L),
+          |  (null, null, null, null, null, null, null, null, null,
+          |   null, null, null, null, null, null, null, null, null)
+          |""".stripMargin)
+      checkSparkAnswerAndOperator("""select
+          |  array_position(bytes, y), array_position(shorts, h),
+          |  array_position(longs, l), array_position(strings, s),
+          |  array_position(bools, b), array_position(dates, d),
+          |  array_position(timestamps, ts), array_position(decimals, n),
+          |  array_position(ints, w),
+          |  array_position(longs, 2L), array_position(strings, 'b'),
+          |  array_position(bools, false), array_position(dates, date'2024-01-02'),
+          |  array_position(timestamps, timestamp'2024-01-01 00:00:00'),
+          |  array_position(decimals, cast(1.10 as decimal(10, 2)))
+          |from t1
+          |""".stripMargin)
+    }
+  }
+
+  test("array_position function with floating point elements") {
+    withTable("t1") {
+      sql("create table t1(arr array<double>, value double) using parquet")
+      sql("""insert into t1 values
+          |  (array(1.0, cast('-0.0' as double)), cast('0.0' as double)),
+          |  (array(cast('0.0' as double), 1.0), cast('-0.0' as double)),
+          |  (array(null, 1.0, cast('NaN' as double)), cast('NaN' as double)),
+          |  (array(cast('NaN' as double), null), 1.0),
+          |  (array(cast('Infinity' as double)), cast('-Infinity' as double))
+          |""".stripMargin)
+      val query = """select
+          |  array_position(arr, value),
+          |  array_position(cast(arr as array<float>), cast(value as float)),
+          |  array_position(arr, cast('NaN' as double)),
+          |  array_position(arr, 0.0D)
+          |from t1
+          |""".stripMargin
+      checkSparkAnswerAndOperator(query)
+      checkAnswer(
+        sql(query),
+        Seq(
+          Row(2L, 2L, 0L, 2L),
+          Row(1L, 1L, 0L, 1L),
+          Row(3L, 3L, 3L, 0L),
+          Row(0L, 0L, 1L, 0L),
+          Row(0L, 0L, 0L, 0L)))
+    }
+  }
+
+  test("array_position function with complex elements falls back") {
+    withTable("t1") {
+      sql("""create table t1 using parquet as select
+          |  array(array(1), array(2), null) as nested,
+          |  array(named_struct('x', 1), named_struct('x', 2)) as structs
+          |""".stripMargin)
+      val query = """select
+          |  array_position(nested, array(2)),
+          |  array_position(structs, named_struct('x', 2))
+          |from t1
+          |""".stripMargin
+      for (fallbackEnabled <- Seq("false", "true")) {
+        withSQLConf("spark.auron.udf.singleChildFallback.enabled" -> fallbackEnabled) {
+          val df = sql(query)
+          checkAnswer(df, Seq(Row(2L, 2L)))
+          val plan = df.queryExecution.executedPlan
+          if (fallbackEnabled == "true") {
+            assertPlanIsNative(df)
+            val project = collectFirst(plan) { case p: NativeProjectBase => p }.get
+            val expressions = project.expressions.collect { case a: Alias => a.child }
+            assert(expressions.size == 2)
+            expressions.foreach { expression =>
+              assert(NativeConverters.convertExpr(expression).hasSparkUdfWrapperExpr)
+            }
+          } else {
+            assert(collectFirst(plan) { case _: ProjectExec => true }.contains(true))
+          }
+        }
+      }
+    }
+  }
+
+  test("array_position function with collated strings falls back") {
+    if (SparkVersionUtil.isSparkV40OrGreater) {
+      withTable("t1") {
+        sql("""create table t1(
+            |  arr array<string collate UTF8_LCASE>, value string collate UTF8_LCASE)
+            |using parquet
+            |""".stripMargin)
+        sql("insert into t1 values (array('A', 'a', 'b'), 'a')")
+        val df = sql("select array_position(arr, value) from t1")
+        checkAnswer(df, Seq(Row(1L)))
+        val plan = df.queryExecution.executedPlan
+        assert(collectFirst(plan) { case _: ProjectExec => true }.contains(true))
+      }
+    }
+  }
+
+  test("arrays_overlap function") {
+    withTable("t1") {
+      sql("create table t1(id int, a1 array<int>, a2 array<int>) using parquet")
+      sql("""insert into t1 values
+          |  (0, array(1, 2), array(2, 3)),
+          |  (1, array(1, 2), array(3, 4)),
+          |  (2, array(null, 2), array(2, null)),
+          |  (3, array(2, null), array(null, 2)),
+          |  (4, array(null, 1), array(2)),
+          |  (5, array(1), array(null, 2)),
+          |  (6, array(null), array(null)),
+          |  (7, array(), array(null)),
+          |  (8, array(null), array()),
+          |  (9, array(), array()),
+          |  (10, null, array(1)),
+          |  (11, array(1), null),
+          |  (12, null, null),
+          |  (13, array(1, 1, 2), array(2, 2))
+          |""".stripMargin)
+
+      for (ansiEnabled <- Seq("true", "false")) {
+        withSQLConf(SQLConf.ANSI_ENABLED.key -> ansiEnabled) {
+          val query = "select id, arrays_overlap(a1, a2) from t1"
+          checkSparkAnswerAndOperator(query)
+          checkAnswer(
+            sql(query),
+            Seq(
+              Row(0, true),
+              Row(1, false),
+              Row(2, true),
+              Row(3, true),
+              Row(4, null),
+              Row(5, null),
+              Row(6, null),
+              Row(7, false),
+              Row(8, false),
+              Row(9, false),
+              Row(10, null),
+              Row(11, null),
+              Row(12, null),
+              Row(13, true)))
+          checkSparkAnswerAndOperator("""select
+              |  arrays_overlap(a2, a1),
+              |  arrays_overlap(a1, array(2)),
+              |  arrays_overlap(array(2), a2)
+              |from t1
+              |""".stripMargin)
+          checkSparkAnswerAndOperator("select id from t1 where arrays_overlap(a1, a2)")
+        }
+      }
+    }
+  }
+
+  test("arrays_overlap function with atomic element types") {
+    withTable("t1") {
+      sql("""create table t1(
+          |  strings array<string>, bools array<boolean>, dates array<date>,
+          |  timestamps array<timestamp>, decimals array<decimal(10, 2)>,
+          |  ints array<int>, longs array<bigint>) using parquet
+          |""".stripMargin)
+      sql("""insert into t1 values
+          |  (array('a', null, 'b'), array(true, null), array(date'2024-02-29'),
+          |   array(timestamp'2024-02-29 12:34:56'), array(1.23, null, 4.56),
+          |   array(1, 2), array(2, 3)),
+          |  (array('a'), array(false), array(date'2024-03-01'),
+          |   array(timestamp'2024-02-29 12:34:57'), array(1.23),
+          |   array(1, 2), array(3, 4))
+          |""".stripMargin)
+      checkSparkAnswerAndOperator("""select
+          |  arrays_overlap(strings, array('b')),
+          |  arrays_overlap(bools, array(true)),
+          |  arrays_overlap(dates, array(date'2024-02-29')),
+          |  arrays_overlap(timestamps, array(timestamp'2024-02-29 12:34:56')),
+          |  arrays_overlap(decimals, array(cast(4.56 as decimal(10, 2)))),
+          |  arrays_overlap(ints, longs)
+          |from t1
+          |""".stripMargin)
+    }
+  }
+
+  test("arrays_overlap function with floating point elements") {
+    withTable("t1") {
+      sql("create table t1(id int, a1 array<double>, a2 array<double>) using parquet")
+      sql("""insert into t1 values
+          |  (0, array(cast('NaN' as double)), array(cast('NaN' as double))),
+          |  (1, array(cast('-0.0' as double)), array(cast('0.0' as double))),
+          |  (2, array(cast('0.0' as double)), array(cast('-0.0' as double))),
+          |  (3, array(cast('Infinity' as double)), array(cast('Infinity' as double))),
+          |  (4, array(cast('-Infinity' as double)), array(cast('Infinity' as double))),
+          |  (5, array(cast('NaN' as double), null), array(1.0)),
+          |  (6, array(cast('NaN' as double)), array(1.0)),
+          |  (7, array(null, cast('NaN' as double)), array(cast('NaN' as double)))
+          |""".stripMargin)
+      val query = """select id,
+          |  arrays_overlap(a1, a2),
+          |  arrays_overlap(cast(a1 as array<float>), cast(a2 as array<float>))
+          |from t1
+          |""".stripMargin
+      for (codegenMode <- Seq("NO_CODEGEN", "CODEGEN_ONLY")) {
+        withSQLConf(
+          "spark.sql.codegen.factoryMode" -> codegenMode,
+          "spark.sql.codegen.wholeStage" -> (codegenMode == "CODEGEN_ONLY").toString,
+          "spark.auron.udf.singleChildFallback.enabled" -> "false") {
+          val interpretedSpark30 = !AuronTestUtils.isSparkV31OrGreater &&
+            codegenMode == "NO_CODEGEN"
+          val signedZerosOverlap = interpretedSpark30 ||
+            SparkVersionUtil.SPARK_RUNTIME_VERSION >= "4.2"
+          val nanWithNullOverlap = if (interpretedSpark30) null else true
+          val df = checkSparkAnswer(query)
+          checkAnswer(
+            sql(query),
+            Seq(
+              Row(0, !interpretedSpark30, !interpretedSpark30),
+              Row(1, signedZerosOverlap, signedZerosOverlap),
+              Row(2, signedZerosOverlap, signedZerosOverlap),
+              Row(3, true, true),
+              Row(4, false, false),
+              Row(5, null, null),
+              Row(6, false, false),
+              Row(7, nanWithNullOverlap, nanWithNullOverlap)))
+          val scalarDf = checkSparkAnswer("""select id,
+              |  arrays_overlap(a1, array(cast('-0.0' as double))),
+              |  arrays_overlap(array(cast('-0.0' as double)), a2)
+              |from t1
+              |""".stripMargin)
+          if (AuronTestUtils.isSparkV31OrGreater) {
+            assertPlanIsNative(df)
+            assertPlanIsNative(scalarDf)
+          } else {
+            for (fallbackDf <- Seq(df, scalarDf)) {
+              assert(collectFirst(fallbackDf.queryExecution.executedPlan) { case _: ProjectExec =>
+                true
+              }.contains(true))
+            }
+          }
+        }
+      }
+    }
+  }
+
+  test("arrays_overlap function with a user-defined transform falls back") {
+    withTable("t1") {
+      sql("""create table t1 using parquet as
+          |select array(1.0d) as a1, array(2.0d) as a2
+          |""".stripMargin)
+      val df = checkSparkAnswer("select arrays_overlap(transform(a1, x -> x + 1.0d), a2) from t1")
+      checkAnswer(df, Seq(Row(true)))
+      assert(
+        collectFirst(df.queryExecution.executedPlan) { case _: ProjectExec => true }
+          .contains(true))
+    }
+  }
+
+  test("arrays_overlap function with complex elements falls back") {
+    withTable("t1") {
+      sql("""create table t1 using parquet as select
+          |  array(named_struct('a', cast(null as int))) as a1,
+          |  array(named_struct('a', cast(null as int))) as a2
+          |union all select
+          |  array(named_struct('a', cast(null as int))), array(named_struct('a', 0))
+          |""".stripMargin)
+      val df = checkSparkAnswer("select arrays_overlap(a1, a2) from t1")
+      checkAnswer(df, Seq(Row(true), Row(false)))
+      assert(
+        collectFirst(df.queryExecution.executedPlan) { case _: ProjectExec => true }
+          .contains(true))
+    }
+  }
+
   test("flatten function with mixed child array nullability") {
     withTable("t1") {
       sql("""
@@ -276,11 +691,474 @@ class AuronFunctionSuite extends AuronQueryTest with BaseAuronSQLSuite {
     }
   }
 
+  test("array_distinct function") {
+    withTable("t1") {
+      sql("create table t1(id int, arr array<int>) using parquet")
+      sql("""insert into t1 values
+          |  (0, array(3, 1, 3, 2, 1)),
+          |  (1, array(1, null, 1, null, 2)),
+          |  (2, array()),
+          |  (3, null),
+          |  (4, array(null, null)),
+          |  (5, array(2, 2, 1))
+          |""".stripMargin)
+      val query = "select id, array_distinct(arr) from t1"
+      for (ansi <- Seq("false", "true")) {
+        withSQLConf(SQLConf.ANSI_ENABLED.key -> ansi) {
+          checkSparkAnswerAndOperator(query)
+          checkAnswer(
+            sql(query),
+            Seq(
+              Row(0, Seq(3, 1, 2)),
+              Row(1, Seq[Integer](1, null, 2)),
+              Row(2, Seq.empty[Int]),
+              Row(3, null),
+              Row(4, Seq(null)),
+              Row(5, Seq(2, 1))))
+        }
+      }
+    }
+  }
+
+  test("array_distinct function with atomic element types") {
+    withTable("t1") {
+      sql("""create table t1 using parquet as select
+          |  array('b', 'a', 'b', null, null) as strings,
+          |  array(true, false, true, null) as bools,
+          |  array(cast(2 as tinyint), cast(1 as tinyint), cast(2 as tinyint)) as bytes,
+          |  array(cast(2 as smallint), cast(1 as smallint), cast(2 as smallint)) as shorts,
+          |  array(2L, 1L, 2L, null) as longs,
+          |  array(date'2024-02-29', date'1970-01-01', date'2024-02-29', null) as dates,
+          |  array(timestamp'2024-02-29 12:34:56', timestamp'1970-01-01 00:00:00',
+          |    timestamp'2024-02-29 12:34:56', null) as timestamps,
+          |  array(cast(2.5 as decimal(10, 2)), cast(1 as decimal(10, 2)),
+          |    cast(2.5 as decimal(10, 2)), null) as decimals,
+          |  array(cast('b' as binary), cast('a' as binary), cast('b' as binary), null) as binaries
+          |""".stripMargin)
+      checkSparkAnswerAndOperator("""select
+          |  array_distinct(strings), array_distinct(bools), array_distinct(bytes),
+          |  array_distinct(shorts), array_distinct(longs), array_distinct(dates),
+          |  array_distinct(timestamps), array_distinct(decimals), array_distinct(binaries)
+          |from t1
+          |""".stripMargin)
+    }
+  }
+
+  test("array_distinct function with floating point elements") {
+    if (AuronTestUtils.isSparkV31OrGreater) {
+      withTable("t1") {
+        sql("create table t1(id int, arr array<double>) using parquet")
+        sql("""insert into t1 values
+            |  (0, array(-0.0D, 0.0D, -0.0D, double('NaN'), double('NaN'), null)),
+            |  (1, array(0.0D, -0.0D, 0.0D, 2.0D, 2.0D)),
+            |  (2, array(double('Infinity'), double('-Infinity'), double('Infinity'))),
+            |  (3, array()),
+            |  (4, null)
+            |""".stripMargin)
+        val query = """select id, array_distinct(arr),
+            |  array_distinct(cast(arr as array<float>)) from t1
+            |""".stripMargin
+        checkSparkAnswerAndOperator(query)
+        val first = sql(query).collect().find(_.getInt(0) == 0).get
+        val expectedZero = if (SparkVersionUtil.SPARK_RUNTIME_VERSION >= "4.2") 0.0 else -0.0
+        assert(
+          java.lang.Double.doubleToRawLongBits(first.getSeq[Double](1).head) ==
+            java.lang.Double.doubleToRawLongBits(expectedZero))
+        assert(
+          java.lang.Float.floatToRawIntBits(first.getSeq[Float](2).head) ==
+            java.lang.Float.floatToRawIntBits(expectedZero.toFloat))
+      }
+    }
+  }
+
+  test("array_distinct function with unsupported elements falls back") {
+    withTable("t1") {
+      sql("""create table t1 using parquet as select
+          |  array(array(1, null), array(1, null), array(2)) as nested,
+          |  array(named_struct('v', 1), named_struct('v', 1), named_struct('v', 2)) as structs,
+          |  array(double('NaN'), double('NaN'), -0.0D, 0.0D) as doubles,
+          |  array(1, 2) as ints
+          |""".stripMargin)
+      val expressions =
+        Seq("array_distinct(nested)", "array_distinct(structs)", "transform(ints, x -> x + 1)")
+      withSQLConf("spark.auron.udf.singleChildFallback.enabled" -> "true") {
+        for (expression <- expressions) {
+          val query = s"select $expression from t1"
+          val expr = sql(query).queryExecution.analyzed.expressions.collectFirst {
+            case Alias(child, _) => child
+          }.get
+          assert(NativeConverters.convertExpr(expr).hasSparkUdfWrapperExpr)
+          checkSparkAnswerAndOperator(query)
+        }
+      }
+      if (!AuronTestUtils.isSparkV31OrGreater) {
+        // Spark 3.0's interpreted and code-generated paths differ for signed zero.
+        withSQLConf("spark.auron.udf.singleChildFallback.enabled" -> "false") {
+          val df = checkSparkAnswer("select array_distinct(doubles) from t1")
+          assert(stripAQEPlan(df.queryExecution.executedPlan).collectFirst {
+            case project: ProjectExec => project
+          }.nonEmpty)
+        }
+      }
+    }
+  }
+
+  test("array_union function") {
+    withTable("t1") {
+      sql("create table t1(id int, a array<int>, b array<int>) using parquet")
+      sql("""insert into t1 values
+          |  (0, array(3, 1, 3), array(1, 2, 2)),
+          |  (1, array(1, null, 1), array(null, 2, null)),
+          |  (2, array(), array(2, 2, 1)),
+          |  (3, array(2, 2, 1), array()),
+          |  (4, array(), array()),
+          |  (5, null, array(1)),
+          |  (6, array(1), null),
+          |  (7, null, null)
+          |""".stripMargin)
+      for (ansi <- Seq("false", "true")) {
+        withSQLConf(SQLConf.ANSI_ENABLED.key -> ansi) {
+          val query = "select id, array_union(a, b) from t1"
+          checkSparkAnswerAndOperator(query)
+          checkAnswer(
+            sql(query),
+            Seq(
+              Row(0, Seq(3, 1, 2)),
+              Row(1, Seq[Integer](1, null, 2)),
+              Row(2, Seq(2, 1)),
+              Row(3, Seq(2, 1)),
+              Row(4, Seq.empty[Int]),
+              Row(5, null),
+              Row(6, null),
+              Row(7, null)))
+          checkSparkAnswerAndOperator("""select id,
+              |  array_union(a, array(2, 3, null)),
+              |  array_union(array(2, 3, null), b),
+              |  array_union(a, cast(array() as array<int>)),
+              |  array_union(cast(null as array<int>), b),
+              |  array_union(a, cast(null as array<int>))
+              |from t1
+              |""".stripMargin)
+        }
+      }
+    }
+  }
+
+  test("array_union function with atomic element types") {
+    withTable("t1") {
+      sql("""create table t1 using parquet as select
+          |  array('b', 'a', 'b', null) as strings,
+          |  array(true, false, true, null) as bools,
+          |  array(cast(2 as tinyint), cast(1 as tinyint)) as bytes,
+          |  array(cast(2 as smallint), cast(1 as smallint)) as shorts,
+          |  array(2, 1, 2) as ints,
+          |  array(date'2024-02-29', null) as dates,
+          |  array(timestamp'2024-02-29 12:34:56', null) as timestamps,
+          |  array(cast(2.5 as decimal(10, 2)), null) as decimals,
+          |  array(cast('b' as binary), cast('a' as binary), null) as binaries
+          |""".stripMargin)
+      checkSparkAnswerAndOperator("""select
+          |  array_union(strings, array('a', 'c', null)),
+          |  array_union(bools, array(false, null)),
+          |  array_union(bytes, bytes), array_union(shorts, shorts),
+          |  array_union(ints, array(1L, 3L)),
+          |  array_union(dates, array(date'1970-01-01', date'2024-02-29')),
+          |  array_union(timestamps, array(timestamp'1970-01-01 00:00:00')),
+          |  array_union(decimals, array(cast(1 as decimal(10, 2)))),
+          |  array_union(binaries, array(cast('c' as binary), cast('b' as binary)))
+          |from t1
+          |""".stripMargin)
+    }
+  }
+
+  test("array_union function with floating point elements") {
+    if (AuronTestUtils.isSparkV31OrGreater) {
+      withTable("t1") {
+        sql("create table t1(id int, a array<double>, b array<double>) using parquet")
+        sql("""insert into t1 values
+            |  (0, array(-0.0D, double('NaN'), null), array(0.0D, double('NaN'), null)),
+            |  (1, array(0.0D, -0.0D, 0.0D), array(2.0D, -0.0D)),
+            |  (2, array(double('Infinity')), array(double('-Infinity'), double('Infinity'))),
+            |  (3, array(), array()),
+            |  (4, null, array(0.0D)),
+            |  (5, array(0.0D), null)
+            |""".stripMargin)
+        val query = """select id, array_union(a, b),
+            |  array_union(cast(a as array<float>), cast(b as array<float>)) from t1
+            |""".stripMargin
+        checkSparkAnswerAndOperator(query)
+        val first = sql(query).collect().find(_.getInt(0) == 0).get
+        val expectedZero = if (SparkVersionUtil.SPARK_RUNTIME_VERSION >= "4.2") 0.0 else -0.0
+        assert(
+          java.lang.Double.doubleToRawLongBits(first.getSeq[Double](1).head) ==
+            java.lang.Double.doubleToRawLongBits(expectedZero))
+        assert(
+          java.lang.Float.floatToRawIntBits(first.getSeq[Float](2).head) ==
+            java.lang.Float.floatToRawIntBits(expectedZero.toFloat))
+      }
+    }
+  }
+
+  test("array_union function with unsupported elements falls back") {
+    withTable("t1") {
+      sql("""create table t1 using parquet as select
+          |  array(array(1, null), array(2)) as nested,
+          |  array(named_struct('v', 1), named_struct('v', 2)) as structs,
+          |  array(double('NaN'), -0.0D, 0.0D) as doubles
+          |""".stripMargin)
+      withSQLConf("spark.auron.udf.singleChildFallback.enabled" -> "true") {
+        for (column <- Seq("nested", "structs")) {
+          val query = s"select array_union($column, $column) from t1"
+          val expr = sql(query).queryExecution.analyzed.expressions.collectFirst {
+            case Alias(child, _) => child
+          }.get
+          assert(NativeConverters.convertExpr(expr).hasSparkUdfWrapperExpr)
+          checkSparkAnswerAndOperator(query)
+        }
+      }
+      if (!AuronTestUtils.isSparkV31OrGreater) {
+        withSQLConf("spark.auron.udf.singleChildFallback.enabled" -> "false") {
+          val df = checkSparkAnswer("select array_union(doubles, doubles) from t1")
+          assert(stripAQEPlan(df.queryExecution.executedPlan).collectFirst {
+            case project: ProjectExec => project
+          }.nonEmpty)
+        }
+      }
+    }
+  }
+
   test("hex function") {
     withTable("t1") {
       sql("create table t1(c1 int, c2 string) using parquet")
       sql("insert into t1 values(17, 'Spark SQL')")
       checkSparkAnswerAndOperator("select hex(c1), hex(c2) from t1")
+    }
+  }
+
+  test("from_unixtime native formats and fixed offsets match Spark including guarded values") {
+    withTable("t_from_unixtime") {
+      sql("create table t_from_unixtime (seconds bigint, small int) using parquet")
+      val seconds = Seq(
+        None,
+        Some(0L),
+        Some(-1L),
+        Some(951782400L),
+        Some(-62135596800L),
+        Some(-62135596801L),
+        Some(253402300799L),
+        Some(253402300800L),
+        Some(-62135596800L - 28800),
+        Some(253402300800L - 28800),
+        Some(-62135596800L + 25200),
+        Some(253402300800L + 25200),
+        Some(Long.MinValue),
+        Some(Long.MaxValue))
+      val rows = seconds.zipWithIndex.map { case (value, index) =>
+        s"(${value.map(v => s"${v}L").getOrElse("null")}, $index)"
+      }
+      sql(s"insert into t_from_unixtime values ${rows.mkString(",")}")
+      for (policy <- Seq("CORRECTED", "EXCEPTION");
+        ansi <- Seq("false", "true");
+        zone <- Seq("UTC", "+08:00", "-07:00")) {
+        withSQLConf(
+          "spark.auron.enableNativeDateTimeFunctions" -> "true",
+          "spark.auron.udf.singleChildFallback.enabled" -> "true",
+          "spark.sql.legacy.timeParserPolicy" -> policy,
+          SQLConf.ANSI_ENABLED.key -> ansi,
+          SQLConf.SESSION_LOCAL_TIMEZONE.key -> zone) {
+          val df = checkSparkAnswerAndOperator("""select seconds,
+              |  from_unixtime(seconds),
+              |  from_unixtime(seconds, 'yyyy-MM-dd'),
+              |  from_unixtime(seconds, 'yyyyMMdd'),
+              |  from_unixtime(small)
+              |from t_from_unixtime""".stripMargin)
+          val expressions = stripAQEPlan(df.queryExecution.executedPlan).collect {
+            case project: NativeProjectBase =>
+              project.expressions.flatMap(_.collect { case e: FromUnixTime => e })
+          }.flatten
+          assert(expressions.nonEmpty)
+          expressions.foreach { expr =>
+            val converted = NativeConverters.convertExpr(expr)
+            assert(converted.hasCase)
+            assert(
+              converted.getCase
+                .getWhenThenExpr(1)
+                .getThenExpr
+                .getScalarFunction
+                .getName == "Spark_FromUnixTime")
+            assert(converted.getCase.getElseExpr.hasSparkUdfWrapperExpr)
+          }
+        }
+      }
+    }
+  }
+
+  test("from_unixtime retains Spark fallback for dynamic formats legacy policy and DST zones") {
+    withTable("t_from_unixtime_fallback") {
+      sql("create table t_from_unixtime_fallback (seconds bigint, fmt string) using parquet")
+      sql("""insert into t_from_unixtime_fallback values
+          |  (0, 'yyyy-MM-dd HH:mm:ss'),
+          |  (-1, 'yyyy'),
+          |  (-14831769600L, 'yyyy-MM-dd HH:mm:ss'),
+          |  (-62135596801L, 'yyyy-MM-dd HH:mm:ss'),
+          |  (1710064799, 'yyyy-MM-dd HH:mm:ss'),
+          |  (1710064800, 'yyyy-MM-dd HH:mm:ss'),
+          |  (1730624399, 'yyyy-MM-dd HH:mm:ss'),
+          |  (1730624400, 'yyyy-MM-dd HH:mm:ss'),
+          |  (0, ''), (0, null), (null, 'yyyy-MM-dd')
+          |""".stripMargin)
+      for (policy <- Seq("CORRECTED", "EXCEPTION", "LEGACY");
+        zone <- Seq("UTC", "Asia/Shanghai", "America/Los_Angeles")) {
+        withSQLConf(
+          "spark.auron.enableNativeDateTimeFunctions" -> "true",
+          "spark.auron.udf.singleChildFallback.enabled" -> "true",
+          "spark.sql.legacy.timeParserPolicy" -> policy,
+          SQLConf.SESSION_LOCAL_TIMEZONE.key -> zone) {
+          val df = checkSparkAnswerAndOperator("""select
+              |  from_unixtime(seconds, fmt), from_unixtime(seconds)
+              |from t_from_unixtime_fallback""".stripMargin)
+          val dynamic = df.queryExecution.analyzed.expressions
+            .flatMap(_.collect { case e: FromUnixTime if !e.format.foldable => e })
+            .head
+          assert(NativeConverters.convertExpr(dynamic).hasSparkUdfWrapperExpr)
+        }
+      }
+    }
+  }
+
+  test("from_unixtime fallback preserves parameter order in the same projection") {
+    withTable("t_from_unixtime_order") {
+      sql("create table t_from_unixtime_order (a bigint, b bigint) using parquet")
+      sql("insert into t_from_unixtime_order values (2, 1)")
+      withSQLConf(
+        "spark.auron.enableNativeDateTimeFunctions" -> "true",
+        "spark.auron.udf.singleChildFallback.enabled" -> "true",
+        "spark.sql.legacy.timeParserPolicy" -> "CORRECTED",
+        SQLConf.SESSION_LOCAL_TIMEZONE.key -> "UTC") {
+        checkSparkAnswerAndOperator(
+          "select from_unixtime(a - b), from_unixtime(b - a) from t_from_unixtime_order")
+      }
+    }
+  }
+
+  test("from_unixtime Spark fallback preserves ANSI errors in its inputs") {
+    withTable("t_from_unixtime_errors") {
+      sql("create table t_from_unixtime_errors (seconds bigint, text string) using parquet")
+      sql("insert into t_from_unixtime_errors values (1, 'bad-number')")
+      withSQLConf(
+        "spark.auron.enableNativeDateTimeFunctions" -> "true",
+        "spark.auron.udf.singleChildFallback.enabled" -> "true",
+        "spark.sql.legacy.timeParserPolicy" -> "CORRECTED",
+        SQLConf.SESSION_LOCAL_TIMEZONE.key -> "UTC") {
+        withSQLConf(SQLConf.ANSI_ENABLED.key -> "false") {
+          checkSparkAnswerAndOperator("""select from_unixtime(cast(text as bigint)),
+              |  from_unixtime(seconds + 9223372036854775807L)
+              |from t_from_unixtime_errors""".stripMargin)
+        }
+        withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
+          for (enabled <- Seq("false", "true");
+            (call, message) <- Seq(
+              "from_unixtime(cast(text as bigint))" -> "bad-number",
+              "concat(from_unixtime(cast(text as bigint)), 'suffix')" -> "bad-number",
+              "from_unixtime(seconds + 9223372036854775807L)" -> "overflow")) {
+            withSQLConf("spark.auron.enable" -> enabled) {
+              val error = intercept[Exception] {
+                sql(s"select $call from t_from_unixtime_errors").collect()
+              }
+              assert(error.toString.toLowerCase.contains(message))
+            }
+          }
+        }
+      }
+    }
+  }
+
+  test("from_unixtime respects the datetime switch and disabled expression fallback") {
+    withTable("t_from_unixtime_switch") {
+      sql("create table t_from_unixtime_switch (seconds bigint) using parquet")
+      sql("insert into t_from_unixtime_switch values (0), (-1), (null)")
+      withSQLConf(
+        "spark.auron.enableNativeDateTimeFunctions" -> "false",
+        "spark.auron.udf.singleChildFallback.enabled" -> "true") {
+        checkSparkAnswerAndOperator("select from_unixtime(seconds) from t_from_unixtime_switch")
+      }
+      withSQLConf(
+        "spark.auron.enableNativeDateTimeFunctions" -> "true",
+        "spark.auron.udf.singleChildFallback.enabled" -> "false",
+        "spark.sql.legacy.timeParserPolicy" -> "CORRECTED",
+        SQLConf.SESSION_LOCAL_TIMEZONE.key -> "UTC") {
+        val df = checkSparkAnswer("select from_unixtime(seconds) from t_from_unixtime_switch")
+        assert(stripAQEPlan(df.queryExecution.executedPlan).collectFirst {
+          case project: ProjectExec => project
+        }.nonEmpty)
+      }
+    }
+  }
+
+  test("from_unixtime fallback supports scalar subquery arguments") {
+    withSQLConf(
+      "spark.auron.enableNativeDateTimeFunctions" -> "true",
+      "spark.auron.udf.singleChildFallback.enabled" -> "true",
+      "spark.sql.legacy.timeParserPolicy" -> "CORRECTED",
+      SQLConf.SESSION_LOCAL_TIMEZONE.key -> "UTC") {
+      withTable("t_from_unixtime_subquery") {
+        sql("create table t_from_unixtime_subquery (seconds bigint, fmt string) using parquet")
+        sql("""insert into t_from_unixtime_subquery values
+            |  (0, 'yyyy-MM-dd'), (-1, 'yyyyMMdd'), (null, null)
+            |""".stripMargin)
+        for (call <- Seq(
+            "from_unixtime((select max(seconds) from t_from_unixtime_subquery))",
+            "from_unixtime(seconds, (select max(fmt) from t_from_unixtime_subquery))",
+            "from_unixtime(seconds + (select max(seconds) from t_from_unixtime_subquery))")) {
+          checkSparkAnswerAndOperator(s"select $call from t_from_unixtime_subquery")
+        }
+      }
+    }
+  }
+
+  test("from_unixtime fallback preserves null and format error evaluation") {
+    withSQLConf(
+      "spark.auron.enableNativeDateTimeFunctions" -> "true",
+      "spark.auron.udf.singleChildFallback.enabled" -> "true",
+      "spark.sql.legacy.timeParserPolicy" -> "CORRECTED",
+      SQLConf.ANSI_ENABLED.key -> "true",
+      SQLConf.SESSION_LOCAL_TIMEZONE.key -> "UTC") {
+      withTable("t_from_unixtime_null") {
+        sql("create table t_from_unixtime_null (seconds bigint, text string) using parquet")
+        sql("insert into t_from_unixtime_null values (null, 'bad-number'), (null, '0')")
+        def rootCause(error: Throwable): Throwable = {
+          if (error.getCause == null) error else rootCause(error.getCause)
+        }
+        for (mode <- Seq("FALLBACK", "NO_CODEGEN");
+          call <- Seq(
+            "from_unixtime(seconds, 'invalid')",
+            "from_unixtime(coalesce(seconds, 0L), 'invalid')",
+            "from_unixtime(seconds, 'yyyy-MM-dd')",
+            "from_unixtime(seconds, cast(cast(text as bigint) as string))",
+            "from_unixtime(cast(text as bigint), cast(null as string))")) {
+          withSQLConf(
+            "spark.sql.codegen.factoryMode" -> mode,
+            "spark.sql.codegen.wholeStage" -> (mode != "NO_CODEGEN").toString) {
+            val query = s"select $call from t_from_unixtime_null"
+            var expected: Either[Throwable, Seq[Row]] = Right(Nil)
+            withSQLConf("spark.auron.enable" -> "false") {
+              expected = Try(sql(query).collect().toSeq).toEither
+            }
+            val df = sql(query)
+            if (call.contains("'invalid'")) {
+              assert(stripAQEPlan(df.queryExecution.executedPlan).collectFirst {
+                case project: ProjectExec => project
+              }.nonEmpty)
+            }
+            expected match {
+              case Right(rows) => checkAnswer(df, rows)
+              case Left(error) =>
+                val actual = intercept[Exception](df.collect())
+                assert(rootCause(actual).getClass == rootCause(error).getClass)
+            }
+          }
+        }
+      }
     }
   }
 
@@ -922,11 +1800,15 @@ class AuronFunctionSuite extends AuronQueryTest with BaseAuronSQLSuite {
     }
   }
 
-  test("pow: zero base with negative exponent yields +infinity") {
+  test("pow: signed zero with negative exponents") {
     withTable("t1") {
       sql("create table t1(c1 double, c2 double) using parquet")
-      sql("insert into t1 values(0.0, -2.5), (0.0, -3)")
-      checkSparkAnswerAndOperator("select pow(c1, c2) from t1")
+      sql("""insert into t1 values
+            |(0.0, -2.5), (0.0, -3),
+            |(cast('-0.0' as double), -3), (cast('-0.0' as double), -2.5)
+            |""".stripMargin)
+      checkSparkAnswerAndOperator(
+        "select pow(c1, c2), power(c1, c2), pow(c1, -3.0), pow(0.0, c2) from t1")
     }
   }
 
@@ -1428,27 +2310,11 @@ class AuronFunctionSuite extends AuronQueryTest with BaseAuronSQLSuite {
       sql(s"CREATE TABLE t1(c1 FLOAT) USING parquet")
       sql(s"INSERT INTO t1 VALUES($floatPi)")
 
-      val scales = -6 to 6
-      val expectedResults = Map(
-        -6 -> 0.0f,
-        -5 -> 0.0f,
-        -4 -> 0.0f,
-        -3 -> 0.0f,
-        -2 -> 0.0f,
-        -1 -> 0.0f,
-        0 -> 3.0f,
-        1 -> 3.1f,
-        2 -> 3.14f,
-        3 -> 3.142f,
-        4 -> 3.1415f,
-        5 -> 3.1415f,
-        6 -> 3.1415f)
-
-      scales.foreach { scale =>
-        val df = sql(s"SELECT bround(c1, $scale) FROM t1")
-        val expected = expectedResults(scale)
-        checkAnswer(df, Seq(Row(expected)))
+      (-6 to 6).foreach { scale =>
+        checkSparkAnswerAndOperator(s"SELECT bround(c1, $scale) FROM t1")
       }
+      // Widening 3.1415f to double gives 3.141499996..., below the halfway point.
+      checkAnswer(sql("SELECT bround(c1, 3) FROM t1"), Seq(Row(3.141f)))
     }
   }
 
@@ -1660,7 +2526,9 @@ class AuronFunctionSuite extends AuronQueryTest with BaseAuronSQLSuite {
 
   test("date_trunc function") {
     Seq("UTC", "Asia/Shanghai", "America/Los_Angeles").foreach { timezone =>
-      withSQLConf(SQLConf.SESSION_LOCAL_TIMEZONE.key -> timezone) {
+      withSQLConf(
+        "spark.auron.enableNativeDateTimeFunctions" -> "true",
+        SQLConf.SESSION_LOCAL_TIMEZONE.key -> timezone) {
         withTable("t1") {
           sql("create table t1(c1 timestamp) using parquet")
           sql("""insert into t1 values

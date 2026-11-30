@@ -20,11 +20,13 @@ import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.ObjectInputStream
 import java.io.ObjectOutputStream
+import java.time.ZoneOffset
 
 import scala.collection.mutable
 import scala.jdk.CollectionConverters._
 import scala.math.max
 import scala.math.min
+import scala.util.control.NonFatal
 
 import com.google.protobuf.ByteString
 import org.apache.arrow.c.CDataDictionaryProvider
@@ -89,6 +91,8 @@ object NativeConverters extends Logging {
   def udfJsonEnabled: Boolean = SparkAuronConfiguration.UDF_JSON_ENABLED.get()
   def udfBrickHouseEnabled: Boolean = SparkAuronConfiguration.UDF_BRICKHOUSE_ENABLED.get()
   def decimalArithOpEnabled: Boolean = SparkAuronConfiguration.DECIMAL_ARITH_OP_ENABLED.get()
+  def nativeDateTimeFunctionsEnabled: Boolean =
+    SparkAuronConfiguration.ENABLE_NATIVE_DATETIME_FUNCTIONS.get()
   def datetimeExtractEnabled: Boolean = SparkAuronConfiguration.DATETIME_EXTRACT_ENABLED.get()
   def castTrimStringEnabled: Boolean = SparkAuronConfiguration.CAST_STRING_TRIM_ENABLE.get()
   def singleChildFallbackEnabled: Boolean =
@@ -289,11 +293,30 @@ object NativeConverters extends Logging {
       case _ =>
     }
     val exprString = sparkExpr.toString()
-
+    val fromUnixTimes = sparkExpr.collect { case expr: FromUnixTime => expr }
+    fromUnixTimes.filter(_.format.foldable).foreach { expr =>
+      try {
+        require(
+          expr.copy(sec = Literal(0L)).eval(null) != null,
+          "from_unixtime constant format evaluates to null")
+      } catch {
+        case NonFatal(error) =>
+          // Constant format initialization can throw or skip input evaluation in codegen.
+          // Keep these calls in Spark to preserve errors and null handling.
+          throw new UnsupportedOperationException(
+            "from_unixtime constant format requires Spark execution",
+            error)
+      }
+    }
     // bind all convertible children
     val convertedChildren = mutable.LinkedHashMap[pb.PhysicalExprNode, BoundReference]()
-    val bound = sparkExpr.mapChildren(_.transformDown {
+    def bind(p: Expression, preserveInputs: Boolean): Expression = p match {
       case p: Literal => p
+      // Keep casts and arithmetic in Spark when from_unixtime falls back.
+      case p
+          if preserveInputs && !p.isInstanceOf[AttributeReference] &&
+            !p.isInstanceOf[BoundReference] =>
+        p.mapChildren(bind(_, preserveInputs = true))
       case p =>
         try {
           val convertedChild = convertExprWithFallback(p, isPruningExpr = false, fallback)
@@ -302,9 +325,11 @@ object NativeConverters extends Logging {
             convertedChild,
             BoundReference(nextBindIndex, p.dataType, p.nullable))
         } catch {
-          case _: Exception | _: NotImplementedError => p
+          case _: Exception | _: NotImplementedError =>
+            p.mapChildren(bind(_, preserveInputs || p.isInstanceOf[FromUnixTime]))
         }
-    })
+    }
+    val bound = sparkExpr.mapChildren(bind(_, sparkExpr.isInstanceOf[FromUnixTime]))
 
     val paramsSchema = StructType(
       convertedChildren.values
@@ -359,7 +384,12 @@ object NativeConverters extends Logging {
             try {
               val converted =
                 convertExprWithFallback(child, isPruningExpr = false, fallbackToError)
-              Shims.get.createNativeExprWrapper(converted, child.dataType, child.nullable)
+              child match {
+                // Preserve literal parameters only after successful conversion.
+                case literal: Literal => literal
+                case _ =>
+                  Shims.get.createNativeExprWrapper(converted, child.dataType, child.nullable)
+              }
             } catch {
               case _: NotImplementedError =>
                 val fallbacked = convertExpr(child)
@@ -410,6 +440,11 @@ object NativeConverters extends Logging {
       this.buildExtScalarFunctionNode(_, _, _, isPruningExpr, fallback)
 
     sparkExpr match {
+      case e @ (_: Year | _: Month | _: DayOfMonth | _: DayOfYear | _: DayOfWeek | _: WeekOfYear |
+          _: Quarter | _: Hour | _: Minute | _: Second | _: LastDay | _: NextDay | _: DateDiff |
+          _: DateAdd | _: DateSub | _: AddMonths | _: MonthsBetween | _: TruncTimestamp |
+          _: FromUnixTime) if !nativeDateTimeFunctionsEnabled =>
+        fallback(e)
       case e: NativeExprWrapperBase => e.wrapped
       case e: Literal =>
         val schema = StructType(Seq(StructField("", e.dataType, e.nullable)))
@@ -758,6 +793,12 @@ object NativeConverters extends Logging {
           }
         }
 
+      case e: Pmod if e.dataType == IntegerType && (e.right match {
+            case Literal(n: Int, IntegerType) => n > 0
+            case _ => false
+          }) =>
+        buildExtScalarFunction("Spark_Pmod", e.children, e.dataType)
+
       case e: Remainder =>
         val lhs = e.left
         val rhs = e.right
@@ -828,7 +869,7 @@ object NativeConverters extends Logging {
         buildBinaryExprNode(lhs, castIfNecessary(rhs, lhs.dataType), "BitwiseShiftRight")
 
       // builtin scalar functions
-      case e: Sqrt => buildScalarFunction(pb.ScalarFunction.Sqrt, e.children, e.dataType)
+      case e: Sqrt => buildExtScalarFunction("Spark_Sqrt", e.children, e.dataType)
       case e: Sin => buildScalarFunction(pb.ScalarFunction.Sin, e.children, e.dataType)
       case e: Cos => buildScalarFunction(pb.ScalarFunction.Cos, e.children, e.dataType)
       case e: Tan => buildScalarFunction(pb.ScalarFunction.Tan, e.children, e.dataType)
@@ -837,7 +878,7 @@ object NativeConverters extends Logging {
       case e: Acosh => buildScalarFunction(pb.ScalarFunction.Acosh, e.children, e.dataType)
       case e: Atan => buildScalarFunction(pb.ScalarFunction.Atan, e.children, e.dataType)
       case e: Exp => buildScalarFunction(pb.ScalarFunction.Exp, e.children, e.dataType)
-      case e: MakeDate =>
+      case e: MakeDate if nativeDateTimeFunctionsEnabled =>
         buildExtScalarFunction(
           "Spark_MakeDate",
           e.children :+ Literal(Shims.get.getMakeDateFailOnError(e)),
@@ -898,20 +939,18 @@ object NativeConverters extends Logging {
             }
           }
           .getOrElse(fallback(e))
-      case e: Round =>
-        e.scale match {
-          case Literal(n: Int, _) =>
-            buildExtScalarFunction("Spark_Round", Seq(e.child, Literal(n.toLong)), e.dataType)
-          case _ =>
-            buildExtScalarFunction("Spark_Round", Seq(e.child, Literal(0L)), e.dataType)
-        }
-
-      case e: BRound =>
-        e.scale match {
-          case Literal(n: Int, _) =>
-            buildExtScalarFunction("Spark_BRound", Seq(e.child, Literal(n.toLong)), e.dataType)
-          case _ =>
-            buildExtScalarFunction("Spark_BRound", Seq(e.child, Literal(0L)), e.dataType)
+      case e @ (_: Round | _: BRound) =>
+        val scale = e.children(1).eval()
+        if (scale == null) {
+          convertExprWithFallback(Literal.create(null, e.dataType), isPruningExpr, fallback)
+        } else {
+          buildExtScalarFunction(
+            if (e.isInstanceOf[BRound]) "Spark_BRound" else "Spark_Round",
+            Seq(
+              e.children.head,
+              Literal.create(scale, IntegerType),
+              Literal(Shims.get.getRoundFailOnError(e))),
+            e.dataType)
         }
 
       case e: Signum => buildScalarFunction(pb.ScalarFunction.Signum, e.children, e.dataType)
@@ -922,7 +961,7 @@ object NativeConverters extends Logging {
       case e: Ascii => buildScalarFunction(pb.ScalarFunction.Ascii, e.children, e.dataType)
       case e: BitLength =>
         buildScalarFunction(pb.ScalarFunction.BitLength, e.children, e.dataType)
-      case e: Chr => buildScalarFunction(pb.ScalarFunction.Chr, e.children, e.dataType)
+      case e: Chr => buildExtScalarFunction("Spark_Chr", e.children, e.dataType)
       case e: StringTranslate =>
         buildScalarFunction(pb.ScalarFunction.Translate, e.children, e.dataType)
       case e: StringReplace =>
@@ -1035,6 +1074,8 @@ object NativeConverters extends Logging {
         buildTimePartExt("Spark_Second", e.children.head, isPruningExpr, fallback)
       case e: MonthsBetween =>
         buildMonthsBetweenExt("Spark_MonthsBetween", e, isPruningExpr, fallback)
+      case e: FromUnixTime =>
+        buildFromUnixTimeExt(e, isPruningExpr, fallback)
 
       // startswith is converted to scalar function in pruning-expr mode
       case StartsWith(expr, Literal(prefix, StringType)) if isPruningExpr =>
@@ -1170,10 +1211,34 @@ object NativeConverters extends Logging {
           if e.dataType.isInstanceOf[FloatType] || e.dataType.isInstanceOf[DoubleType] =>
         buildExtScalarFunction("Spark_NormalizeNanAndZero", e.children, e.dataType)
 
+      case e @ (_: ArrayDistinct | _: ArrayUnion) if (e.dataType match {
+            // Spark 3.0 has different NaN deduplication behavior.
+            case ArrayType(FloatType | DoubleType, _) =>
+              SparkVersionUtil.SPARK_RUNTIME_VERSION >= "3.1"
+            case ArrayType(elementType: AtomicType, _) =>
+              isTypeSupported(elementType) || elementType == BinaryType
+            case ArrayType(NullType, _) => true
+            case _ => false
+          }) =>
+        buildExtScalarFunction(
+          if (e.isInstanceOf[ArrayUnion]) "Spark_ArrayUnion" else "Spark_ArrayDistinct",
+          e.children,
+          e.dataType)
       case e: CreateArray => buildExtScalarFunction("Spark_MakeArray", e.children, e.dataType)
       case e: ArrayContains
           if e.right.dataType.isInstanceOf[AtomicType] && isTypeSupported(e.right.dataType) =>
         buildExtScalarFunction("Spark_ArrayContains", e.children, e.dataType)
+      case e: ArrayPosition
+          if e.right.dataType.isInstanceOf[AtomicType] && isTypeSupported(e.right.dataType) =>
+        buildExtScalarFunction("Spark_ArrayPosition", e.children, e.dataType)
+      case e: ArraysOverlap if isTypeSupported(e.left.dataType) && (e.left.dataType match {
+            // Spark 3.0's interpreted and code-generated paths compare floats differently.
+            case ArrayType(FloatType | DoubleType, _) =>
+              SparkVersionUtil.SPARK_RUNTIME_VERSION >= "3.1"
+            case ArrayType(_: AtomicType, _) => true
+            case _ => false
+          }) =>
+        buildExtScalarFunction("Spark_ArraysOverlap", e.children, e.dataType)
       case e: Flatten => buildExtScalarFunction("Spark_ArrayFlatten", e.children, e.dataType)
       case e: MapFromEntries =>
         buildExtScalarFunction(
@@ -1426,15 +1491,23 @@ object NativeConverters extends Logging {
       right: Expression,
       op: String,
       isPruningExpr: Boolean,
-      fallback: Expression => pb.PhysicalExprNode): pb.PhysicalExprNode =
+      fallback: Expression => pb.PhysicalExprNode): pb.PhysicalExprNode = {
+    // Pruning needs a direct column/literal comparison; row filters still normalize floats.
+    val normalizeFloatComparison = !isPruningExpr &&
+      (left.dataType == FloatType || left.dataType == DoubleType) &&
+      (op == "Eq" || op == "NotEq" || op == "Lt" || op == "LtEq" || op == "Gt" ||
+        op == "GtEq" || op == "IsNotDistinctFrom")
+    val lhs = if (normalizeFloatComparison) NormalizeNaNAndZero(left) else left
+    val rhs = if (normalizeFloatComparison) NormalizeNaNAndZero(right) else right
     buildExprNode {
       _.setBinaryExpr(
         pb.PhysicalBinaryExprNode
           .newBuilder()
-          .setL(convertExprWithFallback(left, isPruningExpr, fallback))
-          .setR(convertExprWithFallback(right, isPruningExpr, fallback))
+          .setL(convertExprWithFallback(lhs, isPruningExpr, fallback))
+          .setR(convertExprWithFallback(rhs, isPruningExpr, fallback))
           .setOp(op))
     }
+  }
 
   def buildScalarFunctionNode(
       fn: pb.ScalarFunction,
@@ -1482,6 +1555,78 @@ object NativeConverters extends Logging {
         Literal.create(null, StringType)
     }
     buildExtScalarFunctionNode(name, Seq(child, tzArg), IntegerType, isPruningExpr, fallback)
+  }
+
+  private def buildFromUnixTimeExt(
+      expr: FromUnixTime,
+      isPruningExpr: Boolean,
+      fallback: Expression => pb.PhysicalExprNode): pb.PhysicalExprNode = {
+    def nativeInput(input: Expression): Boolean = input match {
+      case _: Literal | _: AttributeReference | _: BoundReference => true
+      case cast: Cast
+          if cast.dataType == LongType &&
+            Seq(ByteType, ShortType, IntegerType, LongType).contains(cast.child.dataType) =>
+        nativeInput(cast.child)
+      case _ => false
+    }
+
+    if (expr.sec.dataType != LongType || !nativeInput(expr.sec) ||
+      SQLConf.get.getConfString("spark.sql.legacy.timeParserPolicy").equalsIgnoreCase("LEGACY")) {
+      return fallback(expr)
+    }
+    // shortcut: extend this format whitelist only with Spark comparison tests.
+    val format = expr.format match {
+      case Literal(value: UTF8String, StringType) =>
+        value.toString match {
+          case "yyyy-MM-dd HH:mm:ss" => "%Y-%m-%d %H:%M:%S"
+          case "yyyy-MM-dd" => "%Y-%m-%d"
+          case "yyyyMMdd" => "%Y%m%d"
+          case _ => return fallback(expr)
+        }
+      case _ => return fallback(expr)
+    }
+    val offset = expr.timeZoneId.map(_ => expr.zoneId.normalized()) match {
+      case Some(zone: ZoneOffset) => zone.getTotalSeconds
+      case _ => return fallback(expr)
+    }
+    val lower = -62135596800L - offset
+    val upper = 253402300800L - offset
+    val native = buildExtScalarFunctionNode(
+      "Spark_FromUnixTime",
+      Seq(expr.sec, Literal(format), Literal(offset)),
+      expr.dataType,
+      isPruningExpr,
+      fallback)
+
+    if (expr.sec.foldable) {
+      expr.sec.eval(null) match {
+        case null =>
+          return convertExprWithFallback(
+            Literal.create(null, expr.dataType),
+            isPruningExpr,
+            fallback)
+        case seconds: Long if seconds >= lower && seconds < upper => return native
+        case _ => return fallback(expr)
+      }
+    }
+    if (isPruningExpr || !singleChildFallbackEnabled) {
+      return fallback(expr)
+    }
+
+    // Spark multiplies seconds by 1000000 with wrapping overflow. Let Spark handle
+    // values outside local years 0001..9999 rather than changing their semantics.
+    val inRange =
+      And(GreaterThanOrEqual(expr.sec, Literal(lower)), LessThan(expr.sec, Literal(upper)))
+    val guarded = CaseWhen(
+      Seq(
+        IsNull(expr.sec) -> Literal.create(null, expr.dataType),
+        inRange -> Shims.get.createNativeExprWrapper(native, expr.dataType, nullable = true)),
+      Some(
+        Shims.get.createNativeExprWrapper(
+          buildSparkUdfWrapperExpr(expr, fallback),
+          expr.dataType,
+          nullable = true)))
+    convertExprWithFallback(guarded, isPruningExpr, fallback)
   }
 
   private def buildMonthsBetweenExt(

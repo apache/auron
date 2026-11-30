@@ -32,11 +32,14 @@ use auron_jni_bridge::{
 use datafusion::{
     error::Result,
     logical_expr::ColumnarValue,
-    physical_expr::{PhysicalExprRef, physical_exprs_bag_equal},
+    physical_expr::{PhysicalExprRef, physical_exprs_equal},
     physical_expr_common::physical_expr::DynEq,
     physical_plan::PhysicalExpr,
 };
-use datafusion_ext_commons::{arrow::cast::cast, df_execution_err};
+use datafusion_ext_commons::{
+    arrow::{cast::cast, ffi::export_ffi_array},
+    df_execution_err,
+};
 use jni::objects::GlobalRef;
 use once_cell::sync::OnceCell;
 
@@ -53,21 +56,14 @@ pub struct SparkUDFWrapperExpr {
 
 impl PartialEq for SparkUDFWrapperExpr {
     fn eq(&self, other: &Self) -> bool {
-        physical_exprs_bag_equal(&self.params, &other.params)
+        physical_exprs_equal(&self.params, &other.params)
             && self.serialized == other.serialized
             && self.return_type == other.return_type
             && self.return_nullable == other.return_nullable
     }
 }
 
-impl DynEq for SparkUDFWrapperExpr {
-    fn dyn_eq(&self, other: &dyn Any) -> bool {
-        other
-            .downcast_ref::<Self>()
-            .map(|other| other.eq(self))
-            .unwrap_or(false)
-    }
-}
+impl Eq for SparkUDFWrapperExpr {}
 
 impl SparkUDFWrapperExpr {
     pub fn try_new(
@@ -120,10 +116,6 @@ impl Hash for SparkUDFWrapperExpr {
 }
 
 impl PhysicalExpr for SparkUDFWrapperExpr {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
     fn data_type(&self, _input_schema: &Schema) -> Result<DataType> {
         Ok(self.return_type.clone())
     }
@@ -211,7 +203,7 @@ fn invoke_udf(
 ) -> Result<ArrayRef> {
     // evaluate via context
     let struct_array = StructArray::from(params_batch);
-    let mut export_ffi_array = FFI_ArrowArray::new(&struct_array.to_data());
+    let mut export_ffi_array = export_ffi_array(&struct_array);
     let mut import_ffi_array = FFI_ArrowArray::empty();
     jni_call!(SparkAuronUDFWrapperContext(jcontext.as_obj()).eval(
         &mut export_ffi_array as *mut FFI_ArrowArray as i64,
@@ -224,4 +216,25 @@ fn invoke_udf(
         make_array(unsafe { from_ffi(import_ffi_array, &import_ffi_schema)? });
     let import_array = as_struct_array(&import_struct_array).column(0).clone();
     Ok(import_array)
+}
+
+#[cfg(test)]
+mod tests {
+    use datafusion::physical_expr::expressions::Column;
+
+    use super::*;
+
+    #[test]
+    fn equality_respects_parameter_order() -> Result<()> {
+        let a: PhysicalExprRef = Arc::new(Column::new("a", 0));
+        let b: PhysicalExprRef = Arc::new(Column::new("b", 1));
+        let wrapper = |params| {
+            SparkUDFWrapperExpr::try_new(vec![0], DataType::Utf8, true, params, String::new())
+        };
+        let ab = wrapper(vec![a.clone(), b.clone()])?;
+
+        assert_eq!(ab, wrapper(vec![a.clone(), b.clone()])?);
+        assert_ne!(ab, wrapper(vec![b, a])?);
+        Ok(())
+    }
 }
