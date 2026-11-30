@@ -505,25 +505,12 @@ async fn assert_all_join_types(
                             .0,
                     )
                 };
-                let narrow = if schema.fields().len() > 2 {
+                let projection = if empty_projection {
+                    vec![]
+                } else if schema.fields().len() > 2 {
                     vec![0, 2]
                 } else {
                     vec![0]
-                };
-                let projection = if empty_projection {
-                    vec![]
-                } else if !with_condition {
-                    // Without a condition, a narrower projection would read only a prefix of
-                    // each input's columns, which the generic column-pruning fallback does
-                    // not prune yet.
-                    (0..schema.fields().len()).collect()
-                } else {
-                    narrow.clone()
-                };
-                let checked_columns = if empty_projection || with_condition {
-                    (0..projection.len()).collect::<Vec<_>>()
-                } else {
-                    narrow
                 };
                 // The compact payload deliberately lists right before left and
                 // contains only values; neither value is in the output projection.
@@ -571,9 +558,9 @@ async fn assert_all_join_types(
                     .iter()
                     .flat_map(|batch| {
                         (0..batch.num_rows()).map(|row| {
-                            checked_columns
+                            batch
+                                .columns()
                                 .iter()
-                                .map(|&column| batch.column(column))
                                 .map(|column| {
                                     if column.is_null(row) {
                                         "null".to_owned()
