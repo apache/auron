@@ -1332,6 +1332,22 @@ class AuronQuerySuite extends AuronQueryTest with BaseAuronSQLSuite with AuronSQ
     }
   }
 
+  test("aggregate filters reuse projected join columns") {
+    withSQLConf("spark.sql.adaptive.enabled" -> "false") {
+      val df = sql("""
+        |SELECT /*+ BROADCAST(r) */
+        |  SUM(id + 1) FILTER (WHERE l.flag AND id > 0),
+        |  SUM(id) FILTER (WHERE r.flag)
+        |FROM VALUES (1L, true), (3L, false) AS l(id, flag)
+        |JOIN VALUES (1L, false), (3L, true) AS r(id, flag) USING (id)
+        |""".stripMargin)
+      val plan = df.queryExecution.executedPlan
+      assert(plan.find(_.isInstanceOf[NativeBroadcastJoinExec]).isDefined)
+      assert(plan.find(_.isInstanceOf[NativeAggBase]).isDefined)
+      checkAnswer(df, Seq(Row(2L, 3L)))
+    }
+  }
+
   test("UDAF fallback with different aggregate filters") {
     withTable("udaf_filter_indices") {
       // Keep both filtered groups in the same input partition.
