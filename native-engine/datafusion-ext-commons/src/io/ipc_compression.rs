@@ -40,7 +40,7 @@ use crate::{
 /// reused across consecutive blocks instead of being recreated from scratch
 /// every time a block is finished.
 enum BlockCompressor {
-    LZ4(lz4_flex::frame::FrameEncoder<VecBufferWrite>),
+    LZ4(lz4rip::frame::FrameEncoder<VecBufferWrite>),
     // wrapped in Option so finish_current_buf() can take the inner zio::Writer
     // out, reinit the underlying raw::Encoder (CCtx), and put a freshly
     // constructed zio::Writer (pointing at the next block's buffer) back in.
@@ -50,7 +50,7 @@ enum BlockCompressor {
 impl BlockCompressor {
     fn new(shared_buf: &mut VecBuffer) -> Result<Self> {
         match io_compression_codec() {
-            "lz4" => Ok(Self::LZ4(lz4_flex::frame::FrameEncoder::new(
+            "lz4" => Ok(Self::LZ4(lz4rip::frame::FrameEncoder::new(
                 shared_buf.writer(),
             ))),
             "zstd" => {
@@ -195,14 +195,18 @@ impl<W: Write> IpcCompressionWriter<W> {
 /// zstd's `DCtx`) can be reused across consecutive blocks instead of being
 /// recreated from scratch every time a block is finished.
 enum BlockDecompressor<R: Read> {
-    LZ4(lz4_flex::frame::FrameDecoder<Take<R>>),
+    LZ4(lz4rip::frame::FrameDecoder<Take<R>>),
     ZSTD(ZstdBlockReader<R>),
 }
 
 impl<R: Read> BlockDecompressor<R> {
     fn new(take: Take<R>) -> Result<Self> {
         match io_compression_codec() {
-            "lz4" => Ok(Self::LZ4(lz4_flex::frame::FrameDecoder::new(take))),
+            // each block is one lz4 frame: read() must return 0 at its EndMark so
+            // that the reader moves on to the next block's length prefix.
+            "lz4" => Ok(Self::LZ4(
+                lz4rip::frame::FrameDecoder::new(take).stop_at_frame_end(),
+            )),
             "zstd" => Ok(Self::ZSTD(ZstdBlockReader::new(take)?)),
             other => df_execution_err!("unsupported codec: {}", other),
         }
@@ -344,7 +348,7 @@ enum InputState<R: Read + 'static> {
     #[default]
     Unreachable,
     BlockStart(R),
-    BlockContent(BlockDecompressor<R>),
+    BlockContent(Box<BlockDecompressor<R>>),
     Finished,
 }
 
@@ -373,7 +377,8 @@ impl<R: Read> IpcCompressionReader<R> {
                         };
                         let taken = input.take(block_len as u64);
 
-                        self.0.input = InputState::BlockContent(BlockDecompressor::new(taken)?);
+                        self.0.input =
+                            InputState::BlockContent(Box::new(BlockDecompressor::new(taken)?));
                         self.read(buf)
                     }
                     InputState::BlockContent(mut decompressor) => match decompressor.read(buf) {
@@ -419,7 +424,7 @@ impl<R: Read> IpcCompressionReader<R> {
 }
 
 pub enum IoCompressionWriter<W: Write> {
-    LZ4(lz4_flex::frame::FrameEncoder<W>),
+    LZ4(lz4rip::frame::FrameEncoder<W>),
     ZSTD(zstd::Encoder<'static, W>),
 }
 
@@ -430,7 +435,7 @@ impl<W: Write> IoCompressionWriter<W> {
 
     pub fn try_new(codec: &str, inner: W) -> Result<Self> {
         match codec {
-            "lz4" => Ok(Self::LZ4(lz4_flex::frame::FrameEncoder::new(inner))),
+            "lz4" => Ok(Self::LZ4(lz4rip::frame::FrameEncoder::new(inner))),
             "zstd" => Ok(Self::ZSTD(zstd::Encoder::new(
                 inner,
                 conf::SPARK_IO_COMPRESSION_ZSTD_LEVEL.value().unwrap_or(1),
@@ -474,7 +479,7 @@ impl<W: Write> Write for IoCompressionWriter<W> {
 }
 
 pub enum IoCompressionReader<R: Read> {
-    LZ4(lz4_flex::frame::FrameDecoder<R>),
+    LZ4(lz4rip::frame::FrameDecoder<R>),
     ZSTD(zstd::Decoder<'static, BufReader<R>>),
 }
 
@@ -485,7 +490,7 @@ impl<R: Read> IoCompressionReader<R> {
 
     pub fn try_new(codec: &str, inner: R) -> Result<Self> {
         match codec {
-            "lz4" => Ok(Self::LZ4(lz4_flex::frame::FrameDecoder::new(inner))),
+            "lz4" => Ok(Self::LZ4(lz4rip::frame::FrameDecoder::new(inner))),
             "zstd" => Ok(Self::ZSTD(zstd::Decoder::new(inner)?)),
             _ => df_execution_err!("unsupported codec: {}", codec),
         }
