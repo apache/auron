@@ -16,6 +16,7 @@
  */
 package org.apache.auron.spark.configuration;
 
+import java.util.Arrays;
 import java.util.List;
 import java.util.Optional;
 import java.util.function.Supplier;
@@ -601,6 +602,16 @@ public class SparkAuronConfiguration extends AuronConfiguration {
             .withCategory("Expression/Function Supports")
             .withDescription("Enable falling-back UDF/expression with single child.")
             .withDefaultValue(true);
+
+    public static final ConfigOption<String> UDF_FALLBACK_EVALUATION_MODE = new SQLConfOption<>(String.class)
+            .withKey("auron.udf.fallback.evalMode")
+            .withCategory("Expression/Function Supports")
+            .withDescription(
+                    "Use interpreted for row-by-row expression evaluation or grouped_fused for direct Arrow codegen. "
+                            + "Adjacent eligible fallback outputs share one JVM callback and row loop in grouped_fused.")
+            .withDefaultValue("interpreted")
+            .checkValue(
+                    Arrays.asList("interpreted", "grouped_fused")::contains, "Expected interpreted or grouped_fused");
 
     @Override
     public <T> Optional<T> getOptional(ConfigOption<T> option) {

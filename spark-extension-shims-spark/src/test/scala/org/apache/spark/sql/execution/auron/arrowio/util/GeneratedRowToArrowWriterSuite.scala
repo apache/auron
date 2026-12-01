@@ -113,6 +113,25 @@ class GeneratedRowToArrowWriterSuite extends SparkFunSuite {
     }
   }
 
+  test("row writers share the small default capacity and fallback can preallocate the batch") {
+    val ints = new StructType().add("value", IntegerType)
+    val arrowSchema = ArrowUtils.toArrowSchema(ints)
+    Using.resource(new RootAllocator(Long.MaxValue)) { allocator =>
+      Using.resources(
+        VectorSchemaRoot.create(arrowSchema, allocator),
+        VectorSchemaRoot.create(arrowSchema, allocator),
+        VectorSchemaRoot.create(arrowSchema, allocator)) { (generic, generated, preallocated) =>
+        ArrowWriter.create(generic)
+        GeneratedRowToArrowWriter.factory(ints).get(generated)
+        ArrowWriter.create(preallocated, 1024)
+        val capacity = generic.getVector(0).getValueCapacity
+        assert(capacity >= 16 && capacity < 1024)
+        assert(generated.getVector(0).getValueCapacity == capacity)
+        assert(preallocated.getVector(0).getValueCapacity >= 1024)
+      }
+    }
+  }
+
   test("partitions reuse factories by ordered types while honoring the current field limit") {
     val first = new StructType().add("a", StringType, nullable = false).add("b", IntegerType)
     val renamed = new StructType().add("x", StringType).add("y", IntegerType, nullable = false)

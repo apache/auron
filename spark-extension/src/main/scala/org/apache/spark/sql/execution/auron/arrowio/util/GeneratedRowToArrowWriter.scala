@@ -118,7 +118,7 @@ object GeneratedRowToArrowWriter extends Logging {
         val compiled =
           CodeGenerator.compile(new CodeAndComment(generateCode(types), Map.empty))._1
         val bind: BindWriter = root => {
-          root.getFieldVectors.asScala.foreach(ArrowWriter.allocateVector)
+          root.getFieldVectors.asScala.foreach(ArrowWriter.allocateVector(_))
           compiled.generate(Array[Any](root)).asInstanceOf[RowToArrowBatchWriter]
         }
         Some(Option(factories.putIfAbsent(key, bind)).getOrElse(bind))
