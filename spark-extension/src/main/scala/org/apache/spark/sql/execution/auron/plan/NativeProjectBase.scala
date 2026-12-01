@@ -42,7 +42,6 @@ import org.apache.auron.protobuf.ArrowType
 import org.apache.auron.protobuf.PhysicalExprNode
 import org.apache.auron.protobuf.PhysicalPlanNode
 import org.apache.auron.protobuf.ProjectionExecNode
-import org.apache.auron.spark.configuration.SparkAuronConfiguration
 
 abstract class NativeProjectBase(projectList: Seq[NamedExpression], override val child: SparkPlan)
     extends UnaryExecNode
@@ -136,7 +135,6 @@ object NativeProjectBase {
 
     ProjectionExecNode
       .newBuilder()
-      .setDisableDynamicMapLookupReuse(!SparkAuronConfiguration.DYNAMIC_MAP_LOOKUP_REUSE.get())
       .addAllExprName(nativeNamedExprs.map(_._1).asJava)
       .addAllExpr(nativeNamedExprs.map(_._2).asJava)
       .addAllDataType(nativeDataTypes.asJava)

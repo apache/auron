@@ -21,14 +21,12 @@ import scala.util.Try
 import org.apache.spark.SparkFunSuite
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{BoundReference, Cast, Expression, GetMapValue, Literal, MonotonicallyIncreasingID, Rand}
-import org.apache.spark.sql.execution.auron.plan.NativeProjectBase
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.sql.types.{ByteType, FloatType, IntegerType, LongType, MapType, ShortType, StringType}
 import org.apache.spark.unsafe.types.UTF8String
 
 class DynamicMapLookupSuite extends SparkFunSuite with SharedSparkSession {
   private val enabled = "spark.auron.expression.dynamicMapLookup.enabled"
-  private val reuse = "spark.auron.expression.dynamicMapLookup.reuse"
 
   private def lookup(key: Expression): GetMapValue =
     GetMapValue(BoundReference(0, MapType(key.dataType, StringType), nullable = true), key)
@@ -76,13 +74,6 @@ class DynamicMapLookupSuite extends SparkFunSuite with SharedSparkSession {
           assert(converted.hasSparkUdfWrapperExpr)
         }
       }
-    }
-  }
-
-  test("native projects capture the configured lookup reuse policy") {
-    assert(!NativeProjectBase.getNativeProjectBuilder(Nil).getDisableDynamicMapLookupReuse)
-    withSQLConf(reuse -> "false") {
-      assert(NativeProjectBase.getNativeProjectBuilder(Nil).getDisableDynamicMapLookupReuse)
     }
   }
 }

@@ -126,9 +126,8 @@ native scans.
 To evaluate a map lookup such as `m[key_column]` in the native engine, set
 `spark.auron.expression.dynamicMapLookup.enabled=true` before running the query.
 The option defaults to `false`. It supports deterministic string and integral
-keys when Spark returns null for a missing key. Native projections can reuse
-the lookup when multiple expressions need it on the same rows. To measure the
-lookup without this reuse, set `spark.auron.expression.dynamicMapLookup.reuse=false`.
+keys when Spark returns null for a missing key. Native projections automatically
+reuse eligible lookups when multiple expressions need them on the same rows.
 
 ## Native conversion diagnostics in the Spark UI
 

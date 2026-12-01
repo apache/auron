@@ -45,48 +45,48 @@ use datafusion_ext_plans::{
 };
 
 #[derive(Debug, Clone)]
-struct CountedKey {
-    column: PhysicalExprRef,
+struct CountedExpr {
+    expr: PhysicalExprRef,
     calls: Arc<AtomicUsize>,
     volatile: bool,
 }
 
-impl PartialEq for CountedKey {
+impl PartialEq for CountedExpr {
     fn eq(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.calls, &other.calls)
-            && self.column.eq(&other.column)
+            && self.expr.eq(&other.expr)
             && self.volatile == other.volatile
     }
 }
 
-impl Eq for CountedKey {}
+impl Eq for CountedExpr {}
 
-impl Hash for CountedKey {
+impl Hash for CountedExpr {
     fn hash<H: Hasher>(&self, state: &mut H) {
         Arc::as_ptr(&self.calls).hash(state);
-        self.column.hash(state);
+        self.expr.hash(state);
         self.volatile.hash(state);
     }
 }
 
-impl Display for CountedKey {
+impl Display for CountedExpr {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        write!(f, "CountedKey({})", self.column)
+        write!(f, "CountedExpr({})", self.expr)
     }
 }
 
-impl PhysicalExpr for CountedKey {
+impl PhysicalExpr for CountedExpr {
     fn data_type(&self, schema: &Schema) -> Result<DataType> {
-        self.column.data_type(schema)
+        self.expr.data_type(schema)
     }
 
     fn nullable(&self, schema: &Schema) -> Result<bool> {
-        self.column.nullable(schema)
+        self.expr.nullable(schema)
     }
 
     fn evaluate(&self, batch: &RecordBatch) -> Result<ColumnarValue> {
         self.calls.fetch_add(1, Ordering::Relaxed);
-        self.column.evaluate(batch)
+        self.expr.evaluate(batch)
     }
 
     fn is_volatile_node(&self) -> bool {
@@ -94,7 +94,7 @@ impl PhysicalExpr for CountedKey {
     }
 
     fn children(&self) -> Vec<&PhysicalExprRef> {
-        vec![&self.column]
+        vec![&self.expr]
     }
 
     fn with_new_children(
@@ -102,7 +102,7 @@ impl PhysicalExpr for CountedKey {
         children: Vec<PhysicalExprRef>,
     ) -> Result<PhysicalExprRef> {
         Ok(Arc::new(Self {
-            column: children[0].clone(),
+            expr: children[0].clone(),
             calls: self.calls.clone(),
             volatile: self.volatile,
         }))
@@ -155,8 +155,8 @@ fn dynamic_map_lookup_reuse_respects_case_selections() -> Result<()> {
     let calls = Arc::new(AtomicUsize::default());
     let lookup: PhysicalExprRef = Arc::new(GetMapValueExpr::with_key_expr(
         Arc::new(Column::new("maps", 0)),
-        Arc::new(CountedKey {
-            column: Arc::new(Column::new("key", 1)),
+        Arc::new(CountedExpr {
+            expr: Arc::new(Column::new("key", 1)),
             calls: calls.clone(),
             volatile: false,
         }),
@@ -190,35 +190,28 @@ fn dynamic_map_lookup_reuse_respects_case_selections() -> Result<()> {
         .map(|i| Field::new(format!("flag{i}"), DataType::Int32, false))
         .collect::<Vec<_>>();
     let schema = Arc::new(Schema::new(fields));
-    for (enabled, calls_per_batch) in [(false, 6), (true, 3)] {
-        calls.store(0, Ordering::Relaxed);
-        let evaluator = CachedExprsEvaluator::try_new_with_map_lookup_reuse(
-            vec![Arc::new(Column::new("keep", 3))],
-            exprs.clone(),
-            schema.clone(),
-            enabled,
-        )?;
-        for (n, input) in [batch.clone(), batch.slice(0, 5)].into_iter().enumerate() {
-            let output = evaluator.filter_project(&input)?;
-            for (column, expected) in output.columns().iter().zip([
-                [1, 1, 0, 0, 1],
-                [1, 0, 0, 0, 1],
-                [-124, 1, 0, -124, 1],
-                [-124, 0, 0, -124, 1],
-                [1, -124, 0, 0, -124],
-                [1, -124, 0, 0, -124],
-            ]) {
-                assert_eq!(
-                    column
-                        .as_any()
-                        .downcast_ref::<Int32Array>()
-                        .expect("integer flag")
-                        .values(),
-                    &expected
-                );
-            }
-            assert_eq!(calls.load(Ordering::Relaxed), (n + 1) * calls_per_batch);
+    let evaluator =
+        CachedExprsEvaluator::try_new(vec![Arc::new(Column::new("keep", 3))], exprs, schema)?;
+    for (n, input) in [batch.clone(), batch.slice(0, 5)].into_iter().enumerate() {
+        let output = evaluator.filter_project(&input)?;
+        for (column, expected) in output.columns().iter().zip([
+            [1, 1, 0, 0, 1],
+            [1, 0, 0, 0, 1],
+            [-124, 1, 0, -124, 1],
+            [-124, 0, 0, -124, 1],
+            [1, -124, 0, 0, -124],
+            [1, -124, 0, 0, -124],
+        ]) {
+            assert_eq!(
+                column
+                    .as_any()
+                    .downcast_ref::<Int32Array>()
+                    .expect("integer flag")
+                    .values(),
+                &expected
+            );
         }
+        assert_eq!(calls.load(Ordering::Relaxed), (n + 1) * 3);
     }
     // In a simple CASE, the first WHEN reads only rows with non-null base.
     let simple_case = Arc::new(CaseExpr::try_new(
@@ -232,27 +225,19 @@ fn dynamic_map_lookup_reuse_respects_case_selections() -> Result<()> {
         Field::new("v", DataType::Utf8, true),
         Field::new("v2", DataType::Utf8, true),
     ]));
-    for (enabled, expected_calls) in [(false, 3), (true, 2)] {
-        calls.store(0, Ordering::Relaxed);
-        let evaluator = CachedExprsEvaluator::try_new_with_map_lookup_reuse(
-            vec![],
-            selected.clone(),
-            schema.clone(),
-            enabled,
-        )?;
-        let output = evaluator.filter_project(&batch)?;
-        let expected =
-            StringArray::from(vec![Some("0"), Some("1"), None, None, Some("0"), Some("2")]);
-        assert_eq!(
-            output.column(1).as_any().downcast_ref::<StringArray>(),
-            Some(&expected)
-        );
-        assert_eq!(
-            output.column(2).as_any().downcast_ref::<StringArray>(),
-            Some(&expected)
-        );
-        assert_eq!(calls.load(Ordering::Relaxed), expected_calls);
-    }
+    calls.store(0, Ordering::Relaxed);
+    let evaluator = CachedExprsEvaluator::try_new(vec![], selected, schema)?;
+    let output = evaluator.filter_project(&batch)?;
+    let expected = StringArray::from(vec![Some("0"), Some("1"), None, None, Some("0"), Some("2")]);
+    assert_eq!(
+        output.column(1).as_any().downcast_ref::<StringArray>(),
+        Some(&expected)
+    );
+    assert_eq!(
+        output.column(2).as_any().downcast_ref::<StringArray>(),
+        Some(&expected)
+    );
+    assert_eq!(calls.load(Ordering::Relaxed), 2);
     Ok(())
 }
 
@@ -286,11 +271,9 @@ async fn dynamic_map_lookup_keys_obey_each_maps_null_mask() -> Result<()> {
         vec![Arc::new(IsNotNullExpr::new(Arc::new(Column::new("k", 2))))],
         input.clone(),
     )?);
-    for (enabled, volatile, expected_calls) in
-        [(false, false, 3), (true, false, 2), (true, true, 3)]
-    {
-        let key: PhysicalExprRef = Arc::new(CountedKey {
-            column: Arc::new(Column::new("k", 2)),
+    for (volatile, expected_calls) in [(false, 2), (true, 3)] {
+        let key: PhysicalExprRef = Arc::new(CountedExpr {
+            expr: Arc::new(Column::new("k", 2)),
             calls: calls.clone(),
             volatile,
         });
@@ -300,23 +283,20 @@ async fn dynamic_map_lookup_keys_obey_each_maps_null_mask() -> Result<()> {
                 key.clone(),
             )) as PhysicalExprRef
         };
-        let project = Arc::new(
-            ProjectExec::try_new(
+        for child in [input.clone(), filter.clone()] {
+            calls.store(0, Ordering::Relaxed);
+            let project = ProjectExec::try_new(
                 vec![
                     (lookup("m2", 1), "map2".into()),
                     (lookup("m1", 0), "map1".into()),
                 ],
-                input.clone(),
-            )?
-            .with_dynamic_map_lookup_reuse(enabled),
-        );
-        for child in [input.clone(), filter.clone()] {
-            calls.store(0, Ordering::Relaxed);
-            let rebuilt = project.clone().with_new_children(vec![child])?;
-            let projected = rebuilt
-                .downcast_ref::<ProjectExec>()
-                .expect("rebuilt projection")
-                .execute_optimized(0, Arc::new(TaskContext::default()), Some(vec![1, 0, 1]))?;
+                child,
+            )?;
+            let projected = project.execute_optimized(
+                0,
+                Arc::new(TaskContext::default()),
+                Some(vec![1, 0, 1]),
+            )?;
             let batches = collect(materialize_stream(projected)).await?;
             assert_eq!(batches.len(), 1);
             for (column, expected) in batches[0].columns().iter().zip([
@@ -378,14 +358,9 @@ fn map_key_prefixes_share_only_within_one_row_selection() -> Result<()> {
     let col = |name, i| Arc::new(Column::new(name, i)) as PhysicalExprRef;
     let lit = |v: i32| Arc::new(Literal::new(v.into())) as PhysicalExprRef;
     let calls = Arc::new(AtomicUsize::default());
-    for (reuse, volatile, expected_calls) in [
-        (Some(false), false, 8),
-        (Some(true), false, 4),
-        (Some(true), true, 8),
-        (None, false, 8),
-    ] {
-        let prefix: PhysicalExprRef = Arc::new(CountedKey {
-            column: Arc::new(CastExpr::new(col("key", 2), DataType::Int32, None)),
+    for (volatile, expected_calls) in [(false, 4), (true, 8)] {
+        let prefix: PhysicalExprRef = Arc::new(CountedExpr {
+            expr: Arc::new(CastExpr::new(col("key", 2), DataType::Int32, None)),
             calls: calls.clone(),
             volatile,
         });
@@ -427,13 +402,7 @@ fn map_key_prefixes_share_only_within_one_row_selection() -> Result<()> {
                 .collect::<Vec<_>>(),
         ));
         let filters = vec![col("keep", 4)];
-        let evaluator = match reuse {
-            Some(reuse) => {
-                CachedExprsEvaluator::try_new_with_map_lookup_reuse(filters, exprs, schema, reuse)?
-            }
-            // This is the evaluator used for aggregate arguments.
-            None => CachedExprsEvaluator::try_new(filters, exprs, schema)?,
-        };
+        let evaluator = CachedExprsEvaluator::try_new(filters, exprs, schema)?;
         for (n, input) in [batch.clone(), batch.slice(0, 5)].into_iter().enumerate() {
             let out = evaluator.filter_project(&input)?;
             for (array, expected) in out.columns().iter().zip([
@@ -453,7 +422,6 @@ fn map_key_prefixes_share_only_within_one_row_selection() -> Result<()> {
             }
             assert_eq!(calls.load(Ordering::Relaxed), (n + 1) * expected_calls);
         }
-        calls.store(0, Ordering::Relaxed);
         // A bad key on a selected row must still raise an error.
         let mut columns = batch.columns().to_vec();
         columns[4] = Arc::new(BooleanArray::from(vec![true; 6]));
@@ -486,8 +454,8 @@ fn conditional_branches_inside_a_map_key_keep_their_own_rows() -> Result<()> {
             Arc::new(BooleanArray::from(vec![false, true, false, true])),
         ),
     ])?;
-    let prefix: PhysicalExprRef = Arc::new(CountedKey {
-        column: Arc::new(Column::new("keys", 1)),
+    let prefix: PhysicalExprRef = Arc::new(CountedExpr {
+        expr: Arc::new(Column::new("keys", 1)),
         calls: Arc::new(AtomicUsize::default()),
         volatile: false,
     });
@@ -509,8 +477,7 @@ fn conditional_branches_inside_a_map_key_keep_their_own_rows() -> Result<()> {
         Field::new("v1", DataType::Int32, true),
         Field::new("v2", DataType::Int32, true),
     ]));
-    let evaluator =
-        CachedExprsEvaluator::try_new_with_map_lookup_reuse(vec![], exprs, schema, true)?;
+    let evaluator = CachedExprsEvaluator::try_new(vec![], exprs, schema)?;
     let results = evaluator.filter_project(&batch)?;
     for (column, expected) in results.columns().iter().zip([
         [Some(0), Some(-1), Some(-1), None],
@@ -520,6 +487,74 @@ fn conditional_branches_inside_a_map_key_keep_their_own_rows() -> Result<()> {
             column.as_any().downcast_ref::<Int32Array>(),
             Some(&Int32Array::from_iter(expected))
         );
+    }
+    Ok(())
+}
+
+#[test]
+fn dynamic_map_projection_preserves_shared_json_parse() -> Result<()> {
+    use datafusion::{common::ScalarValue, physical_expr::ScalarFunctionExpr};
+    use datafusion_ext_functions::{create_auron_ext_udf, spark_get_json_object::SparkParseJson};
+
+    let json = StringArray::from(vec![Some(r#"{"a":"yes","b":"no"}"#), Some("invalid"), None]);
+    let batch = RecordBatch::try_from_iter([("json", Arc::new(json) as ArrayRef)])?;
+    let column: PhysicalExprRef = Arc::new(Column::new("json", 0));
+    let function = |udf, args| -> Result<PhysicalExprRef> {
+        Ok(Arc::new(ScalarFunctionExpr::try_new(
+            udf,
+            args,
+            batch.schema_ref(),
+            Default::default(),
+        )?))
+    };
+    let calls = Arc::new(AtomicUsize::default());
+    let parsed: PhysicalExprRef = Arc::new(CountedExpr {
+        expr: function(
+            Arc::new(SparkParseJson::default().into()),
+            vec![column.clone()],
+        )?,
+        calls: calls.clone(),
+        volatile: false,
+    });
+    let extract_udf = create_auron_ext_udf(
+        "Spark_GetParsedJsonObject",
+        0,
+        vec![DataType::Binary, DataType::Utf8],
+        DataType::Utf8,
+    )?;
+    let extract = |path: &str| {
+        function(
+            extract_udf.clone(),
+            vec![parsed.clone(), Arc::new(Literal::new(path.into()))],
+        )
+    };
+    let map = MapArray::new_from_strings(
+        ["invalid"].into_iter(),
+        &StringArray::from(vec!["match"]),
+        &[0, 1],
+    )?;
+    let lookup = Arc::new(GetMapValueExpr::with_key_expr(
+        Arc::new(Literal::new(ScalarValue::Map(Arc::new(map)))),
+        column,
+    ));
+    let schema = Arc::new(Schema::new(
+        ["a", "b", "lookup"]
+            .map(|name| Field::new(name, DataType::Utf8, true))
+            .to_vec(),
+    ));
+    let evaluator = CachedExprsEvaluator::try_new(
+        vec![],
+        vec![extract("$.a")?, extract("$.b")?, lookup],
+        schema,
+    )?;
+    let result = evaluator.filter_project(&batch)?;
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    for (column, expected) in result.columns().iter().zip([
+        [Some("yes"), None, None],
+        [Some("no"), None, None],
+        [None, Some("match"), None],
+    ]) {
+        assert_eq!(column.as_ref(), &StringArray::from_iter(expected));
     }
     Ok(())
 }

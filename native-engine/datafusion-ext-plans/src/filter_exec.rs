@@ -616,39 +616,6 @@ mod tests {
             projected.column(1).as_ref(),
             &StringArray::from(vec![None, Some("no"), Some("yes"), None, Some("yes")])
         );
-        // ParseJson is registered as volatile, but ordinary full-batch projections
-        // share its intermediate result even when another output is a dynamic lookup.
-        let map = arrow::array::MapArray::new_from_strings(
-            ["invalid"].into_iter(),
-            &StringArray::from(vec!["match"]),
-            &[0, 1],
-        )?;
-        let lookup = Arc::new(
-            datafusion_ext_exprs::get_map_value::GetMapValueExpr::with_key_expr(
-                Arc::new(Literal::new(ScalarValue::Map(Arc::new(map)))),
-                Arc::new(Column::new("json", 0)),
-            ),
-        );
-        for reuse in [false, true] {
-            evaluations.store(0, Ordering::SeqCst);
-            let mixed = CachedExprsEvaluator::try_new_with_map_lookup_reuse(
-                vec![],
-                vec![extract("$.a")?, extract("$.b")?, lookup.clone()],
-                Arc::new(Schema::new(vec![
-                    Field::new("a", DataType::Utf8, true),
-                    Field::new("b", DataType::Utf8, true),
-                    Field::new("lookup", DataType::Utf8, true),
-                ])),
-                reuse,
-            )?
-            .filter_project(&batch)?;
-            assert_eq!(evaluations.load(Ordering::SeqCst), 1);
-            assert_eq!(mixed.project(&[0, 1])?, projected);
-            assert_eq!(
-                mixed.column(2).as_ref(),
-                &StringArray::from(vec![Some("match"), None, None, None, None,])
-            );
-        }
         evaluations.store(0, Ordering::SeqCst);
         let mut filters: Vec<PhysicalExprRef> = vec![Arc::new(Column::new("keep", 1))];
         for path in ["$.a", "$.b", "$.c"] {

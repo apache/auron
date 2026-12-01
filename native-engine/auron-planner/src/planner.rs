@@ -153,11 +153,7 @@ impl PhysicalPlanner {
                     })
                     .collect::<Result<Vec<(PhysicalExprRef, String)>, PlanError>>()?;
 
-                Ok(Arc::new(
-                    ProjectExec::try_new(exprs, input)?.with_dynamic_map_lookup_reuse(
-                        !projection.disable_dynamic_map_lookup_reuse,
-                    ),
-                ))
+                Ok(Arc::new(ProjectExec::try_new(exprs, input)?))
             }
             PhysicalPlanType::Filter(filter) => {
                 let input: Arc<dyn ExecutionPlan> = convert_box_required!(self, filter.input)?;
