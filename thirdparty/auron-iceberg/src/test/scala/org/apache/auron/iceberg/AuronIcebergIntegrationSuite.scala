@@ -632,15 +632,19 @@ class AuronIcebergIntegrationSuite
             projected,
             Seq(Row(1, oldValue), Row(2, null), Row(3, newValue), Row(4, null)))
 
-          checkAnswer(
-            checkSparkAnswerAndOperator(s"SELECT id FROM $table WHERE v >= -1000"),
-            Seq(Row(1), Row(3)))
-          checkAnswer(
-            checkSparkAnswerAndOperator(s"SELECT id FROM $table WHERE v = $newLiteral"),
-            Seq(Row(3)))
-          checkAnswer(
-            checkSparkAnswerAndOperator(s"SELECT id FROM $table WHERE v IS NULL"),
-            Seq(Row(2), Row(4)))
+          for (pageFiltering <- Seq("false", "true")) {
+            withSQLConf("spark.auron.parquet.enable.pageFiltering" -> pageFiltering) {
+              checkAnswer(
+                checkSparkAnswerAndOperator(s"SELECT id FROM $table WHERE v >= -1000"),
+                Seq(Row(1), Row(3)))
+              checkAnswer(
+                checkSparkAnswerAndOperator(s"SELECT id FROM $table WHERE v = $newLiteral"),
+                Seq(Row(3)))
+              checkAnswer(
+                checkSparkAnswerAndOperator(s"SELECT id FROM $table WHERE v IS NULL"),
+                Seq(Row(2), Row(4)))
+            }
+          }
 
           checkAnswer(
             checkSparkAnswerAndOperator(
