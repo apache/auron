@@ -42,6 +42,7 @@ import org.apache.auron.metric.SparkMetricNode
 import org.apache.auron.protobuf.FFIReaderExecNode
 import org.apache.auron.protobuf.PhysicalPlanNode
 import org.apache.auron.protobuf.Schema
+import org.apache.auron.spark.configuration.SparkAuronConfiguration
 
 abstract class ConvertToNativeBase(override val child: SparkPlan)
     extends UnaryExecNode
@@ -55,7 +56,9 @@ abstract class ConvertToNativeBase(override val child: SparkPlan)
     NativeHelper
       .getDefaultNativeMetrics(sparkContext, Set("stage_id", "output_rows", "elapsed_compute"))
       .toSeq :+
-      ("size" -> SQLMetrics.createSizeMetric(sparkContext, "Native.batch_bytes_size")): _*)
+      ("size" -> SQLMetrics.createSizeMetric(sparkContext, "Native.batch_bytes_size")) :+
+      ("rowToArrowCodegenRows" -> SQLMetrics
+        .createMetric(sparkContext, "rows written by row-to-Arrow codegen")): _*)
 
   val renamedSchema: StructType = Util.getSchema(child.output)
   val nativeSchema: Schema = NativeConverters.convertSchema(renamedSchema)
@@ -66,6 +69,12 @@ abstract class ConvertToNativeBase(override val child: SparkPlan)
     } else {
       child.execute().asInstanceOf[RDD[Any]]
     }
+    val codegenRows =
+      if (!child.supportsColumnar && SparkAuronConfiguration.ROW_TO_ARROW_CODEGEN_ENABLED.get()) {
+        Some(longMetric("rowToArrowCodegenRows"))
+      } else {
+        None
+      }
     val numInputPartitions = inputRDD.getNumPartitions
     val nativeMetrics = SparkMetricNode(metrics, Nil)
 
@@ -82,7 +91,9 @@ abstract class ConvertToNativeBase(override val child: SparkPlan)
         // ColumnarBatch / InternalRow input into Arrow.
         val inputIter = inputRDD.compute(partition, context).asInstanceOf[Iterator[Any]]
         val resourceId = s"ConvertToNativeExec:${UUID.randomUUID().toString}"
-        JniBridge.putResource(resourceId, new ArrowFFIExporter(inputIter, renamedSchema))
+        JniBridge.putResource(
+          resourceId,
+          new ArrowFFIExporter(inputIter, renamedSchema, codegenRows))
 
         PhysicalPlanNode
           .newBuilder()
