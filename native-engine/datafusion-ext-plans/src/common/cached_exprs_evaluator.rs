@@ -35,7 +35,7 @@ use arrow::{
 use datafusion::{
     common::{
         Result, ScalarValue,
-        cast::as_boolean_array,
+        cast::{as_boolean_array, as_struct_array},
         tree_node::{Transformed, TreeNode},
     },
     logical_expr::Operator,
@@ -62,6 +62,7 @@ use super::lazy::{CACHE, ColumnBatch, LazyBatch, LazyBatchRef, column, compose_s
 
 pub struct CachedExprsEvaluator {
     transformed_projection_exprs: Vec<(PhysicalExprRef, Vec<usize>)>,
+    fused_outputs: Vec<FusedOutput>,
     transformed_pruned_filter_exprs: Vec<(PhysicalExprRef, Vec<usize>)>,
     output_schema: SchemaRef,
     cache: Cache,
@@ -101,6 +102,7 @@ impl CachedExprsEvaluator {
         output_schema: SchemaRef,
         reuse: MapReuse,
     ) -> Result<Self> {
+        let (projection_exprs, fused_outputs) = fuse_projection_fallbacks(projection_exprs);
         let num_filters = filter_exprs.len();
         let exprs = [filter_exprs, projection_exprs].concat();
         let (transformed_exprs, cache) = if exprs.iter().any(contains_dynamic_map) {
@@ -122,6 +124,7 @@ impl CachedExprsEvaluator {
 
         Ok(Self {
             transformed_projection_exprs,
+            fused_outputs,
             transformed_pruned_filter_exprs,
             output_schema,
             cache,
@@ -141,6 +144,7 @@ impl CachedExprsEvaluator {
                 self.evaluate_impl(
                     batch,
                     &projections.iter().map(prune_expr_cols).collect::<Vec<_>>(),
+                    &[],
                     batch.schema(),
                 )?
                 .materialize()
@@ -158,6 +162,7 @@ impl CachedExprsEvaluator {
                 self.evaluate_impl(
                     batch,
                     &self.transformed_projection_exprs,
+                    &self.fused_outputs,
                     self.output_schema.clone(),
                 )
             })
@@ -168,9 +173,14 @@ impl CachedExprsEvaluator {
         &self,
         batch: &dyn LazyBatch,
         projections: &[(PhysicalExprRef, Vec<usize>)],
+        fused_outputs: &[FusedOutput],
         schema: SchemaRef,
     ) -> Result<LazyBatchRef> {
-        if projections.len() != schema.fields().len() {
+        let extra_outputs: usize = fused_outputs
+            .iter()
+            .map(|group| group.ordinals.len() - 1)
+            .sum();
+        if projections.len() + extra_outputs != schema.fields().len() {
             return Err(datafusion::common::DataFusionError::Execution(
                 "project expression count mismatch".to_owned(),
             ));
@@ -205,43 +215,56 @@ impl CachedExprsEvaluator {
         if state.rows() == 0 {
             return Ok(Arc::new(RecordBatch::new_empty(schema)));
         }
-        let direct_index =
-            |expr: &PhysicalExprRef, dependencies: &[usize], field: &arrow::datatypes::FieldRef| {
-                expr.downcast_ref::<Column>()
-                    .map(|col| dependencies[col.index()])
-                    .filter(|&index| batch.schema().field(index).data_type() == field.data_type())
-            };
-        let computed = projections
-            .iter()
-            .zip(schema.fields())
-            .map(|((expr, dependencies), field)| {
-                if direct_index(expr, dependencies, field).is_some() {
-                    return Ok(None);
+        enum ProjectionOutput {
+            Direct(usize),
+            Computed(super::lazy::LazyColumnRef),
+        }
+        let computed = |array: ArrayRef, output_index| -> Result<ProjectionOutput> {
+            let data_type = schema.field(output_index).data_type();
+            Ok(ProjectionOutput::Computed(column(
+                if array.data_type() == data_type {
+                    array
+                } else {
+                    cast(array.as_ref(), data_type)?
+                },
+            )))
+        };
+        let mut pending = Vec::with_capacity(schema.fields().len());
+        let mut groups = fused_outputs.iter().peekable();
+        for (index, (expr, dependencies)) in projections.iter().enumerate() {
+            if let Some(col) = expr.downcast_ref::<Column>() {
+                let source = dependencies[col.index()];
+                if batch.schema().field(source).data_type()
+                    == schema.field(pending.len()).data_type()
+                {
+                    pending.push(ProjectionOutput::Direct(source));
+                    continue;
                 }
-                let input = state.input(dependencies)?;
-                let mut array = expr.evaluate(&input)?.into_array(state.rows())?;
-                if array.data_type() != field.data_type() {
-                    array = cast(array.as_ref(), field.data_type())?;
+            }
+            let input = state.input(dependencies)?;
+            let array = expr.evaluate(&input)?.into_array(state.rows())?;
+            if let Some(group) = groups.next_if(|group| group.expr_index == index) {
+                let fields = as_struct_array(&array)?;
+                for &ordinal in &group.ordinals {
+                    pending.push(computed(fields.column(ordinal).clone(), pending.len())?);
                 }
-                Ok(Some(column(array)))
-            })
-            .collect::<Result<Vec<_>>>()?;
+            } else {
+                pending.push(computed(array, pending.len())?);
+            }
+        }
         let mut outputs = HashMap::new();
-        let columns = projections
-            .iter()
-            .zip(schema.fields())
-            .zip(computed)
-            .map(|(((expr, dependencies), field), computed)| {
-                if let Some(computed) = computed {
-                    return Ok(computed);
+        let columns = pending
+            .into_iter()
+            .map(|output| match output {
+                ProjectionOutput::Computed(col) => Ok(col),
+                ProjectionOutput::Direct(index) => {
+                    if let Some(output) = outputs.get(&index) {
+                        return Ok(Arc::clone(output));
+                    }
+                    let output = state.output(index)?;
+                    outputs.insert(index, output.clone());
+                    Ok(output)
                 }
-                let index = direct_index(expr, dependencies, field).expect("direct projection");
-                if let Some(output) = outputs.get(&index) {
-                    return Ok(Arc::clone(output));
-                }
-                let output = state.output(index)?;
-                outputs.insert(index, output.clone());
-                Ok(output)
             })
             .collect::<Result<Vec<_>>>()?;
         ColumnBatch::try_new(schema, columns, state.rows())
@@ -345,6 +368,67 @@ impl<'a> BatchState<'a> {
             None => Ok(col),
         }
     }
+}
+
+struct FusedOutput {
+    expr_index: usize,
+    ordinals: Vec<usize>,
+}
+
+/// Only projection roots see the same surviving rows. Filter predicates and conditional
+/// children can execute on different selections.
+fn fuse_projection_fallbacks(
+    exprs: Vec<PhysicalExprRef>,
+) -> (Vec<PhysicalExprRef>, Vec<FusedOutput>) {
+    let mut prepared = Vec::new();
+    let mut groups = Vec::new();
+    let mut copied_until = 0;
+    let mut end = 0;
+    let options = |expr: &PhysicalExprRef| {
+        expr.downcast_ref::<SparkUDFWrapperExpr>()
+            .and_then(SparkUDFWrapperExpr::fusion_options)
+    };
+    for run in exprs.chunk_by(|a, b| options(a) == options(b)) {
+        let start = end;
+        end += run.len();
+        if run.len() < 2 {
+            continue;
+        }
+        if let Some((max_fields, _)) = options(&run[0])
+            && let Some((kernel, ordinals)) = fuse_run(run, max_fields)
+        {
+            prepared.extend_from_slice(&exprs[copied_until..start]);
+            groups.push(FusedOutput {
+                expr_index: prepared.len(),
+                ordinals,
+            });
+            prepared.push(kernel);
+            copied_until = end;
+        }
+    }
+    if groups.is_empty() {
+        return (exprs, groups);
+    }
+    prepared.extend_from_slice(&exprs[copied_until..]);
+    (prepared, groups)
+}
+
+fn fuse_run(run: &[PhysicalExprRef], max_fields: u32) -> Option<(PhysicalExprRef, Vec<usize>)> {
+    let mut wrappers = Vec::new();
+    let mut indices = HashMap::new();
+    let mut ordinals = Vec::new();
+    for expr in run {
+        let wrapper = expr.downcast_ref::<SparkUDFWrapperExpr>()?;
+        let index = indices.entry(expr).or_insert_with(|| {
+            wrappers.push(wrapper);
+            wrappers.len() - 1
+        });
+        if wrappers.len() > max_fields as usize {
+            return None;
+        }
+        ordinals.push(*index);
+    }
+    Some((SparkUDFWrapperExpr::fuse(&wrappers)?, ordinals))
 }
 
 fn transform_to_cached_exprs(exprs: &[PhysicalExprRef]) -> Result<(Vec<PhysicalExprRef>, Cache)> {
@@ -1322,6 +1406,131 @@ mod tests {
             evaluator.filter_project(&batch)?.column(0).as_ref(),
             &Int32Array::from(vec![9, 9, 3, 4])
         );
+        Ok(())
+    }
+
+    #[test]
+    fn filtered_fused_fields_keep_output_order_and_nulls() -> Result<()> {
+        use arrow::array::{Int64Array, StructArray};
+
+        let x = Arc::new(Int32Array::from(vec![1, 2, 3])) as ArrayRef;
+        let y = Arc::new(Int32Array::from(vec![None, Some(4), Some(5)])) as ArrayRef;
+        // A struct input stands in for the Arrow batch returned by the JVM.
+        let returned = StructArray::from(vec![
+            (Arc::new(Field::new("x", DataType::Int32, false)), x.clone()),
+            (Arc::new(Field::new("y", DataType::Int32, true)), y),
+        ]);
+        let batch = RecordBatch::try_from_iter(vec![
+            ("direct", x),
+            ("returned", Arc::new(returned) as ArrayRef),
+            (
+                "keep",
+                Arc::new(BooleanArray::from(vec![true, false, true])) as ArrayRef,
+            ),
+        ])?;
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("direct", DataType::Int32, false),
+            Field::new("y", DataType::Int32, true),
+            Field::new("widened_x", DataType::Int64, false),
+            Field::new("y_again", DataType::Int32, true),
+        ]));
+        let mut evaluator = CachedExprsEvaluator::try_new(
+            vec![Arc::new(Column::new("keep", 2))],
+            vec![
+                Arc::new(Column::new("direct", 0)),
+                Arc::new(Column::new("returned", 1)),
+            ],
+            schema.clone(),
+        )?;
+        evaluator.fused_outputs = vec![FusedOutput {
+            expr_index: 1,
+            ordinals: vec![1, 0, 1],
+        }];
+        let out = evaluator.filter_project(&batch)?;
+        assert_eq!(out.schema(), schema);
+        assert_eq!(out.column(0).as_ref(), &Int32Array::from(vec![1, 3]));
+        assert_eq!(
+            out.column(1).as_ref(),
+            &Int32Array::from(vec![None, Some(5)])
+        );
+        assert_eq!(out.column(2).as_ref(), &Int64Array::from(vec![1, 3]));
+        assert!(Arc::ptr_eq(out.column(1), out.column(3)));
+        assert_eq!(evaluator.filter(&batch)?.num_columns(), 3);
+        Ok(())
+    }
+
+    fn fallback(id: u8, field_budget: u32) -> PhysicalExprRef {
+        Arc::new(
+            SparkUDFWrapperExpr::try_new(
+                vec![id],
+                DataType::Int64,
+                false,
+                vec![Arc::new(Column::new("x", 0))],
+                format!("f{id}(x)"),
+            )
+            .expect("scalar fallback")
+            .with_fusion_options(field_budget, true),
+        )
+    }
+
+    #[test]
+    fn map_lookup_reuse_preserves_fallback_fusion() -> Result<()> {
+        let lookup: PhysicalExprRef = Arc::new(GetMapValueExpr::with_key_expr(
+            Arc::new(Column::new("m", 1)),
+            Arc::new(Column::new("k", 2)),
+        ));
+        let projections = vec![lookup.clone(), fallback(0, 3), fallback(1, 3), lookup];
+        let output_schema = Arc::new(Schema::new(
+            ["first", "a", "b", "last"]
+                .map(|name| arrow::datatypes::Field::new(name, DataType::Int64, true))
+                .to_vec(),
+        ));
+        for reuse in [true, false] {
+            let evaluator = CachedExprsEvaluator::try_new_with_map_lookup_reuse(
+                vec![],
+                projections.clone(),
+                output_schema.clone(),
+                reuse,
+            )?;
+            let outputs = &evaluator.transformed_projection_exprs;
+            assert_eq!(outputs.len(), 3);
+            assert_eq!(evaluator.fused_outputs.len(), 1);
+            assert_eq!(evaluator.fused_outputs[0].expr_index, 1);
+            assert_eq!(evaluator.fused_outputs[0].ordinals, [0, 1]);
+            for index in [0, 2] {
+                assert_eq!(outputs[index].0.is::<CachedExpr>(), reuse);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn eligible_outputs_share_one_kernel_in_requested_order() -> Result<()> {
+        let a = fallback(0, 3);
+        let b = fallback(1, 3);
+        let scalar_only = fallback(2, 0);
+        let schema = Arc::new(Schema::new(
+            (0..5)
+                .map(|i| arrow::datatypes::Field::new(i.to_string(), DataType::Int64, false))
+                .collect::<Vec<_>>(),
+        ));
+        let evaluator = CachedExprsEvaluator::try_new(
+            vec![],
+            vec![b.clone(), a.clone(), b, scalar_only.clone(), a],
+            schema,
+        )?;
+        let outputs = &evaluator.transformed_projection_exprs;
+        assert_eq!(outputs.len(), 3);
+        assert_eq!(evaluator.fused_outputs.len(), 1);
+        let group = &evaluator.fused_outputs[0];
+        assert_eq!(group.expr_index, 0);
+        assert_eq!(group.ordinals, [0, 1, 0]);
+        assert!(matches!(
+            outputs[0].0.data_type(&Schema::empty())?,
+            DataType::Struct(_)
+        ));
+        assert!(outputs[1].0.as_ref().eq(scalar_only.as_ref()));
+        assert!(outputs[2].0.downcast_ref::<SparkUDFWrapperExpr>().is_some());
         Ok(())
     }
 }

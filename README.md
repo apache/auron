@@ -97,6 +97,18 @@ spark.executor.memoryOverhead 4096
 spark-sql -f tpcds/q01.sql
 ```
 
+Spark expressions that Auron delegates to the JVM use interpreted evaluation by
+default. To enable Java code generation for these expressions in a SQL session,
+set the mode before running the query.
+
+```sql
+SET spark.auron.udf.fallback.evalMode=grouped_fused;
+```
+
+Eligible expressions read and write Arrow vectors directly. Adjacent eligible
+outputs can share a single pass over the batch. Set the option to
+`interpreted` to restore the default.
+
 For ORC files with large String/Binary values, set `spark.auron.orc.batchSize` to a
 smaller positive row count (for example, `--conf spark.auron.orc.batchSize=1024`)
 when starting the application. It defaults to `spark.auron.batchSize` and only

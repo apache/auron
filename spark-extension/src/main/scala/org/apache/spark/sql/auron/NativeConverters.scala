@@ -36,6 +36,7 @@ import org.apache.commons.lang3.reflect.FieldUtils
 import org.apache.commons.lang3.reflect.MethodUtils
 import org.apache.spark.TaskContext
 import org.apache.spark.internal.Logging
+import org.apache.spark.sql.auron.codegen.{DirectArrowEvaluator, FallbackExpressionPayload}
 import org.apache.spark.sql.auron.util.Using
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions._
@@ -283,6 +284,27 @@ object NativeConverters extends Logging {
     override def toString(): String = s"$getClass() dataType:$dataType)"
   }
 
+  // Last invalid setting that was reported, so it is logged once rather than per expression.
+  @volatile private var reportedInvalidFallbackMode: String = _
+
+  /**
+   * The configured scalar fallback evaluator. An invalid value must not throw from here: the
+   * callers swallow conversion errors, which would silently run the operator in vanilla Spark.
+   */
+  private[auron] def fallbackEvaluationMode: String = {
+    val option = SparkAuronConfiguration.UDF_FALLBACK_EVALUATION_MODE
+    try {
+      option.get()
+    } catch {
+      case e: IllegalArgumentException =>
+        if (e.getMessage != reportedInvalidFallbackMode) {
+          reportedInvalidFallbackMode = e.getMessage
+          logWarning(s"${e.getMessage}; using '${option.defaultValue()}' instead")
+        }
+        option.defaultValue()
+    }
+  }
+
   private def buildSparkUdfWrapperExpr(
       sparkExpr: Expression,
       fallback: Expression => pb.PhysicalExprNode): pb.PhysicalExprNode = {
@@ -336,20 +358,27 @@ object NativeConverters extends Logging {
         .map(ref => StructField("", ref.dataType, ref.nullable))
         .toSeq)
 
-    val serialized =
-      serializeExpression(bound.asInstanceOf[Expression with Serializable], paramsSchema)
+    val grouped = fallbackEvaluationMode == "grouped_fused"
+    val scalarMode = if (grouped) "direct" else "interpreted"
+    val serialized = serializeExpression(
+      bound.asInstanceOf[Expression with Serializable],
+      FallbackExpressionPayload(paramsSchema, scalarMode))
 
-    pb.PhysicalExprNode
+    val wrapper = pb.PhysicalSparkUDFWrapperExprNode
       .newBuilder()
-      .setSparkUdfWrapperExpr(
-        pb.PhysicalSparkUDFWrapperExprNode
-          .newBuilder()
-          .setSerialized(ByteString.copyFrom(serialized))
-          .setReturnType(convertDataType(bound.dataType))
-          .setReturnNullable(bound.nullable)
-          .addAllParams(convertedChildren.keys.asJava)
-          .setExprString(exprString))
-      .build()
+      .setSerialized(ByteString.copyFrom(serialized))
+      .setReturnType(convertDataType(bound.dataType))
+      .setReturnNullable(bound.nullable)
+      .addAllParams(convertedChildren.keys.asJava)
+      .setExprString(exprString)
+    // Binding a native child can hide its nondeterminism behind a BoundReference.
+    if (grouped && sparkExpr.deterministic && DirectArrowEvaluator.supports(
+        bound,
+        paramsSchema)) {
+      wrapper.setFusionMaxFields(SQLConf.get.wholeStageMaxNumFields)
+      wrapper.setFusionSubexpressionElimination(SQLConf.get.subexpressionEliminationEnabled)
+    }
+    pb.PhysicalExprNode.newBuilder().setSparkUdfWrapperExpr(wrapper).build()
   }
 
   def convertExpr(sparkExpr: Expression): pb.PhysicalExprNode = {
@@ -399,7 +428,18 @@ object NativeConverters extends Logging {
                 Shims.get.createNativeExprWrapper(fallbacked, child.dataType, child.nullable)
             }
           }
-          convertExprWithFallback(childrenConverted, isPruningExpr = false, fallbackToError)
+          val converted =
+            convertExprWithFallback(childrenConverted, isPruningExpr = false, fallbackToError)
+          // The synthetic children above no longer expose the original child's determinism.
+          if (converted.hasSparkUdfWrapperExpr &&
+            converted.getSparkUdfWrapperExpr.getFusionMaxFields > 0 &&
+            !sparkExpr.deterministic) {
+            val scalar = converted.toBuilder
+            scalar.getSparkUdfWrapperExprBuilder
+              .clearFusionMaxFields()
+              .clearFusionSubexpressionElimination()
+            scalar.build()
+          } else converted
         case _ =>
           fallbackToError(sparkExpr)
       }
@@ -1673,7 +1713,7 @@ object NativeConverters extends Logging {
 
   def serializeExpression[E <: Expression](
       expr: E with Serializable,
-      paramsSchema: StructType): Array[Byte] = {
+      paramsSchema: Serializable): Array[Byte] = {
     Utils.tryWithResource(new ByteArrayOutputStream()) { bos =>
       Utils.tryWithResource(new ObjectOutputStream(bos)) { oos =>
         oos.writeObject(expr)
