@@ -596,6 +596,18 @@ public class SparkAuronConfiguration extends AuronConfiguration {
             .withDescription("Enable falling-back UDF/expression with single child.")
             .withDefaultValue(true);
 
+    public static final ConfigOption<Boolean> DYNAMIC_MAP_LOOKUP_ENABLED = new SQLConfOption<>(Boolean.class)
+            .withKey("auron.expression.dynamicMapLookup.enabled")
+            .withCategory("Expression/Function Supports")
+            .withDescription("Evaluate deterministic map lookups with row-dependent string or integral keys natively.")
+            .withDefaultValue(false);
+
+    public static final ConfigOption<Boolean> DYNAMIC_MAP_LOOKUP_REUSE = new SQLConfOption<>(Boolean.class)
+            .withKey("auron.expression.dynamicMapLookup.reuse")
+            .withCategory("Expression/Function Supports")
+            .withDescription("Reuse dynamic map lookup results in native projections evaluated on the same rows.")
+            .withDefaultValue(true);
+
     @Override
     public <T> Optional<T> getOptional(ConfigOption<T> option) {
         GetFromSparkType getFromSparkType = option instanceof SQLConfOption

@@ -41,6 +41,7 @@ import org.apache.spark.sql.catalyst.catalog.CatalogTable
 import org.apache.spark.sql.catalyst.expressions.Attribute
 import org.apache.spark.sql.catalyst.expressions.Expression
 import org.apache.spark.sql.catalyst.expressions.Generator
+import org.apache.spark.sql.catalyst.expressions.GetMapValue
 import org.apache.spark.sql.catalyst.expressions.Like
 import org.apache.spark.sql.catalyst.expressions.Literal
 import org.apache.spark.sql.catalyst.expressions.MonotonicallyIncreasingID
@@ -108,7 +109,7 @@ import org.apache.spark.sql.execution.joins.auron.plan.NativeSortMergeJoinExecPr
 import org.apache.spark.sql.execution.metric.{SQLMetric, SQLShuffleReadMetricsReporter}
 import org.apache.spark.sql.execution.ui.{AuronEventUtils, AuronSQLAppStatusListener, AuronSQLAppStatusStore, AuronSQLTab, SQLTab}
 import org.apache.spark.sql.hive.execution.InsertIntoHiveTable
-import org.apache.spark.sql.types.{ArrayType, DataType, IntegerType, StringType}
+import org.apache.spark.sql.types.{ArrayType, ByteType, DataType, IntegerType, LongType, ShortType, StringType}
 import org.apache.spark.status.ElementTrackingStore
 import org.apache.spark.storage.BlockManagerId
 import org.apache.spark.storage.FileSegment
@@ -666,6 +667,22 @@ class ShimsImpl extends Shims with Logging {
       isPruningExpr: Boolean,
       fallback: Expression => pb.PhysicalExprNode): Option[pb.PhysicalExprNode] = {
     e match {
+      case lookup: GetMapValue
+          if lookup.deterministic && SparkAuronConfiguration.DYNAMIC_MAP_LOOKUP_ENABLED.get() &&
+            missingMapKeyReturnsNull(lookup) && (lookup.key.dataType match {
+              case StringType | ByteType | ShortType | IntegerType | LongType => true
+              case _ => false
+            }) =>
+        Some(NativeConverters.buildExprNode {
+          _.setGetMapValueExpr(
+            pb.PhysicalGetMapValueExprNode
+              .newBuilder()
+              .setExpr(
+                NativeConverters.convertExprWithFallback(lookup.child, isPruningExpr, fallback))
+              .setKeyExpr(NativeConverters
+                .convertExprWithFallback(lookup.key, isPruningExpr, fallback)))
+        })
+
       case _: SparkPartitionID =>
         Some(
           pb.PhysicalExprNode
@@ -731,6 +748,13 @@ class ShimsImpl extends Shims with Logging {
         None
     }
   }
+
+  @sparkver("3.1 / 3.2 / 3.3")
+  private def missingMapKeyReturnsNull(lookup: GetMapValue): Boolean = !lookup.failOnError
+
+  @sparkver("3.0 / 3.4 / 3.5 / 4.0 / 4.1 / 4.2")
+  @nowarn("cat=unused")
+  private def missingMapKeyReturnsNull(lookup: GetMapValue): Boolean = true
 
   @sparkver("3.0 / 3.1 / 3.2 / 3.3 / 3.4 / 3.5")
   @nowarn("cat=unused")

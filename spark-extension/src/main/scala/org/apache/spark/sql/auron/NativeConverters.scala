@@ -379,7 +379,10 @@ object NativeConverters extends Logging {
       //  N - fallback the whole expression
       numInconvertibleChildren match {
         case 0 => convertExprWithFallback(sparkExpr, isPruningExpr = false, fallbackToError)
-        case 1 =>
+        // Binding a child to a native wrapper hides its nondeterminism.
+        case 1
+            if !sparkExpr.isInstanceOf[GetMapValue] || sparkExpr.deterministic ||
+              !SparkAuronConfiguration.DYNAMIC_MAP_LOOKUP_ENABLED.get() =>
           val childrenConverted = sparkExpr.mapChildren { child =>
             try {
               val converted =

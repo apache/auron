@@ -111,6 +111,13 @@ the table's files already contain field IDs. The reason is recorded in
 `auron.never.convert.reason`; tables without name mapping remain eligible for
 native scans.
 
+To evaluate a map lookup such as `m[key_column]` in the native engine, set
+`spark.auron.expression.dynamicMapLookup.enabled=true` before running the query.
+The option defaults to `false`. It supports deterministic string and integral
+keys when Spark returns null for a missing key. Native projections can reuse
+the lookup when multiple expressions need it on the same rows. To measure the
+lookup without this reuse, set `spark.auron.expression.dynamicMapLookup.reuse=false`.
+
 ## Native conversion diagnostics in the Spark UI
 
 After configuring Auron as described above, enable the Spark UI and Auron tab

@@ -153,7 +153,11 @@ impl PhysicalPlanner {
                     })
                     .collect::<Result<Vec<(PhysicalExprRef, String)>, PlanError>>()?;
 
-                Ok(Arc::new(ProjectExec::try_new(exprs, input)?))
+                Ok(Arc::new(
+                    ProjectExec::try_new(exprs, input)?.with_dynamic_map_lookup_reuse(
+                        !projection.disable_dynamic_map_lookup_reuse,
+                    ),
+                ))
             }
             PhysicalPlanType::Filter(filter) => {
                 let input: Arc<dyn ExecutionPlan> = convert_box_required!(self, filter.input)?;
@@ -1079,9 +1083,16 @@ impl PhysicalPlanner {
                 Arc::new(GetIndexedFieldExpr::new(expr, key))
             }
             ExprType::GetMapValueExpr(e) => {
+                use protobuf::physical_get_map_value_expr_node::LookupKey;
                 let expr = self.try_parse_physical_expr_box_required(&e.expr, input_schema)?;
-                let key = convert_required!(e.key)?;
-                Arc::new(GetMapValueExpr::new(expr, key))
+                let key: PhysicalExprRef = match &e.lookup_key {
+                    Some(LookupKey::Key(value)) => Arc::new(Literal::new(value.try_into()?)),
+                    Some(LookupKey::KeyExpr(key)) => {
+                        self.try_parse_physical_expr(key, input_schema)?
+                    }
+                    None => return Err(proto_error("Missing map lookup key")),
+                };
+                Arc::new(GetMapValueExpr::with_key_expr(expr, key))
             }
             ExprType::StringStartsWithExpr(e) => {
                 let expr = self.try_parse_physical_expr_box_required(&e.expr, input_schema)?;

@@ -40,14 +40,20 @@ use datafusion::{
     },
     logical_expr::Operator,
     physical_expr::{
-        PhysicalExpr, PhysicalExprRef,
-        expressions::{BinaryExpr, CaseExpr, Column, Literal, NoOp, SCAndExpr, SCOrExpr},
+        PhysicalExpr, PhysicalExprRef, ScalarFunctionExpr,
+        expressions::{BinaryExpr, CaseExpr, CastExpr, Column, Literal, NoOp, SCAndExpr, SCOrExpr},
     },
-    physical_expr_common::{physical_expr::DynEq, utils::scatter},
+    physical_expr_common::{
+        physical_expr::{DynEq, is_volatile},
+        utils::scatter,
+    },
     physical_plan::ColumnarValue,
 };
 use datafusion_ext_commons::{
     arrow::cast::cast, downcast_any, downcast_any_dyn, uda::UserDefinedArray,
+};
+use datafusion_ext_exprs::{
+    cast::TryCastExpr, get_map_value::GetMapValueExpr, spark_udf_wrapper::SparkUDFWrapperExpr,
 };
 use itertools::Itertools;
 use parking_lot::Mutex;
@@ -67,10 +73,43 @@ impl CachedExprsEvaluator {
         projection_exprs: Vec<PhysicalExprRef>,
         output_schema: SchemaRef,
     ) -> Result<Self> {
-        let (transformed_exprs, cache) =
-            transform_to_cached_exprs(&[filter_exprs.clone(), projection_exprs.clone()].concat())?;
+        Self::build(
+            filter_exprs,
+            projection_exprs,
+            output_schema,
+            MapReuse::Lookups,
+        )
+    }
+
+    pub fn try_new_with_map_lookup_reuse(
+        filter_exprs: Vec<PhysicalExprRef>,
+        projection_exprs: Vec<PhysicalExprRef>,
+        output_schema: SchemaRef,
+        reuse_dynamic_map_lookups: bool,
+    ) -> Result<Self> {
+        let reuse = if reuse_dynamic_map_lookups {
+            MapReuse::LookupsAndKeys
+        } else {
+            MapReuse::Disabled
+        };
+        Self::build(filter_exprs, projection_exprs, output_schema, reuse)
+    }
+
+    fn build(
+        filter_exprs: Vec<PhysicalExprRef>,
+        projection_exprs: Vec<PhysicalExprRef>,
+        output_schema: SchemaRef,
+        reuse: MapReuse,
+    ) -> Result<Self> {
+        let num_filters = filter_exprs.len();
+        let exprs = [filter_exprs, projection_exprs].concat();
+        let (transformed_exprs, cache) = if exprs.iter().any(contains_dynamic_map) {
+            cache_dynamic_map_exprs(&exprs, num_filters, reuse)?
+        } else {
+            transform_to_cached_exprs(&exprs)?
+        };
         let (transformed_filter_exprs, transformed_projection_exprs) =
-            transformed_exprs.split_at(filter_exprs.len());
+            transformed_exprs.split_at(num_filters);
 
         let transformed_pruned_filter_exprs = transformed_filter_exprs
             .into_iter()
@@ -451,6 +490,247 @@ fn transform_to_cached_exprs(exprs: &[PhysicalExprRef]) -> Result<(Vec<PhysicalE
         .map(|expr| transform(expr.clone(), &cached_expr_ids, &cache))
         .collect::<Result<_>>()?;
     Ok((transformed_exprs, cache))
+}
+
+fn is_dynamic_map(expr: &PhysicalExprRef) -> bool {
+    expr.downcast_ref::<GetMapValueExpr>()
+        .is_some_and(GetMapValueExpr::is_dynamic)
+}
+
+fn contains_dynamic_map(expr: &PhysicalExprRef) -> bool {
+    is_dynamic_map(expr) || expr.children().into_iter().any(contains_dynamic_map)
+}
+
+fn is_leaf(expr: &PhysicalExprRef) -> bool {
+    expr.is::<Column>() || expr.is::<Literal>() || expr.is::<NoOp>()
+}
+
+// A key for a nullable map sees only its valid rows, possibly after a CASE
+// guard. The same input column and guard select the same rows in the same
+// order.
+#[derive(Clone, Default, Eq, Hash, PartialEq)]
+struct RowSelection {
+    after_when: Option<ExprKey>,
+    valid_map: Option<usize>,
+}
+
+type CacheKey = (ExprKey, RowSelection);
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum MapReuse {
+    Disabled,
+    Lookups,
+    LookupsAndKeys,
+}
+
+// These operators use PhysicalExpr's default selected evaluation. Binary AND/OR
+// are handled separately below because their right operand may receive fewer
+// rows.
+fn supports_key_selection(expr: &PhysicalExprRef) -> bool {
+    expr.is::<CastExpr>()
+        || expr.is::<TryCastExpr>()
+        || expr.is::<BinaryExpr>()
+        || expr.is::<ScalarFunctionExpr>()
+        || expr.is::<SparkUDFWrapperExpr>()
+}
+
+fn cacheable_children<'a>(
+    expr: &'a PhysicalExprRef,
+    selection: &RowSelection,
+    guarded_reuse: MapReuse,
+) -> Vec<(usize, &'a PhysicalExprRef, RowSelection)> {
+    let children = expr.children();
+    let mut selected_child = None;
+    let prefix = if let Some(map) = expr
+        .downcast_ref::<GetMapValueExpr>()
+        .filter(|m| m.is_dynamic())
+    {
+        if guarded_reuse == MapReuse::LookupsAndKeys
+            && selection.valid_map.is_none()
+            && supports_key_selection(children[1])
+            && let Some(column) = map.arg().downcast_ref::<Column>()
+        {
+            selected_child = Some((
+                1,
+                RowSelection {
+                    after_when: selection.after_when.clone(),
+                    valid_map: Some(column.index()),
+                },
+            ));
+        }
+        1
+    } else if let Some(case) = expr.downcast_ref::<CaseExpr>() {
+        if guarded_reuse != MapReuse::Disabled
+            && selection.after_when.is_none()
+            && selection.valid_map.is_none()
+            && case.expr().is_none()
+            && case.when_then_expr().len() >= 2
+        {
+            let first = &case.when_then_expr()[0].0;
+            if let Some(eq) = first.downcast_ref::<BinaryExpr>()
+                && eq.op() == &Operator::Eq
+                && eq.left().is::<Column>()
+                && eq.right().is::<Literal>()
+            {
+                selected_child = Some((
+                    2,
+                    RowSelection {
+                        after_when: Some(ExprKey(first.clone())),
+                        valid_map: None,
+                    },
+                ));
+            }
+        }
+        // Only the base (simple CASE) or the first WHEN (searched CASE) sees all rows.
+        1
+    } else if expr.is::<SCAndExpr>()
+        || expr.is::<SCOrExpr>()
+        || expr
+            .downcast_ref::<BinaryExpr>()
+            .is_some_and(|e| matches!(e.op(), Operator::And | Operator::Or))
+    {
+        1
+    } else if selection.valid_map.is_some() && !supports_key_selection(expr) {
+        // Only descend through key operators known to evaluate children on the same
+        // rows.
+        0
+    } else {
+        children.len()
+    };
+    children
+        .into_iter()
+        .enumerate()
+        .filter_map(|(i, child)| {
+            if i < prefix {
+                Some((i, child, selection.clone()))
+            } else {
+                selected_child
+                    .as_ref()
+                    .filter(|(index, _)| i == *index)
+                    .map(|(_, selected)| (i, child, selected.clone()))
+            }
+        })
+        .collect()
+}
+
+fn cache_dynamic_map_exprs(
+    exprs: &[PhysicalExprRef],
+    num_filters: usize,
+    reuse: MapReuse,
+) -> Result<(Vec<PhysicalExprRef>, Cache)> {
+    fn count(
+        expr: &PhysicalExprRef,
+        selection: &RowSelection,
+        guarded_reuse: MapReuse,
+        counts: &mut HashMap<CacheKey, usize>,
+    ) {
+        if is_leaf(expr) {
+            return;
+        }
+        *counts
+            .entry((ExprKey(expr.clone()), selection.clone()))
+            .or_default() += 1;
+        for (_, child, child_selection) in cacheable_children(expr, selection, guarded_reuse) {
+            count(child, &child_selection, guarded_reuse, counts);
+        }
+    }
+
+    struct Rewriter {
+        counts: HashMap<CacheKey, usize>,
+        slots: HashMap<CacheKey, usize>,
+        cache: Cache,
+        reuse_dynamic_maps: bool,
+    }
+    impl Rewriter {
+        fn transform(
+            &mut self,
+            expr: &PhysicalExprRef,
+            selection: &RowSelection,
+            guarded_reuse: MapReuse,
+            parent_count: usize,
+        ) -> Result<PhysicalExprRef> {
+            if is_leaf(expr) {
+                return Ok(expr.clone());
+            }
+            let key = (ExprKey(expr.clone()), selection.clone());
+            let occurrences = self.counts.get(&key).copied().unwrap_or(1);
+            let contains_map = occurrences > 1 && contains_dynamic_map(expr);
+            let disabled = !self.reuse_dynamic_maps && contains_map;
+            let eligible = !disabled
+                && occurrences > parent_count
+                && (selection.after_when.is_none()
+                    || selection.valid_map.is_some()
+                    || is_dynamic_map(expr))
+                && ((selection.valid_map.is_none() && !contains_map) || !is_volatile(expr));
+            let mut children: Vec<_> = expr.children().into_iter().cloned().collect();
+            let paths = cacheable_children(expr, selection, guarded_reuse);
+            let opaque_key = selection.valid_map.is_some() && paths.is_empty();
+            for (i, child, child_selection) in paths {
+                // A CASE branch can share its map even when an enclosing expression
+                // is ineligible. Within a map key, only cache additional repetitions.
+                let parent = if (child_selection.after_when.is_some()
+                    && child_selection.valid_map.is_none())
+                    || disabled
+                {
+                    1
+                } else {
+                    occurrences
+                };
+                children[i] = self.transform(child, &child_selection, guarded_reuse, parent)?;
+            }
+            let expr = if opaque_key {
+                expr.clone()
+            } else {
+                expr.clone().with_new_children(children)?
+            };
+            if eligible {
+                let next = self.slots.len();
+                let id = *self.slots.entry(key).or_insert(next);
+                Ok(Arc::new(CachedExpr {
+                    cache: self.cache.clone(),
+                    id,
+                    orig_expr: expr,
+                }))
+            } else {
+                Ok(expr)
+            }
+        }
+    }
+
+    let guarded_reuse = |index| {
+        if index >= num_filters {
+            reuse
+        } else {
+            MapReuse::Disabled
+        }
+    };
+    let mut counts = HashMap::new();
+    for (index, expr) in exprs.iter().enumerate() {
+        // Filter evaluation can change selection between predicates. Guarded
+        // slots are populated only after the last filter, inside the projection.
+        count(
+            expr,
+            &RowSelection::default(),
+            guarded_reuse(index),
+            &mut counts,
+        );
+    }
+    let mut rewriter = Rewriter {
+        counts,
+        slots: HashMap::new(),
+        cache: Cache::new(0),
+        reuse_dynamic_maps: reuse != MapReuse::Disabled,
+    };
+    let mut result = Vec::with_capacity(exprs.len());
+    for (index, expr) in exprs.iter().enumerate() {
+        result.push(rewriter.transform(expr, &RowSelection::default(), guarded_reuse(index), 1)?);
+    }
+    rewriter
+        .cache
+        .values
+        .lock()
+        .resize(rewriter.slots.len(), None);
+    Ok((result, rewriter.cache))
 }
 
 /// A physical expr wrapper to use in HashSet/HashMap

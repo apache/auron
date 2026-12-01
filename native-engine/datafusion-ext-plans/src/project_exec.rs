@@ -49,6 +49,7 @@ use crate::common::{
 pub struct ProjectExec {
     expr: Vec<(PhysicalExprRef, String)>,
     input: Arc<dyn ExecutionPlan>,
+    reuse_dynamic_map_lookups: bool,
     schema: SchemaRef,
     metrics: ExecutionPlanMetricsSet,
     props: OnceCell<Arc<PlanProperties>>,
@@ -75,10 +76,16 @@ impl ProjectExec {
         Ok(Self {
             expr,
             input,
+            reuse_dynamic_map_lookups: true,
             schema,
             metrics: ExecutionPlanMetricsSet::new(),
             props: OnceCell::new(),
         })
+    }
+
+    pub fn with_dynamic_map_lookup_reuse(mut self, enabled: bool) -> Self {
+        self.reuse_dynamic_map_lookups = enabled;
+        self
     }
 
     pub fn execute_optimized(
@@ -108,6 +115,7 @@ impl ProjectExec {
                 exec_ctx,
                 filter.predicates().to_vec(),
                 exprs,
+                self.reuse_dynamic_map_lookups,
             );
         }
 
@@ -120,7 +128,12 @@ impl ProjectExec {
                     .with_input_stats(true),
             )?,
         );
-        let evaluator = CachedExprsEvaluator::try_new(vec![], exprs.clone(), schema.clone())?;
+        let evaluator = CachedExprsEvaluator::try_new_with_map_lookup_reuse(
+            vec![],
+            exprs.clone(),
+            schema.clone(),
+            self.reuse_dynamic_map_lookups,
+        )?;
         let output_ctx = exec_ctx.clone();
         let output =
             exec_ctx
@@ -204,10 +217,10 @@ impl ExecutionPlan for ProjectExec {
         self: Arc<Self>,
         children: Vec<Arc<dyn ExecutionPlan>>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
-        Ok(Arc::new(Self::try_new(
-            self.expr.clone(),
-            children[0].clone(),
-        )?))
+        Ok(Arc::new(
+            Self::try_new(self.expr.clone(), children[0].clone())?
+                .with_dynamic_map_lookup_reuse(self.reuse_dynamic_map_lookups),
+        ))
     }
 
     fn execute(
@@ -230,11 +243,17 @@ fn execute_project_with_filtering(
     exec_ctx: Arc<ExecutionContext>,
     filters: Vec<PhysicalExprRef>,
     exprs: Vec<PhysicalExprRef>,
+    reuse_dynamic_map_lookups: bool,
 ) -> Result<SendableLazyBatchStream> {
     let filter_count = filters.len();
     let (mut combined, read_columns) = prune_columns(&[filters, exprs].concat())?;
     let exprs = combined.split_off(filter_count);
-    let evaluator = CachedExprsEvaluator::try_new(combined, exprs, exec_ctx.output_schema())?;
+    let evaluator = CachedExprsEvaluator::try_new_with_map_lookup_reuse(
+        combined,
+        exprs,
+        exec_ctx.output_schema(),
+        reuse_dynamic_map_lookups,
+    )?;
     let input = into_lazy_stream(
         exec_ctx.execute_optimized(
             input,

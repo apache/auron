@@ -355,7 +355,10 @@ message PhysicalGetIndexedFieldExprNode {
 
 message PhysicalGetMapValueExprNode {
   PhysicalExprNode expr = 1;
-  ScalarValue key = 2;
+  oneof lookup_key {
+    ScalarValue key = 2;
+    PhysicalExprNode key_expr = 3;
+  }
 }
 
 message PhysicalNamedStructExprNode {
@@ -556,6 +559,7 @@ message ProjectionExecNode {
   repeated PhysicalExprNode expr = 2;
   repeated string expr_name = 3;
   repeated ArrowType data_type = 4;
+  bool disable_dynamic_map_lookup_reuse = 6;
 }
 
 message UnionExecNode {
