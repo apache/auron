@@ -44,7 +44,7 @@ use crate::{
     joins::{
         JoinParams,
         bhj::{
-            ProbeSide, filter_cols,
+            ProbeSide, filter_cols, filter_rows_indexed,
             full_join::ProbeSide::{L, R},
             reuse_candidate_columns,
         },
@@ -201,19 +201,38 @@ impl<const P: i32> FullJoiner<P> {
             let mut candidate_takes = None;
             let (probe_indices, build_indices) = match &self.join_params.residual_filter {
                 Some(filter) if !probe_indices.is_empty() => {
-                    let (cols, taken) = filter_cols(
+                    let survived = match filter_rows_indexed(
                         filter,
                         get_joiner(P).probe_side,
                         probed_batch,
                         &self.map,
                         &probe_indices,
                         &build_indices,
-                    )?;
-                    let survived = filter.apply_rows(cols, probe_indices.len())?;
-                    let positions = survived.iter().map(|&i| i as i32).collect::<Int32Array>();
-                    if !get_joiner(P).probe_side_outer {
-                        candidate_takes = Some((taken, positions));
-                    }
+                    )? {
+                        Some(survived) => {
+                            // no candidate-level takes to reuse: the output
+                            // takes below gather just the survivors from the
+                            // source columns
+                            survived
+                        }
+                        None => {
+                            let (cols, taken) = filter_cols(
+                                filter,
+                                get_joiner(P).probe_side,
+                                probed_batch,
+                                &self.map,
+                                &probe_indices,
+                                &build_indices,
+                            )?;
+                            let survived = filter.apply_rows(cols, probe_indices.len())?;
+                            if !get_joiner(P).probe_side_outer {
+                                let positions =
+                                    survived.iter().map(|&i| i as i32).collect::<Int32Array>();
+                                candidate_takes = Some((taken, positions));
+                            }
+                            survived
+                        }
+                    };
                     (
                         survived
                             .iter()

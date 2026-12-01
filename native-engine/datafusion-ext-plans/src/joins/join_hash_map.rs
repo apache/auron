@@ -705,6 +705,10 @@ impl JoinHashMap {
         map_value.get_range(self)
     }
 
+    pub fn build_column(&self, index: usize) -> Result<LazyColumnRef> {
+        self.build_batch.get_column(index)
+    }
+
     pub fn gather_columns(
         &self,
         col_indices: &[usize],
