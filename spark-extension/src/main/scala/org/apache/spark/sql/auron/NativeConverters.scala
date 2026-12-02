@@ -332,9 +332,16 @@ object NativeConverters extends Logging {
     }
     // bind all convertible children
     val convertedChildren = mutable.LinkedHashMap[pb.PhysicalExprNode, BoundReference]()
+    def bindChildren(p: Expression): Expression = p match {
+      // Spark evaluates the key only on rows where the map is non-null.
+      case lookup: GetMapValue =>
+        lookup.withNewChildren(Seq(bind(lookup.child, false), bind(lookup.key, true)))
+      case _ =>
+        p.mapChildren(bind(_, p.isInstanceOf[FromUnixTime]))
+    }
+
     def bind(p: Expression, preserveInputs: Boolean): Expression = p match {
       case p: Literal => p
-      // Keep casts and arithmetic in Spark when from_unixtime falls back.
       case p
           if preserveInputs && !p.isInstanceOf[AttributeReference] &&
             !p.isInstanceOf[BoundReference] =>
@@ -348,10 +355,10 @@ object NativeConverters extends Logging {
             BoundReference(nextBindIndex, p.dataType, p.nullable))
         } catch {
           case _: Exception | _: NotImplementedError =>
-            p.mapChildren(bind(_, preserveInputs || p.isInstanceOf[FromUnixTime]))
+            bindChildren(p)
         }
     }
-    val bound = sparkExpr.mapChildren(bind(_, sparkExpr.isInstanceOf[FromUnixTime]))
+    val bound = bindChildren(sparkExpr)
 
     val paramsSchema = StructType(
       convertedChildren.values
@@ -408,8 +415,7 @@ object NativeConverters extends Logging {
       //  N - fallback the whole expression
       numInconvertibleChildren match {
         case 0 => convertExprWithFallback(sparkExpr, isPruningExpr = false, fallbackToError)
-        // Binding a child to a native wrapper hides its nondeterminism.
-        case 1 if !sparkExpr.isInstanceOf[GetMapValue] || sparkExpr.deterministic =>
+        case 1 =>
           val childrenConverted = sparkExpr.mapChildren { child =>
             try {
               val converted =
@@ -1314,17 +1320,6 @@ object NativeConverters extends Logging {
               .newBuilder()
               .setExpr(convertExprWithFallback(e.child, isPruningExpr, fallback))
               .setKey(convertExpr(Literal(ordinalValue.longValue() + 1, LongType)).getLiteral))
-        }
-
-      case e: GetMapValue if e.key.isInstanceOf[Literal] =>
-        val value = e.key.asInstanceOf[Literal].value
-        val dataType = e.key.asInstanceOf[Literal].dataType
-        buildExprNode {
-          _.setGetMapValueExpr(
-            pb.PhysicalGetMapValueExprNode
-              .newBuilder()
-              .setExpr(convertExprWithFallback(e.child, isPruningExpr, fallback))
-              .setKey(convertExpr(Literal(value, dataType)).getLiteral))
         }
 
       case e: GetStructField =>

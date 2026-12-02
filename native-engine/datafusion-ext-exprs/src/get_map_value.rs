@@ -15,7 +15,6 @@
 
 use std::{
     fmt::{Debug, Formatter},
-    hash::{Hash, Hasher},
     sync::Arc,
 };
 
@@ -26,130 +25,34 @@ use arrow::{
     record_batch::RecordBatch,
 };
 use datafusion::{
-    common::{
-        Result, ScalarValue,
-        tree_node::{Transformed, TreeNode},
-    },
+    common::{Result, ScalarValue},
     logical_expr::ColumnarValue,
-    physical_expr::{
-        PhysicalExpr, PhysicalExprRef,
-        expressions::{Column, Literal},
-    },
+    physical_expr::{PhysicalExpr, PhysicalExprRef},
 };
 use datafusion_ext_commons::{df_execution_err, df_unimplemented_err};
-use once_cell::sync::OnceCell;
 
-/// expression to get value of a key in map array.
-#[derive(Debug)]
+/// Looks up a literal or column key in each row of a map.
+#[derive(Debug, Eq, Hash)]
 pub struct GetMapValueExpr {
     arg: PhysicalExprRef,
-    key: PhysicalExprRef,
-    key_projection: OnceCell<Option<KeyProjection>>,
-}
-
-#[derive(Debug)]
-struct KeyProjection {
-    columns: Vec<usize>,
-    expr: PhysicalExprRef,
-}
-
-impl KeyProjection {
-    fn try_new(key: &PhysicalExprRef) -> Option<Self> {
-        let mut columns = Vec::new();
-        let mut known_inputs = true;
-        let expr = key
-            .clone()
-            .transform_up(|expr| {
-                if let Some(col) = expr.downcast_ref::<Column>() {
-                    let index = columns
-                        .iter()
-                        .position(|i| *i == col.index())
-                        .unwrap_or_else(|| {
-                            columns.push(col.index());
-                            columns.len() - 1
-                        });
-                    if index != col.index() {
-                        return Ok(Transformed::yes(
-                            Arc::new(Column::new(col.name(), index)) as PhysicalExprRef
-                        ));
-                    }
-                } else if expr.children().is_empty() && !expr.is::<Literal>() {
-                    // A custom leaf may read the batch without exposing a Column child.
-                    known_inputs = false;
-                }
-                Ok(Transformed::no(expr))
-            })
-            // A custom expression may support evaluation but decline rebinding.
-            .ok()?
-            .data;
-        known_inputs.then_some(Self { columns, expr })
-    }
+    key_expr: PhysicalExprRef,
 }
 
 impl GetMapValueExpr {
-    pub fn new(arg: PhysicalExprRef, key: ScalarValue) -> Self {
-        Self::with_key_expr(arg, Arc::new(Literal::new(key)))
-    }
-
-    pub fn with_key_expr(arg: PhysicalExprRef, key: PhysicalExprRef) -> Self {
-        Self {
-            arg,
-            key,
-            key_projection: OnceCell::new(),
-        }
-    }
-
-    pub fn is_dynamic(&self) -> bool {
-        !self.key.is::<Literal>()
-    }
-
-    pub fn arg(&self) -> &PhysicalExprRef {
-        &self.arg
-    }
-
-    fn evaluate_key(&self, batch: &RecordBatch, map: &MapArray) -> Result<ColumnarValue> {
-        if !self.is_dynamic() || self.key.is::<Column>() {
-            return self.key.evaluate(batch);
-        }
-        // Keep one bound evaluator across batches. Only its inputs need to be copied
-        // when Spark's null-map guard selects a subset of rows.
-        let projection = self
-            .key_projection
-            .get_or_init(|| KeyProjection::try_new(&self.key));
-        let projected;
-        let (key, key_batch) = if let Some(projection) = projection {
-            projected = batch.project(&projection.columns)?;
-            (&projection.expr, &projected)
-        } else {
-            (&self.key, batch)
-        };
-        match map.nulls().filter(|nulls| nulls.null_count() > 0) {
-            Some(nulls) => {
-                key.evaluate_selection(key_batch, &BooleanArray::new(nulls.inner().clone(), None))
-            }
-            None => key.evaluate(key_batch),
-        }
-    }
-}
-
-impl Hash for GetMapValueExpr {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        self.arg.hash(state);
-        self.key.hash(state);
+    pub fn new(arg: PhysicalExprRef, key_expr: PhysicalExprRef) -> Self {
+        Self { arg, key_expr }
     }
 }
 
 impl PartialEq for GetMapValueExpr {
     fn eq(&self, other: &Self) -> bool {
-        self.arg.eq(&other.arg) && self.key.eq(&other.key)
+        self.arg.eq(&other.arg) && self.key_expr.eq(&other.key_expr)
     }
 }
 
-impl Eq for GetMapValueExpr {}
-
 impl std::fmt::Display for GetMapValueExpr {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        write!(f, "({}).[{}]", self.arg, self.key)
+        write!(f, "({}).[{}]", self.arg, self.key_expr)
     }
 }
 
@@ -173,7 +76,7 @@ impl PhysicalExpr for GetMapValueExpr {
             return Ok(null_result());
         }
 
-        let key = self.evaluate_key(batch, map)?;
+        let key = self.key_expr.evaluate(batch)?;
         let (keys, key_stride) = match key {
             ColumnarValue::Scalar(key) if key.is_null() => return Ok(null_result()),
             ColumnarValue::Scalar(key) => (key.to_array()?, 0),
@@ -195,7 +98,7 @@ impl PhysicalExpr for GetMapValueExpr {
     }
 
     fn children(&self) -> Vec<&PhysicalExprRef> {
-        vec![&self.arg, &self.key]
+        vec![&self.arg, &self.key_expr]
     }
 
     fn with_new_children(
@@ -205,7 +108,7 @@ impl PhysicalExpr for GetMapValueExpr {
         let [arg, key] = children.try_into().map_err(|_| {
             datafusion::common::DataFusionError::Internal("Map lookup requires two children".into())
         })?;
-        Ok(Arc::new(Self::with_key_expr(arg, key)))
+        Ok(Arc::new(Self::new(arg, key)))
     }
 
     fn fmt_sql(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
@@ -254,15 +157,14 @@ mod test {
     use datafusion::{
         assert_batches_eq,
         common::ScalarValue,
-        logical_expr::{ColumnarValue, Operator},
+        logical_expr::ColumnarValue,
         physical_plan::{
             PhysicalExpr,
-            expressions::{BinaryExpr, CastExpr, Column, Literal},
+            expressions::{Column, Literal},
         },
     };
 
     use super::{GetMapValueExpr, map_rows};
-    use crate::spark_partition_id::SparkPartitionIdExpr;
 
     #[test]
     fn dynamic_string_lookup() -> datafusion::common::Result<()> {
@@ -300,7 +202,7 @@ mod test {
             ("map", Arc::new(builder.finish()) as ArrayRef),
             ("key", Arc::new(keys) as ArrayRef),
         ])?;
-        let lookup = GetMapValueExpr::with_key_expr(
+        let lookup = GetMapValueExpr::new(
             Arc::new(Column::new("map", 0)),
             Arc::new(Column::new("key", 1)),
         );
@@ -348,13 +250,12 @@ mod test {
             Arc::new(Int32Array::from(vec![Some(2), Some(1), None, Some(9)])) as ArrayRef,
         )])?;
         let map_expr = Arc::new(Literal::new(scalar));
-        let lookup =
-            GetMapValueExpr::with_key_expr(map_expr.clone(), Arc::new(Column::new("key", 0)));
+        let lookup = GetMapValueExpr::new(map_expr.clone(), Arc::new(Column::new("key", 0)));
         assert_eq!(
             lookup.evaluate(&batch)?.into_array(4)?.as_ref(),
             &StringArray::from(vec![None, Some("first"), None, None])
         );
-        let literal_key = GetMapValueExpr::new(map_expr, ScalarValue::from(1));
+        let literal_key = GetMapValueExpr::new(map_expr, Arc::new(Literal::new(1.into())));
         assert_eq!(
             literal_key.evaluate(&batch)?.into_array(4)?.as_ref(),
             &StringArray::from(vec!["first"; 4])
@@ -369,29 +270,7 @@ mod test {
     }
 
     #[test]
-    fn scalar_null_map_skips_key_on_every_row() -> datafusion::common::Result<()> {
-        let mut builder = MapBuilder::new(None, Int32Builder::new(), StringBuilder::new());
-        builder.append(false)?;
-        let batch = RecordBatch::try_from_iter(vec![(
-            "key",
-            Arc::new(StringArray::from(vec!["error", "error"])) as ArrayRef,
-        )])?;
-        let lookup = GetMapValueExpr::with_key_expr(
-            Arc::new(Literal::new(ScalarValue::Map(Arc::new(builder.finish())))),
-            Arc::new(CastExpr::new(
-                Arc::new(Column::new("key", 0)),
-                DataType::Int32,
-                None,
-            )),
-        );
-        let values = lookup.evaluate(&batch)?.into_array(2)?;
-        assert_eq!(values.len(), 2);
-        assert_eq!(values.null_count(), 2);
-        Ok(())
-    }
-
-    #[test]
-    fn null_map_skips_fallible_key() -> datafusion::common::Result<()> {
+    fn null_map_hides_entries_with_matching_keys() -> datafusion::common::Result<()> {
         let mut builder = MapBuilder::new(None, Int32Builder::new(), StringBuilder::new());
         builder.keys().append_value(1);
         builder.values().append_value("found");
@@ -402,93 +281,14 @@ mod test {
         builder.append(false)?;
         let batch = RecordBatch::try_from_iter(vec![
             ("map", Arc::new(builder.finish()) as ArrayRef),
-            (
-                "key",
-                Arc::new(StringArray::from(vec!["1", "illegal"])) as ArrayRef,
-            ),
+            ("key", Arc::new(Int32Array::from(vec![1, 1])) as ArrayRef),
         ])?;
-        let lookup = GetMapValueExpr::with_key_expr(
-            Arc::new(Column::new("map", 0)),
-            Arc::new(CastExpr::new(
-                Arc::new(Column::new("key", 1)),
-                DataType::Int32,
-                None,
-            )),
-        );
+        let map = Arc::new(Column::new("map", 0));
+        let lookup = GetMapValueExpr::new(map.clone(), Arc::new(Column::new("key", 1)));
         let expected = StringArray::from(vec![Some("found"), None]);
         assert_eq!(lookup.evaluate(&batch)?.into_array(2)?.as_ref(), &expected);
-        let null_key =
-            GetMapValueExpr::new(Arc::new(Column::new("map", 0)), ScalarValue::Int32(None));
+        let null_key = GetMapValueExpr::new(map, Arc::new(Literal::new(ScalarValue::Int32(None))));
         assert_eq!(null_key.evaluate(&batch)?.into_array(2)?.null_count(), 2);
-        Ok(())
-    }
-
-    #[test]
-    fn computed_keys_project_only_their_inputs() -> datafusion::common::Result<()> {
-        fn projected_columns(lookup: &GetMapValueExpr) -> Option<&[usize]> {
-            lookup
-                .key_projection
-                .get()?
-                .as_ref()
-                .map(|p| p.columns.as_slice())
-        }
-        let mut builder = MapBuilder::new(None, Int32Builder::new(), StringBuilder::new());
-        for (id, value, valid) in [(8, "eight", true), (0, "hidden", false), (9, "nine", true)] {
-            builder.keys().append_value(id);
-            builder.values().append_value(value);
-            builder.append(valid)?;
-        }
-        let batch = RecordBatch::try_from_iter(vec![
-            (
-                "offset",
-                Arc::new(Int32Array::from(vec![3, 0, 4])) as ArrayRef,
-            ),
-            ("map", Arc::new(builder.finish()) as ArrayRef),
-            (
-                "base",
-                Arc::new(StringArray::from(vec!["2", "invalid", "1"])) as ArrayRef,
-            ),
-        ])?;
-        let base = Arc::new(CastExpr::new(
-            Arc::new(Column::new("base", 2)),
-            DataType::Int32,
-            None,
-        ));
-        let offset = Arc::new(Column::new("offset", 0));
-        let sum = Arc::new(BinaryExpr::new(base, Operator::Plus, offset.clone()));
-        let lookup = GetMapValueExpr::with_key_expr(
-            Arc::new(Column::new("map", 1)),
-            Arc::new(BinaryExpr::new(sum, Operator::Plus, offset)),
-        );
-        let expected = StringArray::from(vec![Some("eight"), None, Some("nine")]);
-        assert_eq!(lookup.evaluate(&batch)?.into_array(3)?.as_ref(), &expected);
-        assert_eq!(projected_columns(&lookup), Some([2, 0].as_slice()));
-        assert_eq!(
-            lookup.evaluate(&batch.slice(2, 1))?.into_array(1)?.as_ref(),
-            &expected.slice(2, 1)
-        );
-
-        let constant = Arc::new(CastExpr::new(
-            Arc::new(Literal::new(ScalarValue::from("8"))),
-            DataType::Int32,
-            None,
-        ));
-        let lookup = GetMapValueExpr::with_key_expr(Arc::new(Column::new("map", 1)), constant);
-        assert_eq!(
-            lookup.evaluate(&batch)?.into_array(3)?.as_ref(),
-            &StringArray::from(vec![Some("eight"), None, None])
-        );
-        assert_eq!(projected_columns(&lookup), Some([].as_slice()));
-
-        let opaque = GetMapValueExpr::with_key_expr(
-            Arc::new(Column::new("map", 1)),
-            Arc::new(SparkPartitionIdExpr::new(8)),
-        );
-        assert_eq!(
-            opaque.evaluate(&batch)?.into_array(3)?.as_ref(),
-            &StringArray::from(vec![Some("eight"), None, None])
-        );
-        assert!(matches!(opaque.key_projection.get(), Some(None)));
         Ok(())
     }
 
@@ -538,7 +338,7 @@ mod test {
             RecordBatch::try_from_iter_with_nullable(vec![("test col", map_array, true)])?;
         let get_indexed = Arc::new(GetMapValueExpr::new(
             Arc::new(Column::new("test col", 0)),
-            ScalarValue::from(7_i32),
+            Arc::new(Literal::new(7_i32.into())),
         ));
         let output_array = get_indexed.evaluate(&input_batch)?.into_array(0)?;
         let output_batch =
@@ -588,7 +388,7 @@ mod test {
             RecordBatch::try_from_iter_with_nullable(vec![("test col", map_array, true)])?;
         let get_indexed = Arc::new(GetMapValueExpr::new(
             Arc::new(Column::new("test col", 0)),
-            ScalarValue::from("e"),
+            Arc::new(Literal::new("e".into())),
         ));
         let output_array = get_indexed.evaluate(&input_batch)?.into_array(0)?;
         let output_batch =

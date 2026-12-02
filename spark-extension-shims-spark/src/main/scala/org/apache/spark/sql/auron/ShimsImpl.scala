@@ -39,6 +39,8 @@ import org.apache.spark.sql.auron.join.JoinBuildSides.{JoinBuildLeft, JoinBuildR
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.catalog.CatalogTable
 import org.apache.spark.sql.catalyst.expressions.Attribute
+import org.apache.spark.sql.catalyst.expressions.AttributeReference
+import org.apache.spark.sql.catalyst.expressions.BoundReference
 import org.apache.spark.sql.catalyst.expressions.Expression
 import org.apache.spark.sql.catalyst.expressions.Generator
 import org.apache.spark.sql.catalyst.expressions.GetMapValue
@@ -667,12 +669,7 @@ class ShimsImpl extends Shims with Logging {
       isPruningExpr: Boolean,
       fallback: Expression => pb.PhysicalExprNode): Option[pb.PhysicalExprNode] = {
     e match {
-      case lookup: GetMapValue
-          if lookup.deterministic && missingMapKeyReturnsNull(
-            lookup) && (lookup.key.dataType match {
-            case StringType | ByteType | ShortType | IntegerType | LongType => true
-            case _ => false
-          }) =>
+      case lookup: GetMapValue if supportsMapLookup(lookup) =>
         Some(NativeConverters.buildExprNode {
           _.setGetMapValueExpr(
             pb.PhysicalGetMapValueExprNode
@@ -747,6 +744,17 @@ class ShimsImpl extends Shims with Logging {
         }
         None
     }
+  }
+
+  private def supportsMapLookup(lookup: GetMapValue): Boolean = lookup.key match {
+    case _: Literal => true
+    case _: AttributeReference | _: BoundReference
+        if lookup.deterministic && missingMapKeyReturnsNull(lookup) =>
+      lookup.key.dataType match {
+        case StringType | ByteType | ShortType | IntegerType | LongType => true
+        case _ => false
+      }
+    case _ => false
   }
 
   @sparkver("3.1 / 3.2 / 3.3")

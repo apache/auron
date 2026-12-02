@@ -20,7 +20,7 @@ import scala.util.Try
 
 import org.apache.spark.SparkFunSuite
 import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.catalyst.expressions.{BoundReference, Cast, Expression, GetMapValue, Literal, MonotonicallyIncreasingID, Rand}
+import org.apache.spark.sql.catalyst.expressions.{AttributeReference, BoundReference, Cast, Expression, GetMapValue, Literal, MonotonicallyIncreasingID, Rand}
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.sql.types.{ByteType, FloatType, IntegerType, LongType, MapType, ShortType, StringType}
 import org.apache.spark.unsafe.types.UTF8String
@@ -31,7 +31,12 @@ class DynamicMapLookupSuite extends SparkFunSuite with SharedSparkSession {
 
   test("native dynamic lookup handles supported keys by default and preserves literal keys") {
     withSQLConf("spark.sql.ansi.enabled" -> "false") {
-      assert(NativeConverters.convertExpr(lookup(Literal("day"))).getGetMapValueExpr.hasKey)
+      for (literal <- Seq(Literal("day"), Literal(1.5f))) {
+        assert(
+          NativeConverters.convertExpr(lookup(literal)).getGetMapValueExpr.getKeyExpr.hasLiteral)
+      }
+      val attr = AttributeReference("day_key", StringType)()
+      assert(NativeConverters.convertExpr(lookup(attr)).getGetMapValueExpr.getKeyExpr.hasColumn)
       for (keyType <- Seq(StringType, ByteType, ShortType, IntegerType, LongType)) {
         val expr = lookup(BoundReference(1, keyType, nullable = true))
         assert(NativeConverters.convertExpr(expr).getGetMapValueExpr.getKeyExpr.hasBoundReference)
@@ -46,6 +51,29 @@ class DynamicMapLookupSuite extends SparkFunSuite with SharedSparkSession {
           .hasSparkUdfWrapperExpr)
       val fallbackKey = Cast(new Rand(Literal(42L)), LongType)
       assert(NativeConverters.convertExpr(lookup(fallbackKey)).hasSparkUdfWrapperExpr)
+    }
+  }
+
+  test("computed map keys stay inside Spark fallback and respect null maps") {
+    withSQLConf("spark.sql.ansi.enabled" -> "true") {
+      val expr = lookup(Cast(BoundReference(1, StringType, nullable = true), IntegerType))
+      val node = NativeConverters.convertExpr(expr)
+      assert(node.hasSparkUdfWrapperExpr)
+      val wrapper = node.getSparkUdfWrapperExpr
+      assert(wrapper.getParamsCount == 2)
+      assert(wrapper.getParams(0).hasBoundReference && wrapper.getParams(1).hasBoundReference)
+      val (bound, _) = NativeConverters.deserializeExpression[Expression, Serializable](
+        wrapper.getSerialized.toByteArray)
+      assert(bound.asInstanceOf[GetMapValue].key.isInstanceOf[Cast])
+
+      val bad = UTF8String.fromString("bad")
+      assert(bound.eval(InternalRow(null, bad)) == null)
+      val map = Literal.create(Map(7 -> "found"), MapType(IntegerType, StringType)).value
+      assert(
+        bound.eval(InternalRow(map, UTF8String.fromString("7"))) == UTF8String.fromString(
+          "found"))
+      val invalid = InternalRow(map, bad)
+      assert(Try(bound.eval(invalid)).isFailure == Try(expr.eval(invalid)).isFailure)
     }
   }
 

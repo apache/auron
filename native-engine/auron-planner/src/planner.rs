@@ -1087,16 +1087,9 @@ impl PhysicalPlanner {
                 Arc::new(GetIndexedFieldExpr::new(expr, key))
             }
             ExprType::GetMapValueExpr(e) => {
-                use protobuf::physical_get_map_value_expr_node::LookupKey;
                 let expr = self.try_parse_physical_expr_box_required(&e.expr, input_schema)?;
-                let key: PhysicalExprRef = match &e.lookup_key {
-                    Some(LookupKey::Key(value)) => Arc::new(Literal::new(value.try_into()?)),
-                    Some(LookupKey::KeyExpr(key)) => {
-                        self.try_parse_physical_expr(key, input_schema)?
-                    }
-                    None => return Err(proto_error("Missing map lookup key")),
-                };
-                Arc::new(GetMapValueExpr::with_key_expr(expr, key))
+                let key = self.try_parse_physical_expr_box_required(&e.key_expr, input_schema)?;
+                Arc::new(GetMapValueExpr::new(expr, key))
             }
             ExprType::StringStartsWithExpr(e) => {
                 let expr = self.try_parse_physical_expr_box_required(&e.expr, input_schema)?;
