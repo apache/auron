@@ -265,6 +265,19 @@ impl<const P: i32> Joiner for SemiJoiner<P> {
         let mut hashes_idx = 0;
 
         let has_filter = self.join_params.residual_filter.is_some();
+        // With a residual filter and build-side output (probe is not the join
+        // side), a build row's match bit is monotonic (false -> true) and its
+        // output is decided at its first match: semi joins emit it, anti joins
+        // drop it. Later probe candidates for such a row can be skipped before
+        // key comparison and filter evaluation. Rows whose filter evaluated
+        // false/null are not marked and stay eligible for later probe rows.
+        // Skipping only drops evaluations whose result cannot change any
+        // output row, so the output set is unchanged even for non-deterministic
+        // filters; only side effects or error propagation of the skipped
+        // evaluations can differ, consistent with the existing probe-side
+        // early stop below.
+        let skip_joined_build_rows =
+            !get_joiner(P).probe_is_join_side && matches!(get_joiner(P).mode, Semi | Anti);
         let batch_size = self.join_params.batch_size.max(1);
         let (mut probe_indices, mut build_indices): (Vec<u32>, Vec<u32>) = (vec![], vec![]);
 
@@ -298,6 +311,11 @@ impl<const P: i32> Joiner for SemiJoiner<P> {
                     for &map_idx in candidates {
                         if get_joiner(P).probe_is_join_side && probed_joined[row_idx] {
                             break;
+                        }
+                        if skip_joined_build_rows && map_joined[map_idx as usize] {
+                            // already matched: its output is decided, so skip
+                            // this build row's remaining probe candidates
+                            continue;
                         }
                         if likely!(eq.eq(row_idx, map_idx as usize)) {
                             probe_indices.push(row_idx as u32);
