@@ -18,9 +18,9 @@ package org.apache.auron
 
 import org.apache.spark.sql.AuronQueryTest
 import org.apache.spark.sql.auron.NativeConverters
-import org.apache.spark.sql.catalyst.expressions.{Add, AttributeReference, Cast, Expression, FromUnixTime, GreaterThan, Literal, Upper}
+import org.apache.spark.sql.catalyst.expressions.{Add, AttributeReference, Cast, Expression, FromUnixTime, GreaterThan, Literal, TruncTimestamp, Upper}
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.{BooleanType, DataType, DoubleType, FloatType, IntegerType, StringType, StructType}
+import org.apache.spark.sql.types.{BooleanType, DataType, DoubleType, FloatType, IntegerType, StringType, StructType, TimestampType}
 
 import org.apache.auron.protobuf.ScalarFunction
 import org.apache.auron.spark.configuration.SparkAuronConfiguration
@@ -30,6 +30,36 @@ class NativeConvertersSuite
     extends AuronQueryTest
     with BaseAuronSQLSuite
     with AuronSQLTestHelper {
+
+  test("timestamp truncation preserves Spark timezone semantics") {
+    withSQLConf("spark.auron.enableNativeDateTimeFunctions" -> "true") {
+      val mondayInShanghai = java.time.Instant.parse("2026-09-13T16:00:00Z").toEpochMilli * 1000
+      val timestamp = Literal.create(mondayInShanghai, TimestampType)
+      val expr = TruncTimestamp(Literal("week"), timestamp, Some("Asia/Shanghai"))
+
+      assert(expr.eval() == mondayInShanghai)
+      val nativeExpr = NativeConverters.convertExpr(expr)
+      assert(nativeExpr.hasSparkUdfWrapperExpr)
+      val (restored, _) = NativeConverters.deserializeExpression[TruncTimestamp, StructType](
+        nativeExpr.getSparkUdfWrapperExpr.getSerialized.toByteArray)
+      assert(restored.timeZoneId == Some("Asia/Shanghai"))
+      assert(restored.eval() == mondayInShanghai)
+    }
+  }
+
+  test("timestamp truncation keeps Spark aliases and invalid format handling") {
+    withSQLConf("spark.auron.enableNativeDateTimeFunctions" -> "true") {
+      val timestamp = Literal.create(0L, TimestampType)
+      Seq("yyyy", "mon", "invalid").foreach { format =>
+        val expr = TruncTimestamp(Literal(format), timestamp, Some("UTC"))
+        val nativeExpr = NativeConverters.convertExpr(expr)
+        assert(nativeExpr.hasSparkUdfWrapperExpr)
+        val (restored, _) = NativeConverters.deserializeExpression[TruncTimestamp, StructType](
+          nativeExpr.getSparkUdfWrapperExpr.getSerialized.toByteArray)
+        assert(restored.eval() == expr.eval())
+      }
+    }
+  }
 
   @sparkver("3.0 / 3.1 / 3.2 / 3.3 / 3.4 / 3.5")
   private def checkCollationAwareHashConversion(): Unit = {}
@@ -135,14 +165,17 @@ class NativeConvertersSuite
     }
   }
 
-  test("datetime expressions keep their native conversion when enabled") {
+  test("datetime expressions use their configured conversion when enabled") {
     withSQLConf(
       "spark.auron.enableNativeDateTimeFunctions" -> "true",
       "spark.auron.datetime.extract.enabled" -> "true",
       SQLConf.SESSION_LOCAL_TIMEZONE.key -> "UTC") {
       dateTimeExpressions.foreach { expr =>
         val converted = NativeConverters.convertExpr(expr)
-        assert(converted.hasScalarFunction || converted.hasTryCast)
+        expr match {
+          case _: TruncTimestamp => assert(converted.hasSparkUdfWrapperExpr)
+          case _ => assert(converted.hasScalarFunction || converted.hasTryCast)
+        }
       }
     }
   }
