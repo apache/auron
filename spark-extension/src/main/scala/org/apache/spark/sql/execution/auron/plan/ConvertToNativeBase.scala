@@ -42,7 +42,6 @@ import org.apache.auron.metric.SparkMetricNode
 import org.apache.auron.protobuf.FFIReaderExecNode
 import org.apache.auron.protobuf.PhysicalPlanNode
 import org.apache.auron.protobuf.Schema
-import org.apache.auron.spark.configuration.SparkAuronConfiguration
 
 abstract class ConvertToNativeBase(override val child: SparkPlan)
     extends UnaryExecNode
@@ -70,11 +69,7 @@ abstract class ConvertToNativeBase(override val child: SparkPlan)
       child.execute().asInstanceOf[RDD[Any]]
     }
     val codegenRows =
-      if (!child.supportsColumnar && SparkAuronConfiguration.ROW_TO_ARROW_CODEGEN_ENABLED.get()) {
-        Some(longMetric("rowToArrowCodegenRows"))
-      } else {
-        None
-      }
+      if (child.supportsColumnar) None else Some(longMetric("rowToArrowCodegenRows"))
     val numInputPartitions = inputRDD.getNumPartitions
     val nativeMetrics = SparkMetricNode(metrics, Nil)
 

@@ -116,13 +116,12 @@ controls native ORC decoding; downstream operators may coalesce these batches.
 Smaller batches reduce the risk of offset overflow but cannot accommodate an
 individual value that exceeds Arrow's offset limit.
 
-When a Spark operator supplies rows to Auron, set
-`spark.auron.rowToArrow.codegen.enabled=true` to generate a writer for the
-input schema. Supported fields include booleans, integral and floating-point
-types, dates, timestamps, strings, and `MAP<STRING,STRING>`. Other schemas use
-the generic writer. The option defaults to `false`. The `ConvertToNative` SQL
-metric **rows written by row-to-Arrow codegen** counts rows converted by a
-generated writer.
+When a Spark operator supplies rows to Auron, Auron automatically generates a
+writer for eligible input schemas. Supported fields include booleans, integral
+and floating-point types, dates, timestamps, strings, and `MAP<STRING,STRING>`.
+Other schemas use the generic writer. The `ConvertToNative` SQL metric
+**rows written by row-to-Arrow codegen** counts rows converted by a generated
+writer.
 
 Iceberg tables with `schema.name-mapping.default` use Iceberg's reader instead of
 the native scan, so imported files without field IDs retain their mapped column

@@ -71,12 +71,6 @@ public class SparkAuronConfiguration extends AuronConfiguration {
                             + "Note: May produce different outputs from Spark in special cases due to different Unicode versions.")
             .withDefaultValue(true);
 
-    public static final ConfigOption<Boolean> ROW_TO_ARROW_CODEGEN_ENABLED = new SQLConfOption<>(Boolean.class)
-            .withKey("auron.rowToArrow.codegen.enabled")
-            .withCategory("Runtime Configuration")
-            .withDescription("Generate a schema-specific writer when converting supported Spark row inputs to Arrow.")
-            .withDefaultValue(false);
-
     public static final ConfigOption<Boolean> INPUT_BATCH_STATISTICS_ENABLE = new ConfigOption<>(Boolean.class)
             .withKey("auron.enableInputBatchStatistics")
             .withCategory("Runtime Configuration")
