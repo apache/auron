@@ -57,7 +57,11 @@ case class NativeShuffleExchangeExec(
             "disk_spill_size",
             "disk_spill_iotime",
             "shuffle_write_total_time",
-            "shuffle_read_total_time"))
+            "shuffle_read_total_time",
+            "sort_time",
+            "serialize_time",
+            "compress_time",
+            "output_io_time"))
         .toSeq: _*)).toMap
 
   lazy val readMetrics: Map[String, SQLMetric] =
