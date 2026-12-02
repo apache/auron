@@ -822,7 +822,7 @@ class ShimsImpl extends Shims with Logging {
     val trimsISOControl = VersionUtils.majorMinorPatchVersion(SPARK_VERSION).exists {
       case (3, 3, patch) => patch >= 3
       case (3, 4, patch) => patch >= 1
-      case (major, minor, _) => major > 3 || (major == 3 && minor >= 5)
+      case _ => false
     }
     Character.isWhitespace(b) || (trimsISOControl && Character.isISOControl(b))
   }
