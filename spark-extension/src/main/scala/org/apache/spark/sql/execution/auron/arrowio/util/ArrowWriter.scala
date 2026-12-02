@@ -26,6 +26,8 @@ import org.apache.spark.sql.execution.auron.arrowio.util.ArrowUtils.ROOT_ALLOCAT
 import org.apache.spark.sql.types._
 
 object ArrowWriter {
+  // A row batch can stop at the exporter memory limit before filling its vectors.
+  private val DefaultInitialCapacity = 16
 
   def create(schema: StructType): ArrowWriter = {
     val arrowSchema = ArrowUtils.toArrowSchema(schema)
@@ -33,19 +35,21 @@ object ArrowWriter {
     create(root)
   }
 
-  def create(root: VectorSchemaRoot): ArrowWriter = {
-    // default initial capacity is too large, which leads to possible OOM
-    // use smaller initial capacity
-    create(root, 16)
-  }
+  def create(root: VectorSchemaRoot): ArrowWriter = create(root, DefaultInitialCapacity)
 
   def create(root: VectorSchemaRoot, initialCapacity: Int): ArrowWriter = {
     val children = root.getFieldVectors.asScala.map { vector =>
-      vector.setInitialCapacity(initialCapacity)
-      vector.allocateNew()
+      allocateVector(vector, initialCapacity)
       createFieldWriter(vector)
     }
     new ArrowWriter(root, children.toArray)
+  }
+
+  private[util] def allocateVector(
+      vector: FieldVector,
+      initialCapacity: Int = DefaultInitialCapacity): Unit = {
+    vector.setInitialCapacity(initialCapacity)
+    vector.allocateNew()
   }
 
   private def createFieldWriter(vector: ValueVector): ArrowFieldWriter = {
@@ -85,7 +89,8 @@ object ArrowWriter {
   }
 }
 
-class ArrowWriter(val root: VectorSchemaRoot, fields: Array[ArrowFieldWriter]) {
+class ArrowWriter(val root: VectorSchemaRoot, fields: Array[ArrowFieldWriter])
+    extends RowToArrowBatchWriter {
   private var count: Int = 0
 
   def schema: StructType =
