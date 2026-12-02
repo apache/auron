@@ -813,7 +813,21 @@ class ShimsImpl extends Shims with Logging {
   @sparkver("3.0 / 3.1 / 3.2")
   override def shouldTrimForIntegralOrBooleanCast(b: Byte): Boolean = Character.isWhitespace(b)
 
-  @sparkver("3.3 / 3.4 / 3.5 / 4.0 / 4.1 / 4.2")
+  @sparkver("3.3 / 3.4")
+  override def shouldTrimForIntegralOrBooleanCast(b: Byte): Boolean = {
+    import org.apache.spark.SPARK_VERSION
+    import org.apache.spark.util.VersionUtils
+
+    // SPARK-32559 added ISO control character trimming in Spark 3.3.3 and 3.4.1.
+    val trimsISOControl = VersionUtils.majorMinorPatchVersion(SPARK_VERSION).exists {
+      case (3, 3, patch) => patch >= 3
+      case (3, 4, patch) => patch >= 1
+      case (major, minor, _) => major > 3 || (major == 3 && minor >= 5)
+    }
+    Character.isWhitespace(b) || (trimsISOControl && Character.isISOControl(b))
+  }
+
+  @sparkver("3.5 / 4.0 / 4.1 / 4.2")
   override def shouldTrimForIntegralOrBooleanCast(b: Byte): Boolean =
     Character.isWhitespace(b) || Character.isISOControl(b)
 

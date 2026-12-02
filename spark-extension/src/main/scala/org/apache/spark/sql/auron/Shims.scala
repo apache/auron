@@ -255,8 +255,10 @@ abstract class Shims {
 
   def getLikeEscapeChar(expr: Expression): Char
 
-  // Whether UTF8String.toLong/toInt and trimAll skip this leading or trailing byte. Mirrors
-  // Spark's isWhitespaceOrISOControl in 3.3+. Spark 3.0 to 3.2 only check Character.isWhitespace.
+  /**
+   * Returns whether Spark trims this leading or trailing byte when casting a string to an
+   * integral or boolean type.
+   */
   def shouldTrimForIntegralOrBooleanCast(b: Byte): Boolean
 
   def getMakeDateFailOnError(expr: Expression): Boolean
