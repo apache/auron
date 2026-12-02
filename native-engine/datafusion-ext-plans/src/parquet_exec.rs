@@ -696,6 +696,7 @@ mod tests {
         record_batch::RecordBatch,
     };
     use datafusion::{
+        common::internal_err,
         datasource::{physical_plan::FileScanConfigBuilder, table_schema::TableSchema},
         execution::object_store::ObjectStoreUrl,
         logical_expr::Operator,
@@ -784,7 +785,8 @@ mod tests {
         let scan =
             ParquetExec::new(config, String::new(), predicate).with_accepts_join_range_filter(true);
         let scan = if let Some(bounds) = bounds {
-            scan.with_join_range_filter(2, || Some(bounds)).unwrap()
+            scan.with_join_range_filter(2, || Some(bounds))
+                .expect("expected the scan to accept the join range filter")
         } else {
             scan
         };
@@ -793,7 +795,8 @@ mod tests {
         )));
         let opener = scan.opener_factory(0, reader, page_filtering, false)();
         let batches = opener.open(file)?.await?.try_collect().await?;
-        Ok((batches, scan.metrics().unwrap()))
+        let metrics = scan.metrics().expect("expected Parquet scan metrics");
+        Ok((batches, metrics))
     }
 
     fn keys<T: ArrowPrimitiveType>(batches: &[RecordBatch]) -> Vec<T::Native> {
@@ -822,7 +825,7 @@ mod tests {
                     pruning_metrics, ..
                 }) = metrics.sum_by_name("page_index_rows_pruned")
                 else {
-                    panic!("expected Parquet page-index pruning metrics");
+                    return internal_err!("expected Parquet page-index pruning metrics");
                 };
                 assert_eq!(pruning_metrics.pruned(), 55);
             }

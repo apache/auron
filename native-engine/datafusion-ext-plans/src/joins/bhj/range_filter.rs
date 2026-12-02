@@ -139,7 +139,9 @@ mod tests {
             });
             assert_eq!(rewritten.is_some(), expected, "predicate {predicate}");
             if let Some(rewritten) = rewritten {
-                let filter = rewritten.downcast_ref::<FilterExec>().unwrap();
+                let filter = rewritten
+                    .downcast_ref::<FilterExec>()
+                    .expect("expected the rewritten plan to preserve FilterExec");
                 assert!(Arc::ptr_eq(&filter.predicates()[0], &predicate));
                 assert_eq!(rewritten.schema(), plan.schema());
             }
