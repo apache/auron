@@ -26,43 +26,32 @@ import org.apache.spark.sql.types.{ByteType, FloatType, IntegerType, LongType, M
 import org.apache.spark.unsafe.types.UTF8String
 
 class DynamicMapLookupSuite extends SparkFunSuite with SharedSparkSession {
-  private val enabled = "spark.auron.expression.dynamicMapLookup.enabled"
-
   private def lookup(key: Expression): GetMapValue =
     GetMapValue(BoundReference(0, MapType(key.dataType, StringType), nullable = true), key)
 
-  test("native dynamic lookup is opt-in and preserves literal keys") {
+  test("native dynamic lookup handles supported keys by default and preserves literal keys") {
     withSQLConf("spark.sql.ansi.enabled" -> "false") {
-      val key = BoundReference(1, StringType, nullable = true)
-      assert(NativeConverters.convertExpr(lookup(key)).hasSparkUdfWrapperExpr)
-      for (setting <- Seq("false", "true")) {
-        withSQLConf(enabled -> setting) {
-          assert(NativeConverters.convertExpr(lookup(Literal("day"))).getGetMapValueExpr.hasKey)
-        }
+      assert(NativeConverters.convertExpr(lookup(Literal("day"))).getGetMapValueExpr.hasKey)
+      for (keyType <- Seq(StringType, ByteType, ShortType, IntegerType, LongType)) {
+        val expr = lookup(BoundReference(1, keyType, nullable = true))
+        assert(NativeConverters.convertExpr(expr).getGetMapValueExpr.getKeyExpr.hasBoundReference)
       }
-      withSQLConf(enabled -> "true") {
-        for (keyType <- Seq(StringType, ByteType, ShortType, IntegerType, LongType)) {
-          val expr = lookup(BoundReference(1, keyType, nullable = true))
-          assert(
-            NativeConverters.convertExpr(expr).getGetMapValueExpr.getKeyExpr.hasBoundReference)
-        }
-        assert(
-          NativeConverters
-            .convertExpr(lookup(BoundReference(1, FloatType, true)))
-            .hasSparkUdfWrapperExpr)
-        assert(
-          NativeConverters
-            .convertExpr(lookup(MonotonicallyIncreasingID()))
-            .hasSparkUdfWrapperExpr)
-        val fallbackKey = Cast(new Rand(Literal(42L)), LongType)
-        assert(NativeConverters.convertExpr(lookup(fallbackKey)).hasSparkUdfWrapperExpr)
-      }
+      assert(
+        NativeConverters
+          .convertExpr(lookup(BoundReference(1, FloatType, true)))
+          .hasSparkUdfWrapperExpr)
+      assert(
+        NativeConverters
+          .convertExpr(lookup(MonotonicallyIncreasingID()))
+          .hasSparkUdfWrapperExpr)
+      val fallbackKey = Cast(new Rand(Literal(42L)), LongType)
+      assert(NativeConverters.convertExpr(lookup(fallbackKey)).hasSparkUdfWrapperExpr)
     }
   }
 
   test("a missing key is evaluated natively only when Spark returns null") {
     for (ansi <- Seq("true", "false")) {
-      withSQLConf(enabled -> "true", "spark.sql.ansi.enabled" -> ansi) {
+      withSQLConf("spark.sql.ansi.enabled" -> ansi) {
         val map = Literal.create(Map("d1" -> "value"), MapType(StringType, StringType))
         val expr = GetMapValue(map, BoundReference(0, StringType, nullable = true))
         val result = Try(expr.eval(InternalRow(UTF8String.fromString("missing"))))

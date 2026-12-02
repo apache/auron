@@ -668,11 +668,11 @@ class ShimsImpl extends Shims with Logging {
       fallback: Expression => pb.PhysicalExprNode): Option[pb.PhysicalExprNode] = {
     e match {
       case lookup: GetMapValue
-          if lookup.deterministic && SparkAuronConfiguration.DYNAMIC_MAP_LOOKUP_ENABLED.get() &&
-            missingMapKeyReturnsNull(lookup) && (lookup.key.dataType match {
-              case StringType | ByteType | ShortType | IntegerType | LongType => true
-              case _ => false
-            }) =>
+          if lookup.deterministic && missingMapKeyReturnsNull(
+            lookup) && (lookup.key.dataType match {
+            case StringType | ByteType | ShortType | IntegerType | LongType => true
+            case _ => false
+          }) =>
         Some(NativeConverters.buildExprNode {
           _.setGetMapValueExpr(
             pb.PhysicalGetMapValueExprNode

@@ -607,12 +607,6 @@ public class SparkAuronConfiguration extends AuronConfiguration {
             .checkValue(
                     Arrays.asList("interpreted", "grouped_fused")::contains, "Expected interpreted or grouped_fused");
 
-    public static final ConfigOption<Boolean> DYNAMIC_MAP_LOOKUP_ENABLED = new SQLConfOption<>(Boolean.class)
-            .withKey("auron.expression.dynamicMapLookup.enabled")
-            .withCategory("Expression/Function Supports")
-            .withDescription("Evaluate deterministic map lookups with row-dependent string or integral keys natively.")
-            .withDefaultValue(false);
-
     @Override
     public <T> Optional<T> getOptional(ConfigOption<T> option) {
         GetFromSparkType getFromSparkType = option instanceof SQLConfOption
