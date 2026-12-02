@@ -34,12 +34,13 @@ diff --git a/datafusion/datasource-parquet/src/opener/legacy.rs b/datafusion/dat
          let logical_file_schema = Arc::clone(&self.logical_file_schema);
          let partition_fields = self.partition_fields.clone();
          let reorder_predicates = self.reorder_filters;
-@@ -369,6 +375,41 @@
+@@ -369,6 +375,44 @@
                      })
                      .transpose()?;
                  predicate_file_schema = Arc::clone(&physical_file_schema);
 +            }
 +
++            let mut page_index_policy = PageIndexPolicy::Required;
 +            // The runtime predicate can only use a directly mapped file column.
 +            // Check this after reading the footer and independently of static predicates.
 +            if let Some((projected_index, min, max)) = join_range_filter
@@ -72,11 +73,33 @@ diff --git a/datafusion/datasource-parquet/src/opener/legacy.rs b/datafusion/dat
 +                        Arc::new(Literal::new(max)),
 +                    ));
 +                    predicate = conjunction_opt(predicate.into_iter().chain([lower, upper]));
++                    // Keep row-group pruning when a file lacks a complete page index.
++                    page_index_policy = PageIndexPolicy::Optional;
 +                }
              }
 
              // Build predicates for this specific file
-@@ -920,6 +961,7 @@
+@@ -386,8 +430,7 @@
+                 reader_metadata = load_page_index(
+                     reader_metadata,
+                     &mut reader_borrow,
+-                    // Since we're manually loading the page index the option here should not matter but we pass it in for consistency
+-                    options.with_page_index(true),
++                    options.with_page_index_policy(page_index_policy),
+                 )
+                 .await?;
+             }
+@@ -748,7 +791,8 @@
+         let m = Arc::try_unwrap(Arc::clone(parquet_metadata))
+             .unwrap_or_else(|e| e.as_ref().clone());
+         let mut reader = ParquetMetaDataReader::new_with_metadata(m)
+-            .with_page_index_policy(PageIndexPolicy::Required);
++            .with_column_index_policy(options.column_index_policy())
++            .with_offset_index_policy(options.offset_index_policy());
+         reader.load_page_index(input).await?;
+         let new_parquet_metadata = reader.finish()?;
+         let new_arrow_reader =
+@@ -924,6 +968,7 @@
              batch_size: 1024,
              limit: None,
              predicate,
