@@ -21,8 +21,9 @@
 use std::sync::Arc;
 
 use arrow::{
-    array::{ArrayRef, Int32Array, make_array},
-    datatypes::{DataType, Field, TimeUnit},
+    array::{Array, ArrayRef, AsArray, Int32Array, make_array},
+    buffer::NullBuffer,
+    datatypes::{DataType, Field, Int32Type, TimeUnit},
 };
 use datafusion::{
     common::{DataFusionError, Result, ScalarValue, config::ConfigOptions, exec_err},
@@ -421,4 +422,86 @@ impl ScalarUDFImpl for DatePartTzUdf {
             Ok(out)
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// SizeUdf — Spark_Size(child, legacySizeOfNull) -> size(child)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, PartialEq, Eq, Hash)]
+pub struct SizeUdf {
+    inner: Arc<ScalarUDF>,
+    sig: Signature,
+}
+
+impl SizeUdf {
+    pub fn new(inner: Arc<ScalarUDF>) -> Self {
+        Self {
+            inner,
+            sig: Signature::variadic_any(Volatility::Immutable),
+        }
+    }
+}
+
+impl ScalarUDFImpl for SizeUdf {
+    fn name(&self) -> &str {
+        "Spark_Size"
+    }
+    fn signature(&self) -> &Signature {
+        &self.sig
+    }
+    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
+        Ok(DataType::Int32)
+    }
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        let ScalarFunctionArgs {
+            args: mut values,
+            arg_fields: mut fields,
+            number_rows,
+            return_field,
+            config_options,
+        } = args;
+        let legacy_size_of_null = match values.as_slice() {
+            [_, ColumnarValue::Scalar(ScalarValue::Boolean(Some(legacy)))] => *legacy,
+            _ => {
+                return exec_err!(
+                    "Spark_Size: expected (collection, non-null boolean legacySizeOfNull)"
+                );
+            }
+        };
+        values.truncate(1);
+        fields.truncate(1);
+        let input = values[0].clone();
+        let size = forward(
+            &self.inner,
+            values,
+            fields,
+            number_rows,
+            return_field,
+            config_options,
+        )?;
+        if legacy_size_of_null {
+            Ok(size)
+        } else {
+            size_null_on_null(input, size)
+        }
+    }
+}
+
+fn size_null_on_null(input: ColumnarValue, size: ColumnarValue) -> Result<ColumnarValue> {
+    Ok(match (input, size) {
+        (ColumnarValue::Scalar(input), _) if input.is_null() => {
+            ColumnarValue::Scalar(ScalarValue::Int32(None))
+        }
+        (ColumnarValue::Array(input), ColumnarValue::Array(size)) => {
+            // NullArray has no physical null buffer, so use logical nulls.
+            let Some(input_nulls) = input.logical_nulls() else {
+                return Ok(ColumnarValue::Array(size));
+            };
+            let size = size.as_primitive::<Int32Type>();
+            let nulls = NullBuffer::union(size.nulls(), Some(&input_nulls));
+            ColumnarValue::Array(Arc::new(Int32Array::new(size.values().clone(), nulls)))
+        }
+        (_, size) => size,
+    })
 }

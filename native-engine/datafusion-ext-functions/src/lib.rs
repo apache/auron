@@ -169,6 +169,7 @@ pub fn create_auron_ext_udf(
         "Spark_Sha256" => Some(adapted(Sha2BitsUdf::new(256, ret))),
         "Spark_Sha384" => Some(adapted(Sha2BitsUdf::new(384, ret))),
         "Spark_Sha512" => Some(adapted(Sha2BitsUdf::new(512, ret))),
+        "Spark_Size" => Some(adapted(SizeUdf::new(spark_fn::collection::size()))),
         // session timezone arrives as a trailing literal argument
         "Spark_Hour" => Some(adapted(TzExtractUdf::new(
             spark_fn::datetime::hour(),

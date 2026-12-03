@@ -20,6 +20,7 @@ use arrow::{
     array::{
         Array, ArrayRef, AsArray, Int32Array, Int64Array, ListArray, NullArray, StringArray,
         StructArray,
+        builder::{Int32Builder, MapBuilder, StringBuilder},
     },
     datatypes::{DataType, Field, Int32Type, TimeUnit},
 };
@@ -329,4 +330,149 @@ fn make_array_coerces_struct_fields_by_position() -> Result<()> {
         &Int32Array::from(vec![Some(1), None, Some(2), None]) as &dyn Array
     );
     Ok(())
+}
+
+fn spark_size(input: ColumnarValue, legacy: bool, rows: usize) -> Result<ColumnarValue> {
+    invoke(
+        "Spark_Size",
+        vec![
+            input,
+            ColumnarValue::Scalar(ScalarValue::Boolean(Some(legacy))),
+        ],
+        DataType::Int32,
+        rows,
+    )
+}
+
+fn sizes(result: ColumnarValue, rows: usize) -> Result<Vec<Option<i32>>> {
+    let array = result.into_array(rows)?;
+    assert_eq!(array.data_type(), &DataType::Int32);
+    Ok(array.as_primitive::<Int32Type>().iter().collect())
+}
+
+fn size_test_lists() -> ListArray {
+    ListArray::from_iter_primitive::<Int32Type, _, _>(vec![
+        Some(vec![Some(1), Some(2), Some(3)]),
+        Some(vec![]),
+        None,
+        Some(vec![None, Some(5)]),
+    ])
+}
+
+#[test]
+fn size_counts_lists_in_both_null_modes() -> Result<()> {
+    let lists: ArrayRef = Arc::new(size_test_lists());
+    assert_eq!(
+        sizes(spark_size(ColumnarValue::Array(lists.clone()), true, 4)?, 4)?,
+        vec![Some(3), Some(0), Some(-1), Some(2)]
+    );
+    assert_eq!(
+        sizes(spark_size(ColumnarValue::Array(lists), false, 4)?, 4)?,
+        vec![Some(3), Some(0), None, Some(2)]
+    );
+    Ok(())
+}
+
+#[test]
+fn size_counts_map_entries_in_both_null_modes() -> Result<()> {
+    let mut builder = MapBuilder::new(None, StringBuilder::new(), Int32Builder::new());
+    builder.keys().append_value("a");
+    builder.values().append_value(1);
+    builder.keys().append_value("b");
+    builder.values().append_null();
+    builder.append(true)?;
+    builder.append(true)?;
+    builder.append(false)?;
+    let maps: ArrayRef = Arc::new(builder.finish());
+    assert_eq!(
+        sizes(spark_size(ColumnarValue::Array(maps.clone()), true, 3)?, 3)?,
+        vec![Some(2), Some(0), Some(-1)]
+    );
+    assert_eq!(
+        sizes(spark_size(ColumnarValue::Array(maps), false, 3)?, 3)?,
+        vec![Some(2), Some(0), None]
+    );
+    Ok(())
+}
+
+#[test]
+fn size_respects_sliced_input() -> Result<()> {
+    let sliced: ArrayRef = Arc::new(size_test_lists().slice(2, 2));
+    assert_eq!(
+        sizes(
+            spark_size(ColumnarValue::Array(sliced.clone()), true, 2)?,
+            2
+        )?,
+        vec![Some(-1), Some(2)]
+    );
+    assert_eq!(
+        sizes(spark_size(ColumnarValue::Array(sliced), false, 2)?, 2)?,
+        vec![None, Some(2)]
+    );
+    Ok(())
+}
+
+#[test]
+fn size_of_null_array_and_empty_batch() -> Result<()> {
+    let nulls: ArrayRef = Arc::new(NullArray::new(2));
+    assert_eq!(
+        sizes(spark_size(ColumnarValue::Array(nulls.clone()), true, 2)?, 2)?,
+        vec![Some(-1), Some(-1)]
+    );
+    assert_eq!(
+        sizes(spark_size(ColumnarValue::Array(nulls), false, 2)?, 2)?,
+        vec![None, None]
+    );
+    let empty: ArrayRef = Arc::new(size_test_lists().slice(0, 0));
+    for legacy in [true, false] {
+        assert!(
+            sizes(
+                spark_size(ColumnarValue::Array(empty.clone()), legacy, 0)?,
+                0
+            )?
+            .is_empty()
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn size_of_scalars_in_both_null_modes() -> Result<()> {
+    let list_type = DataType::new_list(DataType::Int32, true);
+    let null_list = ScalarValue::try_from(&list_type)?;
+    let two = ScalarValue::List(Arc::new(ListArray::from_iter_primitive::<Int32Type, _, _>(
+        vec![Some(vec![Some(1), None])],
+    )));
+    for (input, legacy, expected) in [
+        (null_list.clone(), true, Some(-1)),
+        (null_list, false, None),
+        (ScalarValue::Null, false, None),
+        (two.clone(), true, Some(2)),
+        (two, false, Some(2)),
+    ] {
+        let result = spark_size(ColumnarValue::Scalar(input), legacy, 1)?;
+        assert!(matches!(result, ColumnarValue::Scalar(_)));
+        assert_eq!(sizes(result, 1)?, vec![expected]);
+    }
+    Ok(())
+}
+
+#[test]
+fn size_rejects_invalid_legacy_flag() {
+    let lists = ColumnarValue::Array(Arc::new(size_test_lists()) as ArrayRef);
+    let flags = Arc::new(arrow::array::BooleanArray::from(vec![true; 4])) as ArrayRef;
+    for args in [
+        vec![lists.clone()],
+        vec![
+            lists.clone(),
+            ColumnarValue::Scalar(ScalarValue::Boolean(None)),
+        ],
+        vec![
+            lists.clone(),
+            ColumnarValue::Scalar(ScalarValue::Int32(Some(1))),
+        ],
+        vec![lists.clone(), ColumnarValue::Array(flags)],
+    ] {
+        assert!(invoke("Spark_Size", args, DataType::Int32, 4).is_err());
+    }
 }
