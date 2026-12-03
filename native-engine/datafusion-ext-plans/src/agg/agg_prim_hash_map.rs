@@ -258,8 +258,10 @@ impl AggHashMap for AggPrimHashMap {
         match array.data_type() {
             DataType::Int8 => upsert_prim!(Int8),
             DataType::Int16 => upsert_prim!(Int16),
-            DataType::Int32 | DataType::Date32 => upsert_prim!(Int32),
-            DataType::Int64 | DataType::Date64 => upsert_prim!(Int64),
+            DataType::Int32 => upsert_prim!(Int32),
+            DataType::Date32 => upsert_prim!(Date32),
+            DataType::Int64 => upsert_prim!(Int64),
+            DataType::Date64 => upsert_prim!(Date64),
             DataType::UInt8 => upsert_prim!(UInt8),
             DataType::UInt16 => upsert_prim!(UInt16),
             DataType::UInt32 => upsert_prim!(UInt32),
@@ -431,6 +433,39 @@ mod tests {
             keys,
             vec![Some(i64::MIN), None, Some(0), Some(i64::MAX), Some(7)]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn test_date_keys_and_slices_roundtrip() -> Result<(), String> {
+        for data_type in [DataType::Date32, DataType::Date64] {
+            let values = vec![Some(-1), None, Some(0), Some(-1), Some(1), None];
+            let array = keys_to_array(&values, &data_type);
+            let mut map = AggPrimHashMap::default();
+            let ids = map.upsert_records(AggKeys::Prim(array.as_ref()));
+            assert_eq!(ids, vec![0, 1, 2, 0, 3, 1]);
+            assert_eq!(map.len(), 4);
+
+            let sliced = array.slice(1, 4);
+            assert_eq!(
+                map.upsert_records(AggKeys::Prim(sliced.as_ref())),
+                vec![1, 2, 0, 3]
+            );
+
+            let AggKeySet::Prim(keys) = map.take_keys() else {
+                return Err("expected primitive keys".to_owned());
+            };
+            assert_eq!(keys, vec![Some(-1), None, Some(0), Some(1)]);
+            let actual = keys_to_array(&keys, &data_type);
+            let expected = arrow::compute::take(
+                array.as_ref(),
+                &arrow::array::UInt32Array::from(vec![0, 1, 2, 4]),
+                None,
+            )
+            .expect("valid date key indices");
+            assert_eq!(actual.data_type(), &data_type);
+            assert_eq!(actual.to_data(), expected.to_data());
+        }
         Ok(())
     }
 
