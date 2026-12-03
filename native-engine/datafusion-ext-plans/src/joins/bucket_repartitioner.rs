@@ -155,10 +155,20 @@ impl BucketRepartitioner {
                 move |sender| async move {
                     if !data.is_empty() {
                         let mut iter = data.into_sorted_batches()?;
-                        while let Some((_group, spanned)) = iter.next_partitions_chunk() {
-                            // batches may span multiple buckets - safe,
-                            // consumers split by the ~BUCKET column
-                            sender.send(spanned.batch).await;
+                        while let Some((_group, runs)) = iter.next_partitions_chunk() {
+                            // runs carry one bucket each - consumers split by
+                            // the ~BUCKET column
+                            for run in runs {
+                                for piece in run.pieces {
+                                    let batch = RecordBatch::try_new_with_options(
+                                        schema.clone(),
+                                        piece.cols,
+                                        &RecordBatchOptions::new()
+                                            .with_row_count(Some(piece.num_rows)),
+                                    )?;
+                                    sender.send(batch).await;
+                                }
+                            }
                         }
                     }
                     Ok::<(), DataFusionError>(())

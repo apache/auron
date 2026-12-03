@@ -26,7 +26,7 @@ use datafusion_ext_commons::{
         selection::{BatchInterleaver, create_batch_interleaver},
     },
     df_execution_err,
-    io::ipc_compression::IpcCompressionWriter,
+    io::{WriteBatchRequest, ipc_compression::IpcCompressionWriter},
     suggested_batch_mem_size,
 };
 use jni::objects::GlobalRef;
@@ -165,13 +165,13 @@ impl BufferedData {
         let mut iter = self.into_sorted_batches()?;
         let mut cur_partition = None;
 
-        while let Some((_group, spanned)) = iter.next_partitions_chunk() {
+        while let Some((_group, runs)) = iter.next_partitions_chunk() {
             if !is_task_running() {
                 df_execution_err!("task completed/killed")?;
             }
 
-            for span in &spanned.spans {
-                if cur_partition != Some(span.partition_id) {
+            for run in runs {
+                if cur_partition != Some(run.partition_id) {
                     // finish the previous partition's compression block so
                     // that each partition's byte range can be decompressed
                     // independently, then record this partition's start
@@ -182,19 +182,12 @@ impl BufferedData {
                             writer.finish_current_buf()
                         })?;
                     }
-                    offsets.resize(span.partition_id + 1, writer.inner().count());
-                    cur_partition = Some(span.partition_id);
+                    offsets.resize(run.partition_id + 1, writer.inner().count());
+                    cur_partition = Some(run.partition_id);
                 }
-                if span.rows.start == 0 && span.rows.end == spanned.batch.num_rows() {
-                    serialize_time.with_timer_excluding(&output_io_time, || {
-                        writer.write_batch(spanned.batch.num_rows(), spanned.batch.columns())
-                    })?;
-                } else {
-                    let slice = spanned.batch.slice(span.rows.start, span.rows.len());
-                    serialize_time.with_timer_excluding(&output_io_time, || {
-                        writer.write_batch(slice.num_rows(), slice.columns())
-                    })?;
-                }
+                serialize_time.with_timer_excluding(&output_io_time, || {
+                    writer.write_batches_coalesced(&run.pieces)
+                })?;
             }
         }
         if cur_partition.is_some() {
@@ -233,13 +226,13 @@ impl BufferedData {
         let mut total_pushed: u64 = 0;
         let mut cur_partition = None;
 
-        while let Some((_group, spanned)) = iter.next_partitions_chunk() {
+        while let Some((_group, runs)) = iter.next_partitions_chunk() {
             if !is_task_running() {
                 df_execution_err!("task completed/killed")?;
             }
 
-            for span in &spanned.spans {
-                if cur_partition != Some(span.partition_id) {
+            for run in runs {
+                if cur_partition != Some(run.partition_id) {
                     // finish the previous partition's compression block
                     // before retargeting the writer to this partition
                     // (set_output requires an empty block)
@@ -251,20 +244,13 @@ impl BufferedData {
                     }
                     writer.set_output(output_io_time.wrap_writer(RssWriter::new(
                         rss_partition_writer.clone(),
-                        span.partition_id,
+                        run.partition_id,
                     )));
-                    cur_partition = Some(span.partition_id);
+                    cur_partition = Some(run.partition_id);
                 }
-                if span.rows.start == 0 && span.rows.end == spanned.batch.num_rows() {
-                    serialize_time.with_timer_excluding(&output_io_time, || {
-                        writer.write_batch(spanned.batch.num_rows(), spanned.batch.columns())
-                    })?;
-                } else {
-                    let slice = spanned.batch.slice(span.rows.start, span.rows.len());
-                    serialize_time.with_timer_excluding(&output_io_time, || {
-                        writer.write_batch(slice.num_rows(), slice.columns())
-                    })?;
-                }
+                serialize_time.with_timer_excluding(&output_io_time, || {
+                    writer.write_batches_coalesced(&run.pieces)
+                })?;
             }
         }
         if cur_partition.is_some() {
@@ -307,20 +293,15 @@ impl BufferedData {
     }
 }
 
-/// One partition's row range inside a [`SpannedBatch`].
-pub struct PartitionSpan {
+/// One partition's rows within a partitions group (or one split of an
+/// oversized partition chunk), as source-batch slices to be serialized into
+/// one logical batch by [`IpcCompressionWriter::write_batches_coalesced`]
+/// without gathering them first. Runs of one group have non-decreasing
+/// partition ids and share one compression block per partition.
+pub struct PartitionRun {
     pub partition_id: usize,
-    /// row range `[start, end)` inside the batch
-    pub rows: Range<usize>,
-}
-
-/// An output batch that may span multiple partitions. `spans` contiguously
-/// covers all rows of `batch` in row order, with non-decreasing partition ids;
-/// rows of the same partition are contiguous inside the batch. Writers slice
-/// per-partition data out of `batch` using `spans`.
-pub struct SpannedBatch {
-    pub batch: RecordBatch,
-    pub spans: Vec<PartitionSpan>,
+    /// source slices in row order (views into the sorted batches)
+    pub pieces: Vec<WriteBatchRequest>,
 }
 
 /// A group of partitions returned by
@@ -336,7 +317,8 @@ pub struct PartitionsGroup {
 type MergeItem = (usize, usize, Range<u32>);
 
 pub(crate) struct PartitionedBatchesIterator<'a> {
-    batch_interleaver: BatchInterleaver,
+    /// sorted source batches that runs' pieces slice into
+    sorted_batches: Vec<RecordBatch>,
     merge_iter: OffsettedMergeIterator<'a, u32, usize>,
     /// estimated bytes per row of each sorted batch, used to measure merged
     /// data volume when forming partitions groups
@@ -362,7 +344,7 @@ impl<'a> PartitionedBatchesIterator<'a> {
             .map(|batch| ((batch.get_batch_mem_size() / batch.num_rows().max(1)) as u64).max(1))
             .collect();
         Ok(Self {
-            batch_interleaver: create_batch_interleaver(&batches, true)?,
+            sorted_batches: batches,
             merge_iter: OffsettedMergeIterator::new(
                 num_partitions,
                 batch_offsets
@@ -377,10 +359,11 @@ impl<'a> PartitionedBatchesIterator<'a> {
         })
     }
 
-    /// Returns the next group of partitions merged into one [`SpannedBatch`].
-    /// The batch may span multiple partitions; `SpannedBatch::spans` marks the
-    /// partition range of its rows so writers can slice per-partition data out
-    /// of it using `batch.slice`.
+    /// Returns the next group of partitions merged into one [`PartitionRun`]
+    /// per partition (or per split of an oversized partition chunk). Runs
+    /// carry the source-batch slices of their rows, so writers can serialize
+    /// each partition straight from the sorted batches via
+    /// [`IpcCompressionWriter::write_batches_coalesced`] - no gathering.
     ///
     /// Partitions are merged one by one through
     /// [`OffsettedMergeIterator::next_partition_chunk`], checking the group's
@@ -395,7 +378,7 @@ impl<'a> PartitionedBatchesIterator<'a> {
     ///   this group, finish the group first, then split the oversized chunk
     ///   into `chunk_mem / group_target_mem` independent groups, served by
     ///   subsequent calls.
-    pub fn next_partitions_chunk(&mut self) -> Option<(PartitionsGroup, SpannedBatch)> {
+    pub fn next_partitions_chunk(&mut self) -> Option<(PartitionsGroup, Vec<PartitionRun>)> {
         // serve groups split out of an earlier oversized partition chunk
         // before resuming partition merging
         let (partition_range, items) = match self.pending_groups.pop_front() {
@@ -408,32 +391,29 @@ impl<'a> PartitionedBatchesIterator<'a> {
             },
         };
 
-        // one group = one batch: interleave all merged rows at once. spans
-        // mark each partition's row range so writers can slice per-partition
-        // data out of the batch
-        let mut indices = vec![];
-        let mut spans = vec![];
+        // one group = one logical batch per partition run: consecutive items
+        // of the same partition become one write_batches_coalesced call
+        let mut runs: Vec<PartitionRun> = vec![];
         for (part_id, batch_idx, range) in items {
-            let span_start = indices.len();
-            indices.extend(range.map(|offset| (batch_idx, offset as usize)));
-            match spans.last_mut() {
-                Some(PartitionSpan { partition_id, rows }) if *partition_id == part_id => {
-                    rows.end = indices.len()
-                }
-                _ => spans.push(PartitionSpan {
+            let piece = WriteBatchRequest {
+                num_rows: range.len(),
+                cols: self.sorted_batches[batch_idx]
+                    .slice(range.start as usize, range.len())
+                    .columns()
+                    .to_vec(),
+            };
+            match runs.last_mut() {
+                Some(run) if run.partition_id == part_id => run.pieces.push(piece),
+                _ => runs.push(PartitionRun {
                     partition_id: part_id,
-                    rows: span_start..indices.len(),
+                    pieces: vec![piece],
                 }),
             }
         }
-        if indices.is_empty() {
+        if runs.is_empty() {
             return None;
         }
-        let batch = (self.batch_interleaver)(&indices).expect("error interleaving batches");
-        Some((
-            PartitionsGroup { partition_range },
-            SpannedBatch { batch, spans },
-        ))
+        Some((PartitionsGroup { partition_range }, runs))
     }
 
     /// Merges whole partitions (one [`OffsettedMergeIterator::next_partition_chunk`]
@@ -829,22 +809,19 @@ mod test {
         );
         let mut iter = drained.into_sorted_batches()?;
         let mut counts = vec![0; 3];
-        while let Some((group, spanned)) = iter.next_partitions_chunk() {
-            // spans must contiguously cover the batch in non-decreasing
-            // partition order, inside the group's partition range
-            let mut rows = 0;
+        while let Some((group, runs)) = iter.next_partitions_chunk() {
+            // runs must be in non-decreasing partition order, inside the
+            // group's partition range
             let mut last_part = 0;
-            for (i, span) in spanned.spans.iter().enumerate() {
+            for (i, run) in runs.iter().enumerate() {
                 if i > 0 {
-                    assert!(span.partition_id >= last_part);
+                    assert!(run.partition_id >= last_part);
                 }
-                last_part = span.partition_id;
-                assert_eq!(span.rows.start, rows);
-                rows = span.rows.end;
-                assert!(group.partition_range.contains(&span.partition_id));
-                counts[span.partition_id] += span.rows.len();
+                last_part = run.partition_id;
+                assert!(group.partition_range.contains(&run.partition_id));
+                counts[run.partition_id] +=
+                    run.pieces.iter().map(|piece| piece.num_rows).sum::<usize>();
             }
-            assert_eq!(rows, spanned.batch.num_rows());
         }
         // equal keys hash into the same partition: two rows per key group
         assert_eq!(counts.iter().sum::<usize>(), 4);
@@ -875,40 +852,35 @@ mod test {
         let mut groups = vec![];
         let mut counts = vec![0; num_partitions];
         let mut num_batches = 0;
-        let mut num_spanning_batches = 0;
-        while let Some((group, spanned)) = iter.next_partitions_chunk() {
+        let mut num_multi_partition_groups = 0;
+        while let Some((group, runs)) = iter.next_partitions_chunk() {
             groups.push(group.partition_range.clone());
             num_batches += 1;
-            if spanned.spans.len() > 1 {
-                num_spanning_batches += 1;
+            if runs.len() > 1 {
+                num_multi_partition_groups += 1;
             }
-            let mut rows = 0;
-            for span in &spanned.spans {
-                assert_eq!(span.rows.start, rows);
-                rows = span.rows.end;
-                assert!(group.partition_range.contains(&span.partition_id));
-                counts[span.partition_id] += span.rows.len();
+            for run in &runs {
+                assert!(group.partition_range.contains(&run.partition_id));
+                for piece in &run.pieces {
+                    counts[run.partition_id] += piece.num_rows;
 
-                // rows of a span all belong to its partition (column "a"
-                // holds the partition id)
-                let a = spanned
-                    .batch
-                    .column(0)
-                    .as_primitive::<arrow::datatypes::Int32Type>();
-                for row in span.rows.clone() {
-                    assert_eq!(a.value(row), span.partition_id as i32);
+                    // rows of a piece all belong to its partition (column
+                    // "a" holds the partition id)
+                    let a = piece.cols[0].as_primitive::<arrow::datatypes::Int32Type>();
+                    for row in 0..piece.num_rows {
+                        assert_eq!(a.value(row), run.partition_id as i32);
+                    }
                 }
             }
-            assert_eq!(rows, spanned.batch.num_rows());
         }
 
         // groups are ascending, non-overlapping and cover every non-empty
         // partition; each holds ~3 rows of data (last one may be less), and
-        // one group is emitted as one batch
+        // one group is emitted as one logical batch per partition run
         assert_eq!(groups, vec![0..3, 3..6, 6..7]);
         assert_eq!(counts, vec![2, 0, 2, 2, 0, 2, 4]);
         assert_eq!(num_batches, 3);
-        assert!(num_spanning_batches >= 1);
+        assert!(num_multi_partition_groups >= 1);
         Ok(())
     }
 
@@ -938,20 +910,21 @@ mod test {
         let mut groups = vec![];
         let mut group_rows = vec![];
         let mut counts = vec![0; num_partitions];
-        while let Some((group, spanned)) = iter.next_partitions_chunk() {
+        while let Some((group, runs)) = iter.next_partitions_chunk() {
             groups.push(group.partition_range.clone());
-            for span in &spanned.spans {
-                assert!(group.partition_range.contains(&span.partition_id));
-                counts[span.partition_id] += span.rows.len();
-                let a = spanned
-                    .batch
-                    .column(0)
-                    .as_primitive::<arrow::datatypes::Int32Type>();
-                for row in span.rows.clone() {
-                    assert_eq!(a.value(row), span.partition_id as i32);
+            let mut rows = 0;
+            for run in &runs {
+                assert!(group.partition_range.contains(&run.partition_id));
+                for piece in &run.pieces {
+                    counts[run.partition_id] += piece.num_rows;
+                    rows += piece.num_rows;
+                    let a = piece.cols[0].as_primitive::<arrow::datatypes::Int32Type>();
+                    for row in 0..piece.num_rows {
+                        assert_eq!(a.value(row), run.partition_id as i32);
+                    }
                 }
             }
-            group_rows.push(spanned.batch.num_rows());
+            group_rows.push(rows);
         }
 
         // group 1 = p0 only (the oversized p1 chunk is kept out), then the
@@ -984,10 +957,11 @@ mod test {
 
         let mut groups = vec![];
         let mut counts = vec![0; num_partitions];
-        while let Some((group, spanned)) = iter.next_partitions_chunk() {
+        while let Some((group, runs)) = iter.next_partitions_chunk() {
             groups.push(group.partition_range.clone());
-            for span in &spanned.spans {
-                counts[span.partition_id] += span.rows.len();
+            for run in &runs {
+                counts[run.partition_id] +=
+                    run.pieces.iter().map(|piece| piece.num_rows).sum::<usize>();
             }
         }
 
