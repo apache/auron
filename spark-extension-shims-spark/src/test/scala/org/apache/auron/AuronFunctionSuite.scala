@@ -481,6 +481,47 @@ class AuronFunctionSuite extends AuronQueryTest with BaseAuronSQLSuite {
     }
   }
 
+  test("size and cardinality functions") {
+    withTable("t1") {
+      sql("create table t1(id int, arr array<int>, m map<string, int>) using parquet")
+      sql("""insert into t1 values
+          |  (1, array(1, 2, 3), map('a', 1, 'b', null)),
+          |  (2, array(), cast(map() as map<string, int>)),
+          |  (3, null, null),
+          |  (4, array(null, 5), map('c', 3))
+          |""".stripMargin)
+      for (ansi <- Seq("false", "true"); legacy <- Seq("true", "false")) {
+        withSQLConf("spark.sql.ansi.enabled" -> ansi, "spark.sql.legacy.sizeOfNull" -> legacy) {
+          checkSparkAnswerAndOperator(
+            "select id, size(arr), size(m), cardinality(arr), cardinality(m) from t1")
+          checkSparkAnswerAndOperator("select id from t1 where size(arr) = -1")
+          checkSparkAnswerAndOperator("select id from t1 where size(arr) is null")
+          checkSparkAnswerAndOperator("select id from t1 where size(m) is null")
+
+          val df = sql("select size(arr) from t1")
+          val project = collectFirst(df.queryExecution.executedPlan) {
+            case p: NativeProjectBase => p
+          }.get
+          val expression = project.expressions.collectFirst { case a: Alias => a.child }.get
+          val nativeExpr = NativeConverters.convertExpr(expression)
+          assert(nativeExpr.hasScalarFunction)
+          assert(nativeExpr.getScalarFunction.getName == "Spark_Size")
+        }
+      }
+
+      withSQLConf("spark.sql.ansi.enabled" -> "false", "spark.sql.legacy.sizeOfNull" -> "true") {
+        checkAnswer(
+          sql("select id, size(arr) from t1"),
+          Seq(Row(1, 3), Row(2, 0), Row(3, -1), Row(4, 2)))
+        if (SparkVersionUtil.SPARK_RUNTIME_VERSION >= "3.3") {
+          val query = "select id, size(arr), array_size(arr) from t1"
+          checkSparkAnswerAndOperator(query)
+          checkAnswer(sql(query), Seq(Row(1, 3, 3), Row(2, 0, 0), Row(3, -1, null), Row(4, 2, 2)))
+        }
+      }
+    }
+  }
+
   test("arrays_overlap function") {
     withTable("t1") {
       sql("create table t1(id int, a1 array<int>, a2 array<int>) using parquet")
