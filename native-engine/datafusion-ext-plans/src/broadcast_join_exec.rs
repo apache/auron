@@ -94,6 +94,8 @@ use crate::{
     sort_exec::create_default_ascending_sort_exec,
 };
 
+pub use crate::joins::bnlj::{BuildMatchedMode, pack_build_matched};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BuildInput {
     Local,
@@ -115,6 +117,8 @@ pub struct BroadcastJoinExec {
     join_filter: Option<JoinFilter>,
     // preserve probe-side row order even when falling back to a hybrid join
     required_reserved_order: bool,
+    // shares build-side match state across tasks for keyless joins
+    build_matched_mode: BuildMatchedMode,
     metrics: ExecutionPlanMetricsSet,
     props: OnceCell<Arc<PlanProperties>>,
 }
@@ -148,6 +152,7 @@ impl BroadcastJoinExec {
             is_null_aware_anti_join,
             join_filter,
             required_reserved_order: false,
+            build_matched_mode: BuildMatchedMode::None,
             metrics: ExecutionPlanMetricsSet::new(),
             props: OnceCell::new(),
         })
@@ -172,6 +177,33 @@ impl BroadcastJoinExec {
     pub fn with_required_reserved_order(mut self, required_reserved_order: bool) -> Self {
         self.required_reserved_order = required_reserved_order;
         self
+    }
+
+    /// Export or import the build-side match bitmap of a keyless join, see
+    /// [`BuildMatchedMode`]. In export mode the output schema must be a single
+    /// binary column, and the join runs as a semi join on the build side,
+    /// whatever its original type, since only the matches are needed.
+    pub fn with_build_matched_mode(mut self, mode: BuildMatchedMode) -> Result<Self> {
+        if mode != BuildMatchedMode::None && !self.on.is_empty() {
+            return df_execution_err!("build matched bitmaps require a keyless join");
+        }
+        if mode == BuildMatchedMode::Export
+            && (self.schema.fields().len() != 1
+                || self.schema.field(0).data_type() != &DataType::Binary)
+        {
+            return df_execution_err!(
+                "exporting build matches requires a single binary output column"
+            );
+        }
+        if mode == BuildMatchedMode::Export {
+            self.join_type = match self.broadcast_side {
+                JoinSide::Left => LeftSemi,
+                JoinSide::Right => RightSemi,
+                JoinSide::None => unreachable!(),
+            };
+        }
+        self.build_matched_mode = mode;
+        Ok(self)
     }
 
     pub fn on(&self) -> &JoinOn {
@@ -276,12 +308,22 @@ impl BroadcastJoinExec {
         context: Arc<TaskContext>,
         projection: Option<Vec<usize>>,
     ) -> Result<SendableLazyBatchStream> {
-        let projection = projection.unwrap_or_else(|| (0..self.schema.fields().len()).collect());
+        let exporting = self.build_matched_mode == BuildMatchedMode::Export;
+        let projection = if exporting {
+            // only the bitmap is emitted, no join columns
+            vec![]
+        } else {
+            projection.unwrap_or_else(|| (0..self.schema.fields().len()).collect())
+        };
         let mut join_params = self.create_join_params(&projection)?;
         let exec_ctx = ExecutionContext::new(
             context,
             partition,
-            join_params.projection.schema.clone(),
+            if exporting {
+                self.schema.clone()
+            } else {
+                join_params.projection.schema.clone()
+            },
             &self.metrics,
         );
         if let Some(filter) = &self.join_filter {
@@ -303,6 +345,7 @@ impl BroadcastJoinExec {
         let build_input = self.build_input;
         let cached_build_id = self.cached_build_id.clone();
         let required_reserved_order = self.required_reserved_order;
+        let build_matched_mode = self.build_matched_mode.clone();
 
         let exec_ctx_cloned = exec_ctx.clone();
         let output_stream = exec_ctx_cloned.clone().output_lazy_with_sender(
@@ -321,6 +364,7 @@ impl BroadcastJoinExec {
                     cached_build_id,
                     build_input,
                     required_reserved_order,
+                    build_matched_mode,
                     exec_ctx_cloned,
                     sender,
                 )
@@ -393,6 +437,7 @@ impl ExecutionPlan for BroadcastJoinExec {
             self.join_filter.clone(),
         )?;
         plan.build_input = self.build_input;
+        plan.build_matched_mode = self.build_matched_mode.clone();
         Ok(Arc::new(plan.with_required_reserved_order(
             self.required_reserved_order,
         )))
@@ -431,15 +476,17 @@ fn create_joiner(
     join_params: JoinParams,
     map: Arc<JoinHashMap>,
     sender: Arc<WrappedLazyBatchSender>,
+    build_matched_mode: BuildMatchedMode,
 ) -> Result<Pin<Box<dyn Joiner + Send>>> {
     if join_params.left_keys.is_empty() {
         let rows = Arc::new(map.materialized_build_rows()?);
-        return Ok(Box::pin(BnljJoiner::new(
-            broadcast_side,
-            join_params,
-            rows,
-            sender,
-        )));
+        return Ok(Box::pin(
+            BnljJoiner::new(broadcast_side, join_params, rows, sender)
+                .with_build_matched_mode(build_matched_mode)?,
+        ));
+    }
+    if build_matched_mode != BuildMatchedMode::None {
+        return df_execution_err!("build matched bitmaps require a keyless join");
     }
     Ok(match broadcast_side {
         JoinSide::Left => match join_params.join_type {
@@ -768,7 +815,13 @@ async fn run_hybrid_join(
         if join_params.is_null_aware_anti_join && map.has_null_keys() {
             return Ok(());
         }
-        let mut joiner = create_joiner(broadcast_side, join_params.clone(), map, sender.clone())?;
+        let mut joiner = create_joiner(
+            broadcast_side,
+            join_params.clone(),
+            map,
+            sender.clone(),
+            BuildMatchedMode::None,
+        )?;
 
         // probe data left over from the previous group, if it belongs here
         if let Some(pending) = pending_probe.take() {
@@ -830,7 +883,13 @@ async fn run_hybrid_join(
     // still be visited once, to preserve outer/anti/existence semantics.
     if pending_probe.is_some() || !probe_exhausted {
         let empty_map = Arc::new(JoinHashMap::create_empty(hash_map_schema, &map_keys)?);
-        let mut joiner = create_joiner(broadcast_side, join_params, empty_map, sender)?;
+        let mut joiner = create_joiner(
+            broadcast_side,
+            join_params,
+            empty_map,
+            sender,
+            BuildMatchedMode::None,
+        )?;
 
         if let Some(pending) = pending_probe.take() {
             joiner
@@ -975,6 +1034,7 @@ async fn execute_join(
     cached_build_id: Option<String>,
     build_input: BuildInput,
     required_reserved_order: bool,
+    build_matched_mode: BuildMatchedMode,
     exec_ctx: Arc<ExecutionContext>,
     sender: Arc<WrappedLazyBatchSender>,
 ) -> Result<()> {
@@ -992,7 +1052,8 @@ async fn execute_join(
     if build_input == BuildInput::BroadcastRows {
         let rows =
             collect_broadcast_rows(cached_build_id.as_deref(), &exec_ctx, &built_plan).await?;
-        let joiner = BnljJoiner::new(broadcast_side, join_params, rows, sender);
+        let joiner = BnljJoiner::new(broadcast_side, join_params, rows, sender)
+            .with_build_matched_mode(build_matched_mode)?;
         return probe_build(
             probed_plan,
             Box::pin(joiner),
@@ -1032,7 +1093,8 @@ async fn execute_join(
 
     match built_collected {
         CollectJoinHashMapResult::Map(map) => {
-            let joiner = create_joiner(broadcast_side, join_params, map, sender)?;
+            let joiner =
+                create_joiner(broadcast_side, join_params, map, sender, build_matched_mode)?;
             probe_build(
                 probed_plan,
                 joiner,

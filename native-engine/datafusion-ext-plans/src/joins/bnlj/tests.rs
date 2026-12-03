@@ -653,3 +653,240 @@ async fn conditional_join_preserves_matches_and_order_across_chunks() -> Result<
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn build_matched_bitmaps_combine_matches_from_all_probe_partitions() -> Result<()> {
+    use arrow::{array::AsArray, util::display::array_value_to_string};
+    use datafusion::{logical_expr::Operator, physical_expr::expressions::BinaryExpr};
+
+    use crate::{broadcast_join_exec::BuildMatchedMode, joins::ColumnIndex};
+
+    let int_batch = |name, values: Vec<i32>| {
+        RecordBatch::try_from_iter([(name, Arc::new(Int32Array::from(values)) as ArrayRef)])
+    };
+    let build = int_batch("l", vec![1, 2, 3, 4, 5])?;
+    // Build row 2 matches in both partitions, rows 1 and 4 in only one of them.
+    let probes = [
+        int_batch("r", vec![1, 2])?,
+        int_batch("r", vec![2, 4])?,
+        int_batch("r", vec![])?,
+    ];
+    let empty_probe = int_batch("r", vec![])?;
+
+    // `build` is always the broadcast side; `build_left` says where it sits.
+    let join = |build_left: bool,
+                probe: &RecordBatch,
+                kind: JoinType,
+                schema: Option<Arc<Schema>>,
+                mode: BuildMatchedMode|
+     -> Result<BroadcastJoinExec> {
+        let (left, right) = if build_left {
+            (&build, probe)
+        } else {
+            (probe, &build)
+        };
+        let input = |batch: &RecordBatch| -> Result<Arc<dyn ExecutionPlan>> {
+            Ok(Arc::new(TestMemoryExec::try_new(
+                &[vec![batch.clone()]],
+                batch.schema(),
+                None,
+            )?))
+        };
+        let filter = CompactFilter {
+            expression: Arc::new(BinaryExpr::new(
+                Arc::new(Column::new("l", 0)),
+                Operator::Eq,
+                Arc::new(Column::new("r", 1)),
+            )),
+            column_indices: vec![
+                ColumnIndex {
+                    side: if build_left {
+                        JoinSide::Left
+                    } else {
+                        JoinSide::Right
+                    },
+                    index: 0,
+                },
+                ColumnIndex {
+                    side: if build_left {
+                        JoinSide::Right
+                    } else {
+                        JoinSide::Left
+                    },
+                    index: 0,
+                },
+            ],
+            schema: Arc::new(Schema::new(vec![
+                build.schema().field(0).clone(),
+                probe.schema().field(0).clone(),
+            ])),
+        };
+        let (left, right) = (input(left)?, input(right)?);
+        let schema = match schema {
+            Some(schema) => schema,
+            None => {
+                Arc::new(build_join_schema(&left.schema(), &right.schema(), &kind.try_into()?).0)
+            }
+        };
+        BroadcastJoinExec::try_new(
+            schema,
+            left,
+            right,
+            vec![],
+            kind,
+            if build_left {
+                JoinSide::Left
+            } else {
+                JoinSide::Right
+            },
+            true,
+            None,
+            false,
+            Some(filter),
+        )?
+        .with_broadcast_rows()?
+        .with_build_matched_mode(mode)
+    };
+    let run = |plan: BroadcastJoinExec| async move {
+        collect(plan.execute(0, SessionContext::new().task_ctx())?).await
+    };
+    let rows = |batches: Vec<RecordBatch>| -> Result<Vec<String>> {
+        let mut rows = vec![];
+        for batch in batches {
+            for row in 0..batch.num_rows() {
+                let cols = batch
+                    .columns()
+                    .iter()
+                    .map(|col| {
+                        Ok(if col.is_null(row) {
+                            "_".to_string()
+                        } else {
+                            array_value_to_string(col, row)?
+                        })
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                rows.push(cols.join(","));
+            }
+        }
+        Ok(rows)
+    };
+    let bitmap_schema = Arc::new(Schema::new(vec![Field::new(
+        "build_matched",
+        DataType::Binary,
+        false,
+    )]));
+
+    for build_left in [true, false] {
+        let semi = if build_left {
+            JoinType::LeftSemi
+        } else {
+            JoinType::RightSemi
+        };
+        let mut global = vec![0u8];
+        let mut exported = vec![];
+        // Export ignores the join type: it always tracks build-side matches.
+        let export_kinds = [semi, JoinType::Full, semi];
+        for (probe, &kind) in probes.iter().zip(&export_kinds) {
+            let output = run(join(
+                build_left,
+                probe,
+                kind,
+                Some(bitmap_schema.clone()),
+                BuildMatchedMode::Export,
+            )?)
+            .await?;
+            assert_eq!(output.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
+            let bitmap = output[0].column(0).as_binary::<i32>().value(0).to_vec();
+            for (dst, src) in global.iter_mut().zip(&bitmap) {
+                *dst |= src;
+            }
+            exported.push(bitmap);
+        }
+        assert_eq!(exported, [vec![0b00011], vec![0b01010], vec![0b00000]]);
+        assert_eq!(global, [0b01011]);
+
+        let import = BuildMatchedMode::Import(Arc::new(global.clone()));
+        let (anti, outer) = if build_left {
+            (JoinType::LeftAnti, JoinType::Left)
+        } else {
+            (JoinType::RightAnti, JoinType::Right)
+        };
+        let mut cases = vec![
+            (semi, None, vec!["1", "2", "4"]),
+            (anti, None, vec!["3", "5"]),
+            (
+                outer,
+                None,
+                if build_left {
+                    vec!["3,_", "5,_"]
+                } else {
+                    vec!["_,3", "_,5"]
+                },
+            ),
+            (
+                JoinType::Full,
+                None,
+                if build_left {
+                    vec!["3,_", "5,_"]
+                } else {
+                    vec!["_,3", "_,5"]
+                },
+            ),
+        ];
+        if build_left {
+            cases.push((
+                JoinType::Existence,
+                Some(Arc::new(Schema::new(vec![
+                    build.schema().field(0).clone(),
+                    Field::new("exists", DataType::Boolean, false),
+                ]))),
+                vec!["1,true", "2,true", "3,false", "4,true", "5,false"],
+            ));
+        }
+        for (kind, schema, expected) in cases {
+            let output = run(join(
+                build_left,
+                &empty_probe,
+                kind,
+                schema,
+                import.clone(),
+            )?)
+            .await?;
+            assert_eq!(rows(output)?, expected, "{kind:?} build_left={build_left}");
+        }
+
+        // An empty bitmap (no probe partitions) means nothing matched.
+        let none = BuildMatchedMode::Import(Arc::new(vec![]));
+        let output = run(join(build_left, &empty_probe, anti, None, none)?).await?;
+        assert_eq!(rows(output)?, ["1", "2", "3", "4", "5"]);
+    }
+
+    Ok(())
+}
+
+#[test]
+fn build_matched_bitmaps_round_trip() -> Result<()> {
+    use bitvec::vec::BitVec;
+
+    use super::broadcast_nest_loop_join_exec::unpack_build_matched;
+    use crate::broadcast_join_exec::pack_build_matched;
+
+    for num_rows in [0usize, 1, 7, 8, 9, 64, 65] {
+        let bits: BitVec = (0..num_rows).map(|i| i % 3 == 0).collect();
+        let packed = pack_build_matched(&bits);
+        assert_eq!(packed.len(), num_rows.div_ceil(8));
+        if num_rows > 0 {
+            assert_eq!(packed[0] & 1, 1);
+        }
+        assert_eq!(unpack_build_matched(&packed, num_rows)?, bits);
+    }
+    // An empty bitmap means nothing matched.
+    assert_eq!(
+        unpack_build_matched(&[], 9)?,
+        BitVec::<usize>::repeat(false, 9)
+    );
+    // A bitmap for a different number of build rows is rejected.
+    assert!(unpack_build_matched(&[0, 0], 5).is_err());
+    assert!(unpack_build_matched(&[0], 9).is_err());
+    Ok(())
+}

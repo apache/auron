@@ -893,10 +893,13 @@ object AuronConverters extends Logging {
           "buildSide" -> buildSide,
           "requiredReservedOrder" -> requiredReservedOrder))
 
-      // Preserving broadcast-side rows requires global match tracking across probe partitions.
+      // Returning broadcast-side rows needs matches from every probe partition, which the
+      // native join collects in an extra pass (see NativeBroadcastJoinBase).
       require(
-        JoinBuildSides.supportsBroadcastJoin(joinType, buildSide),
-        s"native broadcast join does not support $joinType with $buildSide")
+        JoinBuildSides.supportsBroadcastJoin(joinType, buildSide) ||
+          SparkAuronConfiguration.ENABLE_BNLJ_BROADCAST_SIDE_OUTPUT.get(),
+        s"native broadcast join does not support $joinType with $buildSide: " +
+          "spark.auron.enable.bnlj.broadcastSideOutput=false")
       validateNativeJoinCondition(condition)
 
       // verify build side is native

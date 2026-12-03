@@ -17,8 +17,10 @@
 package org.apache.spark.sql.execution.joins.auron.plan
 
 import org.apache.spark.sql.auron.join.JoinBuildSides.{JoinBuildLeft, JoinBuildRight, JoinBuildSide}
+import org.apache.spark.sql.catalyst.expressions.Attribute
 import org.apache.spark.sql.catalyst.expressions.Expression
 import org.apache.spark.sql.catalyst.expressions.SortOrder
+import org.apache.spark.sql.catalyst.plans.FullOuter
 import org.apache.spark.sql.catalyst.plans.JoinType
 import org.apache.spark.sql.catalyst.plans.physical.Partitioning
 import org.apache.spark.sql.execution.SparkPlan
@@ -51,6 +53,13 @@ case class NativeBroadcastJoinExec(
       isNullAwareAntiJoin,
       requiredReservedOrder)
     with HashJoin {
+
+  // Spark's HashJoin rejects full outer joins, which keyless (nested loop) joins support.
+  override def output: Seq[Attribute] = joinType match {
+    case FullOuter =>
+      left.output.map(_.withNullability(true)) ++ right.output.map(_.withNullability(true))
+    case _ => super.output
+  }
 
   // Keyless joins cannot guarantee the original probe ordering. Hybrid join fallback no
   // longer breaks probe ordering when requiredReservedOrder is set, since the native

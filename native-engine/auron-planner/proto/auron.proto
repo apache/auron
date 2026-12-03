@@ -512,6 +512,18 @@ message BroadcastJoinExecNode {
   bool required_reserved_order = 10;
   // Identity broadcasts carry ordinary rows without the serialized hash-table column.
   bool broadcast_rows = 11;
+  // Keyless joins that return broadcast-side rows need matches from every probe
+  // partition. EXPORT emits this task's match bitmap as one binary row; IMPORT
+  // starts from build_matched (the ORed bitmaps) and emits the build-side rows.
+  BuildMatchedMode build_matched_mode = 12;
+  // Packed LSB-first, one bit per broadcast row. Only used with IMPORT.
+  bytes build_matched = 13;
+}
+
+enum BuildMatchedMode {
+  BUILD_MATCHED_NONE = 0;
+  BUILD_MATCHED_EXPORT = 1;
+  BUILD_MATCHED_IMPORT = 2;
 }
 
 message RenameColumnsExecNode {

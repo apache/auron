@@ -20,3 +20,4 @@ mod output;
 mod tests;
 
 pub(crate) use broadcast_nest_loop_join_exec::BnljJoiner;
+pub use broadcast_nest_loop_join_exec::{BuildMatchedMode, pack_build_matched};

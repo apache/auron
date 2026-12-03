@@ -442,6 +442,15 @@ public class SparkAuronConfiguration extends AuronConfiguration {
             .withDescription("Enable BroadcastNestedLoopJoinExec operation conversion to native Auron implementations.")
             .withDefaultValue(true);
 
+    public static final ConfigOption<Boolean> ENABLE_BNLJ_BROADCAST_SIDE_OUTPUT = new SQLConfOption<>(Boolean.class)
+            .withKey("auron.enable.bnlj.broadcastSideOutput")
+            .withCategory("Operator Supports")
+            .withDescription("Enable native BroadcastNestedLoopJoinExec for joins that return rows of the broadcast "
+                    + "side, such as a left anti join that broadcasts the left side. These joins run in two passes: "
+                    + "a job over the probe side first collects which broadcast rows matched. When disabled, they "
+                    + "fall back to Spark.")
+            .withDefaultValue(true);
+
     public static final ConfigOption<Boolean> ENABLE_LOCAL_LIMIT = new SQLConfOption<>(Boolean.class)
             .withKey("auron.enable.local.limit")
             .withCategory("Operator Supports")
