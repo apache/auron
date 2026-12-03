@@ -16,7 +16,8 @@
 //! Thin `ScalarUDF` adapters that reconcile Auron's ext-function calling
 //! convention with the `datafusion-spark` UDFs they delegate to.
 //!
-//! Adapters supply Spark's planned array types, SHA-2 width, and session timezone.
+//! Adapters supply Spark's planned array types, SHA-2 width, session timezone,
+//! and `size` null mode.
 
 use std::sync::Arc;
 
@@ -495,10 +496,16 @@ fn size_null_on_null(input: ColumnarValue, size: ColumnarValue) -> Result<Column
         }
         (ColumnarValue::Array(input), ColumnarValue::Array(size)) => {
             // NullArray has no physical null buffer, so use logical nulls.
-            let Some(input_nulls) = input.logical_nulls() else {
+            let Some(input_nulls) = input.logical_nulls().filter(|nulls| nulls.null_count() > 0)
+            else {
                 return Ok(ColumnarValue::Array(size));
             };
-            let size = size.as_primitive::<Int32Type>();
+            let Some(size) = size.as_primitive_opt::<Int32Type>() else {
+                return exec_err!(
+                    "Spark_Size: expected Int32 size result, got {}",
+                    size.data_type()
+                );
+            };
             let nulls = NullBuffer::union(size.nulls(), Some(&input_nulls));
             ColumnarValue::Array(Arc::new(Int32Array::new(size.values().clone(), nulls)))
         }
