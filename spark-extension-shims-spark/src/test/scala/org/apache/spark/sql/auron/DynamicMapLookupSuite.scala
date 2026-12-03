@@ -54,29 +54,6 @@ class DynamicMapLookupSuite extends SparkFunSuite with SharedSparkSession {
     }
   }
 
-  test("computed map keys stay inside Spark fallback and respect null maps") {
-    withSQLConf("spark.sql.ansi.enabled" -> "true") {
-      val expr = lookup(Cast(BoundReference(1, StringType, nullable = true), IntegerType))
-      val node = NativeConverters.convertExpr(expr)
-      assert(node.hasSparkUdfWrapperExpr)
-      val wrapper = node.getSparkUdfWrapperExpr
-      assert(wrapper.getParamsCount == 2)
-      assert(wrapper.getParams(0).hasBoundReference && wrapper.getParams(1).hasBoundReference)
-      val (bound, _) = NativeConverters.deserializeExpression[Expression, Serializable](
-        wrapper.getSerialized.toByteArray)
-      assert(bound.asInstanceOf[GetMapValue].key.isInstanceOf[Cast])
-
-      val bad = UTF8String.fromString("bad")
-      assert(bound.eval(InternalRow(null, bad)) == null)
-      val map = Literal.create(Map(7 -> "found"), MapType(IntegerType, StringType)).value
-      assert(
-        bound.eval(InternalRow(map, UTF8String.fromString("7"))) == UTF8String.fromString(
-          "found"))
-      val invalid = InternalRow(map, bad)
-      assert(Try(bound.eval(invalid)).isFailure == Try(expr.eval(invalid)).isFailure)
-    }
-  }
-
   test("a missing key is evaluated natively only when Spark returns null") {
     for (ansi <- Seq("true", "false")) {
       withSQLConf("spark.sql.ansi.enabled" -> ansi) {

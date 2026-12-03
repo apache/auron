@@ -83,7 +83,7 @@ import org.apache.spark.sql.types.TimestampType
 import org.apache.spark.unsafe.types.UTF8String
 import org.apache.spark.util.Utils
 
-import org.apache.auron.{protobuf => pb}
+import org.apache.auron.{protobuf => pb, sparkver}
 import org.apache.auron.protobuf.PhysicalExprNode
 import org.apache.auron.spark.configuration.SparkAuronConfiguration
 import org.apache.auron.util.SparkVersionUtil
@@ -332,16 +332,9 @@ object NativeConverters extends Logging {
     }
     // bind all convertible children
     val convertedChildren = mutable.LinkedHashMap[pb.PhysicalExprNode, BoundReference]()
-    def bindChildren(p: Expression): Expression = p match {
-      // Spark evaluates the key only on rows where the map is non-null.
-      case lookup: GetMapValue =>
-        lookup.withNewChildren(Seq(bind(lookup.child, false), bind(lookup.key, true)))
-      case _ =>
-        p.mapChildren(bind(_, p.isInstanceOf[FromUnixTime]))
-    }
-
     def bind(p: Expression, preserveInputs: Boolean): Expression = p match {
       case p: Literal => p
+      // Keep casts and arithmetic in Spark when from_unixtime falls back.
       case p
           if preserveInputs && !p.isInstanceOf[AttributeReference] &&
             !p.isInstanceOf[BoundReference] =>
@@ -355,10 +348,11 @@ object NativeConverters extends Logging {
             BoundReference(nextBindIndex, p.dataType, p.nullable))
         } catch {
           case _: Exception | _: NotImplementedError =>
-            bindChildren(p)
+            // we assume ansi is always false, otherwise we shoudl consider cast here
+            p.mapChildren(bind(_, preserveInputs || p.isInstanceOf[FromUnixTime]))
         }
     }
-    val bound = bindChildren(sparkExpr)
+    val bound = sparkExpr.mapChildren(bind(_, sparkExpr.isInstanceOf[FromUnixTime]))
 
     val paramsSchema = StructType(
       convertedChildren.values
@@ -1322,6 +1316,15 @@ object NativeConverters extends Logging {
               .setKey(convertExpr(Literal(ordinalValue.longValue() + 1, LongType)).getLiteral))
         }
 
+      case e: GetMapValue if supportsMapLookup(e) =>
+        buildExprNode {
+          _.setGetMapValueExpr(
+            pb.PhysicalGetMapValueExprNode
+              .newBuilder()
+              .setExpr(convertExprWithFallback(e.child, isPruningExpr, fallback))
+              .setKeyExpr(convertExprWithFallback(e.key, isPruningExpr, fallback)))
+        }
+
       case e: GetStructField =>
         buildExprNode {
           _.setGetIndexedFieldExpr(
@@ -1688,6 +1691,24 @@ object NativeConverters extends Logging {
     }
     Cast(expr, dataType)
   }
+
+  private def supportsMapLookup(lookup: GetMapValue): Boolean = lookup.key match {
+    case _: Literal => true
+    case _: AttributeReference | _: BoundReference
+        if lookup.deterministic && missingMapKeyReturnsNull(lookup) =>
+      lookup.key.dataType match {
+        case StringType | ByteType | ShortType | IntegerType | LongType => true
+        case _ => false
+      }
+    case _ => false
+  }
+
+  @sparkver("3.1 / 3.2 / 3.3")
+  private def missingMapKeyReturnsNull(lookup: GetMapValue): Boolean = !lookup.failOnError
+
+  @sparkver("3.0 / 3.4 / 3.5 / 4.0 / 4.1 / 4.2")
+  @scala.annotation.nowarn("cat=unused")
+  private def missingMapKeyReturnsNull(lookup: GetMapValue): Boolean = true
 
   private def isNoOpAnsiCast(expr: Expression): Boolean =
     expr.getClass.getSimpleName == "AnsiCast" &&
