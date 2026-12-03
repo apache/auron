@@ -1398,23 +1398,14 @@ object AuronConverters extends Logging {
     exec
   }
 
-  /**
-   * Bind aggregate filter references by exprId. Spark 3.0 may retain stale exprIds in filters
-   * after optimizer transformations, so allow a unique match by name and data type as a fallback.
-   */
+  /** Bind aggregate filter references to the current input by exprId. */
   private def aggregateFilterAttributeResolver(
       childOutput: Seq[Attribute]): AttributeReference => Attribute = {
     lazy val attrsByExprId = childOutput.map(a => a.exprId -> a).toMap
-    lazy val attrsByNameAndType = childOutput.groupBy(a => (a.name, a.dataType))
     ar =>
       attrsByExprId.getOrElse(
         ar.exprId,
-        attrsByNameAndType.get((ar.name, ar.dataType)) match {
-          case Some(Seq(attr)) => attr
-          case Some(_) =>
-            throw new IllegalArgumentException(s"Ambiguous aggregate filter attribute: $ar")
-          case None => ar
-        })
+        throw new IllegalArgumentException(s"Aggregate filter attribute $ar not found in input"))
   }
 
   private def bindAggregateFilters(
