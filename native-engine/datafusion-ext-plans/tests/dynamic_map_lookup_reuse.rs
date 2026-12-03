@@ -28,6 +28,7 @@ use datafusion::{
         expressions::{BinaryExpr, Column, Literal},
     },
 };
+use datafusion_ext_commons::df_execution_err;
 use datafusion_ext_exprs::get_map_value::GetMapValueExpr;
 use datafusion_ext_plans::common::cached_exprs_evaluator::CachedExprsEvaluator;
 use parking_lot::Mutex;
@@ -60,7 +61,7 @@ fn both_flags_read_the_same_map_lookup_result() -> Result<()> {
             Volatility::Immutable,
             Arc::new(move |args| {
                 let ColumnarValue::Array(values) = &args[0] else {
-                    panic!("expected a map lookup result column")
+                    return df_execution_err!("expected a map lookup result column");
                 };
                 seen.lock().push(Arc::clone(values));
                 Ok(args[0].clone())
