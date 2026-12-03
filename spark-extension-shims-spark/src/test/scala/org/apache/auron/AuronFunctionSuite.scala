@@ -494,18 +494,20 @@ class AuronFunctionSuite extends AuronQueryTest with BaseAuronSQLSuite {
         withSQLConf("spark.sql.ansi.enabled" -> ansi, "spark.sql.legacy.sizeOfNull" -> legacy) {
           checkSparkAnswerAndOperator(
             "select id, size(arr), size(m), cardinality(arr), cardinality(m) from t1")
-          checkSparkAnswerAndOperator("select id from t1 where size(arr) = -1")
-          checkSparkAnswerAndOperator("select id from t1 where size(arr) is null")
-          checkSparkAnswerAndOperator("select id from t1 where size(m) is null")
+          val nullPredicate = if (SQLConf.get.legacySizeOfNull) "= -1" else "is null"
+          checkSparkAnswerAndOperator(s"select id from t1 where size(arr) $nullPredicate")
+          checkSparkAnswerAndOperator(s"select id from t1 where size(m) $nullPredicate")
 
-          val df = sql("select size(arr) from t1")
+          val df = checkSparkAnswerAndOperator("select size(arr), size(m) from t1")
           val project = collectFirst(df.queryExecution.executedPlan) {
             case p: NativeProjectBase => p
           }.get
-          val expression = project.expressions.collectFirst { case a: Alias => a.child }.get
-          val nativeExpr = NativeConverters.convertExpr(expression)
-          assert(nativeExpr.hasScalarFunction)
-          assert(nativeExpr.getScalarFunction.getName == "Spark_Size")
+          val nativeExprs = project.expressions.collect { case a: Alias =>
+            NativeConverters.convertExpr(a.child)
+          }
+          assert(nativeExprs.size == 2)
+          assert(nativeExprs.forall(e =>
+            e.hasScalarFunction && e.getScalarFunction.getName == "Spark_Size"))
         }
       }
 
