@@ -37,6 +37,7 @@ use auron_jni_bridge::{
 use bytes::Bytes;
 use datafusion::parquet::arrow::async_reader::AsyncFileReader;
 use datafusion::{
+    common::ScalarValue,
     datasource::{
         physical_plan::{
             FileOpenFuture, FileOpener, FileScanConfig, ParquetFileMetrics,
@@ -46,11 +47,12 @@ use datafusion::{
     },
     error::{DataFusionError, Result},
     execution::context::TaskContext,
+    logical_expr_common::casts::try_cast_literal_to_type,
     parquet::{
         arrow::PARQUET_FIELD_ID_META_KEY, arrow::arrow_reader::ArrowReaderOptions,
         errors::ParquetError, file::metadata::ParquetMetaData,
     },
-    physical_expr::{EquivalenceProperties, PhysicalExprRef},
+    physical_expr::{EquivalenceProperties, PhysicalExprRef, expressions::Column},
     physical_expr_adapter::PhysicalExprAdapterFactory,
     physical_plan::{
         DisplayAs, DisplayFormatType, ExecutionPlan, Partitioning, PlanProperties,
@@ -85,6 +87,9 @@ pub struct ParquetExec {
     projected_schema: SchemaRef,
     metrics: ExecutionPlanMetricsSet,
     predicate: Option<PhysicalExprRef>,
+    accepts_join_range_filter: bool,
+    // Ordinal in the reader's file-column projection, followed by inclusive bounds.
+    join_range_filter: Option<(usize, ScalarValue, ScalarValue)>,
     props: OnceCell<Arc<PlanProperties>>,
 }
 
@@ -113,7 +118,118 @@ impl ParquetExec {
             projected_statistics,
             metrics,
             predicate,
+            accepts_join_range_filter: false,
+            join_range_filter: None,
             props: OnceCell::new(),
+        }
+    }
+
+    pub fn with_accepts_join_range_filter(mut self, accepts: bool) -> Self {
+        self.accepts_join_range_filter = accepts;
+        self
+    }
+
+    pub(crate) fn with_join_range_filter(
+        &self,
+        index: usize,
+        bounds: impl FnOnce() -> Option<(i64, i64)>,
+    ) -> Option<Self> {
+        if !self.accepts_join_range_filter || self.base_config.limit.is_some() {
+            return None;
+        }
+        let file_index = match self.base_config.file_source.projection() {
+            Some(projection) => projection
+                .iter()
+                .nth(index)?
+                .expr
+                .downcast_ref::<Column>()?
+                .index(),
+            None => index,
+        };
+        let data_type = self
+            .base_config
+            .file_schema()
+            .fields()
+            .get(file_index)?
+            .data_type();
+        if !data_type.is_signed_integer() {
+            return None;
+        }
+        let projected_index = match self.base_config.file_column_projection_indices() {
+            Some(projection) => projection.iter().position(|&index| index == file_index)?,
+            None => file_index,
+        };
+        let (min, max) = bounds()?;
+        let min = try_cast_literal_to_type(&ScalarValue::Int64(Some(min)), data_type)?;
+        let max = try_cast_literal_to_type(&ScalarValue::Int64(Some(max)), data_type)?;
+        Some(Self {
+            join_range_filter: Some((projected_index, min, max)),
+            ..self.clone()
+        })
+    }
+
+    fn opener_factory(
+        &self,
+        partition: usize,
+        parquet_file_reader_factory: Arc<dyn ParquetFileReaderFactory>,
+        page_filtering_enabled: bool,
+        bloom_filter_enabled: bool,
+    ) -> impl Fn() -> PartitionSplicingOpener + use<> {
+        let logical_file_schema = self.base_config.file_schema().clone();
+        let num_file_schema_fields = logical_file_schema.fields().len();
+        let table_partition_cols: Fields = self.base_config.table_partition_cols().clone();
+        let schema_adapter_factory = Arc::new(AuronSchemaAdapterFactory);
+        let expr_adapter_factory = logical_file_schema
+            .fields()
+            .iter()
+            .any(|field| field.metadata().contains_key(PARQUET_FIELD_ID_META_KEY))
+            .then(|| {
+                Arc::new(AuronPhysicalExprAdapterFactory) as Arc<dyn PhysicalExprAdapterFactory>
+            });
+        let projection: Arc<[usize]> = match self.base_config.file_column_projection_indices() {
+            Some(proj) => proj.into(),
+            None => (0..num_file_schema_fields).collect::<Vec<_>>().into(),
+        };
+        // The legacy opener projects file columns. Keep the full projection to
+        // splice partition values into the output at their original positions.
+        let full_projection: Arc<[usize]> = match self.base_config.file_source.projection() {
+            Some(proj) => proj.ordered_column_indices().into(),
+            None => (0..num_file_schema_fields + table_partition_cols.len())
+                .collect::<Vec<_>>()
+                .into(),
+        };
+        let output_schema = self.projected_schema.clone();
+        let limit = self.base_config.limit;
+        let predicate = self.predicate.clone();
+        let join_range_filter = self.join_range_filter.clone();
+        let metrics = self.metrics.clone();
+
+        move || PartitionSplicingOpener {
+            inner: ParquetOpener {
+                partition_index: partition,
+                projection: projection.clone(),
+                batch_size: batch_size(),
+                limit,
+                predicate: predicate.clone(),
+                join_range_filter: join_range_filter.clone(),
+                logical_file_schema: logical_file_schema.clone(),
+                partition_fields: table_partition_cols.to_vec(),
+                metadata_size_hint: None,
+                metrics: metrics.clone(),
+                parquet_file_reader_factory: parquet_file_reader_factory.clone(),
+                pushdown_filters: page_filtering_enabled,
+                reorder_filters: page_filtering_enabled,
+                enable_page_index: page_filtering_enabled,
+                enable_bloom_filter: bloom_filter_enabled,
+                schema_adapter_factory: schema_adapter_factory.clone(),
+                enable_row_group_stats_pruning: true,
+                coerce_int96: Some(TimeUnit::Millisecond),
+                file_decryption_properties: None,
+                expr_adapter_factory: expr_adapter_factory.clone(),
+            },
+            full_projection: full_projection.clone(),
+            num_file_schema_fields,
+            output_schema: output_schema.clone(),
         }
     }
 }
@@ -228,86 +344,18 @@ impl ExecutionPlan for ParquetExec {
         let resource_id = jni_new_string!(&self.fs_resource_id)?;
         let fs = jni_call_static!(JniBridge.getResource(resource_id.as_obj()) -> JObject)?;
         let fs_provider = Arc::new(FsProvider::new(jni_new_global_ref!(fs.as_obj())?, &io_time));
-        let parquet_file_reader_factory = Arc::new(FsReaderFactory::new(fs_provider));
-
-        let schema_adapter_factory = Arc::new(AuronSchemaAdapterFactory);
-        let expr_adapter_factory = self
-            .base_config
-            .file_schema()
-            .fields()
-            .iter()
-            .any(|field| field.metadata().contains_key(PARQUET_FIELD_ID_META_KEY))
-            .then(|| {
-                Arc::new(AuronPhysicalExprAdapterFactory) as Arc<dyn PhysicalExprAdapterFactory>
-            });
-        let projection: Arc<[usize]> = match self.base_config.file_column_projection_indices() {
-            Some(proj) => proj.into(),
-            None => (0..self.base_config.file_schema().fields().len())
-                .collect::<Vec<_>>()
-                .into(),
-        };
-
-        // auron: full (unfiltered) projection over the table schema (file
-        // columns + partition columns), used to splice partition column
-        // values back into the output batch at the correct position. See
-        // `PartitionSplicingOpener::open` below. This is necessary because,
-        // starting with datafusion 55.2.0, `FileStream`/`FileOpener` no
-        // longer splice partition column values into the output batch by
-        // themselves (that's now handled internally by the removed
-        // `ParquetMorselizer` state machine for datafusion's own parquet
-        // source); the restored legacy `ParquetOpener` below only returns
-        // the (projected) file columns.
-        let num_file_schema_fields = self.base_config.file_schema().fields().len();
-        let table_partition_cols: Fields = self.base_config.table_partition_cols().clone();
-        let full_projection: Arc<[usize]> = match self.base_config.file_source.projection() {
-            Some(proj) => proj.ordered_column_indices().into(),
-            None => (0..num_file_schema_fields + table_partition_cols.len())
-                .collect::<Vec<_>>()
-                .into(),
-        };
-        let output_schema = self.projected_schema.clone();
-
-        let page_filtering_enabled = conf::PARQUET_ENABLE_PAGE_FILTERING.value()?;
-        let bloom_filter_enabled = conf::PARQUET_ENABLE_BLOOM_FILTER.value()?;
-        let predicate = self.predicate.clone();
-        let metrics = self.metrics.clone();
-        let base_config = self.base_config.clone();
-
-        let create_opener_fn = move |file_scan_config: &FileScanConfig| {
-            let inner = ParquetOpener {
-                partition_index: partition,
-                projection: projection.clone(),
-                batch_size: batch_size(),
-                limit: file_scan_config.limit,
-                predicate: predicate.clone(),
-                logical_file_schema: file_scan_config.file_schema().clone(),
-                partition_fields: file_scan_config.table_partition_cols().to_vec(),
-                metadata_size_hint: None,
-                metrics: metrics.clone(),
-                parquet_file_reader_factory: parquet_file_reader_factory.clone(),
-                pushdown_filters: page_filtering_enabled,
-                reorder_filters: page_filtering_enabled,
-                enable_page_index: page_filtering_enabled,
-                enable_bloom_filter: bloom_filter_enabled,
-                schema_adapter_factory: schema_adapter_factory.clone(),
-                enable_row_group_stats_pruning: true,
-                coerce_int96: Some(TimeUnit::Millisecond),
-                file_decryption_properties: None,
-                expr_adapter_factory: expr_adapter_factory.clone(),
-            };
-            PartitionSplicingOpener {
-                inner,
-                full_projection: full_projection.clone(),
-                num_file_schema_fields,
-                output_schema: output_schema.clone(),
-            }
-        };
+        let create_opener = self.opener_factory(
+            partition,
+            Arc::new(FsReaderFactory::new(fs_provider)),
+            conf::PARQUET_ENABLE_PAGE_FILTERING.value()?,
+            conf::PARQUET_ENABLE_BLOOM_FILTER.value()?,
+        );
 
         let num_parallel_scan_files = conf::NUM_PARALLEL_SCAN_FILES.value()? as usize;
         let scan_stream = parallel_scan(
             exec_ctx.clone(),
-            base_config,
-            create_opener_fn,
+            self.base_config.clone(),
+            move |_| create_opener(),
             num_parallel_scan_files,
         )?;
         Ok(exec_ctx.coalesce_with_default_batch_size(scan_stream))
@@ -636,4 +684,176 @@ fn expr_contains_decimal_type(expr: &PhysicalExprRef, schema: &SchemaRef) -> Res
         }
     }
     Ok(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{fs::File, path::PathBuf};
+
+    use arrow::{
+        array::{ArrayRef, AsArray, Int32Array},
+        datatypes::{ArrowPrimitiveType, Field, Int32Type, Int64Type, Schema},
+        record_batch::RecordBatch,
+    };
+    use datafusion::{
+        common::internal_err,
+        datasource::{physical_plan::FileScanConfigBuilder, table_schema::TableSchema},
+        execution::object_store::ObjectStoreUrl,
+        logical_expr::Operator,
+        parquet::{
+            arrow::ArrowWriter,
+            file::properties::{EnabledStatistics, WriterProperties},
+        },
+        physical_expr::expressions::{BinaryExpr, Literal},
+        physical_plan::metrics::MetricValue,
+    };
+    use datafusion_datasource_parquet::{DefaultParquetFileReaderFactory, source::ParquetSource};
+    use object_store::{local::LocalFileSystem, path::Path};
+
+    use super::*;
+
+    struct TestParquet(PathBuf);
+
+    impl Drop for TestParquet {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    fn key_field(data_type: DataType, name: &str, id: &str) -> Field {
+        Field::new(name, data_type, false)
+            .with_metadata([(PARQUET_FIELD_ID_META_KEY.to_owned(), id.to_owned())].into())
+    }
+
+    fn write_parquet(with_name_collision: bool) -> Result<TestParquet> {
+        let mut fields = vec![
+            key_field(DataType::Int32, "key", "1"),
+            Field::new("payload", DataType::Int32, false),
+        ];
+        let mut columns: Vec<ArrayRef> = vec![
+            Arc::new(Int32Array::from_iter_values(0..300)),
+            Arc::new(Int32Array::from_iter_values(1000..1300)),
+        ];
+        if with_name_collision {
+            fields.push(key_field(DataType::Int32, "KEY", "2"));
+            columns.push(Arc::new(Int32Array::from_value(9999, 300)));
+        }
+        let batch = RecordBatch::try_new(Arc::new(Schema::new(fields)), columns)?;
+        let path = std::env::temp_dir().join(format!(
+            "auron-join-range-{:016x}.parquet",
+            rand::random::<u64>()
+        ));
+        let file = File::create_new(&path)?;
+        let fixture = TestParquet(path);
+        let properties = WriterProperties::builder()
+            .set_dictionary_enabled(false)
+            .set_max_row_group_size(100)
+            .set_data_page_row_count_limit(5)
+            .set_write_batch_size(5)
+            .set_statistics_enabled(EnabledStatistics::Page)
+            .build();
+        let mut writer = ArrowWriter::try_new(file, batch.schema(), Some(properties))?;
+        writer.write(&batch)?;
+        writer.close()?;
+        Ok(fixture)
+    }
+
+    async fn scan_parquet(
+        file: &TestParquet,
+        key_type: DataType,
+        predicate: Option<PhysicalExprRef>,
+        bounds: Option<(i64, i64)>,
+        page_filtering: bool,
+    ) -> Result<(Vec<RecordBatch>, MetricsSet)> {
+        let file_path = Path::from_absolute_path(&file.0)?;
+        let file = PartitionedFile::new(file_path.to_string(), file.0.metadata()?.len())
+            .with_partition_values(vec![ScalarValue::Int32(Some(42))]);
+        let file_schema = Arc::new(Schema::new(vec![
+            key_field(key_type, "key", "1"),
+            Field::new("payload", DataType::Int32, false),
+        ]));
+        let table_schema = TableSchema::builder(file_schema)
+            .with_table_partition_cols(vec![Arc::new(Field::new("part", DataType::Int32, true))])
+            .build();
+        let config = FileScanConfigBuilder::new(
+            ObjectStoreUrl::local_filesystem(),
+            Arc::new(ParquetSource::new(table_schema)),
+        )
+        .with_projection_indices(Some(vec![2, 1, 0]))?
+        .with_file_group(FileGroup::new(vec![file.clone()]))
+        .build();
+        let scan =
+            ParquetExec::new(config, String::new(), predicate).with_accepts_join_range_filter(true);
+        let scan = if let Some(bounds) = bounds {
+            scan.with_join_range_filter(2, || Some(bounds))
+                .expect("expected the scan to accept the join range filter")
+        } else {
+            scan
+        };
+        let reader = Arc::new(DefaultParquetFileReaderFactory::new(Arc::new(
+            LocalFileSystem::new(),
+        )));
+        let opener = scan.opener_factory(0, reader, page_filtering, false)();
+        let batches = opener.open(file)?.await?.try_collect().await?;
+        let metrics = scan.metrics().expect("expected Parquet scan metrics");
+        Ok((batches, metrics))
+    }
+
+    fn keys<T: ArrowPrimitiveType>(batches: &[RecordBatch]) -> Vec<T::Native> {
+        batches
+            .iter()
+            .flat_map(|batch| batch.column(2).as_primitive::<T>().values().iter().copied())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn join_range_prunes_parquet_row_groups_and_pages() -> Result<()> {
+        let file = write_parquet(false)?;
+        for (bounds, page_filtering, expected_keys) in [
+            (None, false, 0..300),
+            (Some((125, 169)), false, 100..200),
+            (Some((125, 169)), true, 125..170),
+        ] {
+            let (batches, metrics) =
+                scan_parquet(&file, DataType::Int32, None, bounds, page_filtering).await?;
+            assert_eq!(
+                keys::<Int32Type>(&batches),
+                expected_keys.collect::<Vec<_>>()
+            );
+            if page_filtering {
+                let Some(MetricValue::PruningMetrics {
+                    pruning_metrics, ..
+                }) = metrics.sum_by_name("page_index_rows_pruned")
+                else {
+                    return internal_err!("expected Parquet page-index pruning metrics");
+                };
+                assert_eq!(pruning_metrics.pruned(), 55);
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn join_range_preserves_static_parquet_predicates() -> Result<()> {
+        let file = write_parquet(false)?;
+        let collision = write_parquet(true)?;
+        let predicate: PhysicalExprRef = Arc::new(BinaryExpr::new(
+            Arc::new(Column::new("payload", 1)),
+            Operator::Lt,
+            Arc::new(Literal::new(ScalarValue::Int32(Some(1150)))),
+        ));
+        let bounds = Some((125, 169));
+        for (file, expected_keys) in [(&file, 125..150), (&collision, 0..150)] {
+            let (batches, _) =
+                scan_parquet(file, DataType::Int32, Some(predicate.clone()), bounds, true).await?;
+            assert_eq!(
+                keys::<Int32Type>(&batches),
+                expected_keys.collect::<Vec<_>>()
+            );
+        }
+        let (batches, _) =
+            scan_parquet(&file, DataType::Int64, Some(predicate), bounds, true).await?;
+        assert_eq!(keys::<Int64Type>(&batches), (0..150).collect::<Vec<_>>());
+        Ok(())
+    }
 }

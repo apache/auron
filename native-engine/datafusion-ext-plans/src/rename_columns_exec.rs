@@ -50,6 +50,13 @@ pub struct RenameColumnsExec {
 }
 
 impl RenameColumnsExec {
+    pub(crate) fn with_equivalent_input(&self, input: Arc<dyn ExecutionPlan>) -> Self {
+        Self {
+            input,
+            ..self.clone()
+        }
+    }
+
     pub fn try_new(
         input: Arc<dyn ExecutionPlan>,
         renamed_column_names: Vec<String>,

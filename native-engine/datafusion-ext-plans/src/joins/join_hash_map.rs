@@ -23,10 +23,11 @@ use std::{
 use arrow::{
     array::{
         Array, ArrayRef, AsArray, BinaryBuilder, Int32Array, RecordBatch, RecordBatchOptions,
-        UInt32Array, new_null_array,
+        UInt32Array, downcast_integer_array, new_null_array,
     },
     buffer::ScalarBuffer,
-    datatypes::{DataType, Field, FieldRef, Schema, SchemaRef},
+    compute::{max, min},
+    datatypes::{ArrowNativeType, DataType, Field, FieldRef, Schema, SchemaRef},
 };
 use datafusion::{
     common::{DataFusionError, Result},
@@ -377,6 +378,7 @@ pub struct JoinHashMap {
     row_offsets: Vec<u32>,
     key_columns: Vec<ArrayRef>,
     table: Table,
+    integer_key_range: OnceLock<Option<(i64, i64)>>,
 }
 
 // safety: JoinHashMap is Send + Sync
@@ -483,6 +485,7 @@ impl JoinHashMap {
             row_offsets,
             key_columns,
             table,
+            integer_key_range: OnceLock::new(),
         })
     }
 
@@ -503,6 +506,7 @@ impl JoinHashMap {
             row_offsets,
             key_columns,
             table,
+            integer_key_range: OnceLock::new(),
         })
     }
 
@@ -571,6 +575,7 @@ impl JoinHashMap {
             row_offsets,
             key_columns,
             table,
+            integer_key_range: OnceLock::new(),
         })
     }
 
@@ -683,6 +688,22 @@ impl JoinHashMap {
 
     pub fn key_columns(&self) -> &[ArrayRef] {
         &self.key_columns
+    }
+
+    pub(crate) fn integer_key_range(&self) -> Option<(i64, i64)> {
+        *self.integer_key_range.get_or_init(|| {
+            let [key] = self.key_columns.as_slice() else {
+                return None;
+            };
+            let key = key.as_ref();
+            if !key.data_type().is_signed_integer() {
+                return None;
+            }
+            downcast_integer_array!(
+                key => Some((min(key)?.to_i64()?, max(key)?.to_i64()?)),
+                _ => None,
+            )
+        })
     }
 
     pub fn is_all_nulls(&self) -> bool {
@@ -1162,6 +1183,23 @@ mod tests {
         let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int32, true)]));
         RecordBatch::try_new(schema, vec![Arc::new(Int32Array::from(values)) as ArrayRef])
             .expect("valid Int32 test batch")
+    }
+
+    #[test]
+    fn integer_key_range_ignores_nulls() -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int32, true)]));
+        let key: PhysicalExprRef = Arc::new(Column::new("k", 0));
+        for (values, expected) in [
+            (vec![None, Some(7), Some(-5), None], Some((-5, 7))),
+            (vec![None], None),
+            (vec![], None),
+        ] {
+            let batch =
+                RecordBatch::try_new(schema.clone(), vec![Arc::new(Int32Array::from(values))])?;
+            let map = JoinHashMap::create_from_data_batch(batch, std::slice::from_ref(&key))?;
+            assert_eq!(map.integer_key_range(), expected);
+        }
+        Ok(())
     }
 
     #[test]
