@@ -50,9 +50,10 @@ enum BlockCompressor {
 impl BlockCompressor {
     fn new(shared_buf: &mut VecBuffer) -> Result<Self> {
         match io_compression_codec() {
-            "lz4" => Ok(Self::LZ4(lz4rip::frame::FrameEncoder::new(
-                shared_buf.writer(),
-            ))),
+            "lz4" => Ok(Self::LZ4(
+                lz4rip::frame::FrameEncoder::new(shared_buf.writer())
+                    .profile(lz4rip::Profile::Standard),
+            )),
             "zstd" => {
                 let level = conf::SPARK_IO_COMPRESSION_ZSTD_LEVEL.value().unwrap_or(1);
                 let raw_encoder = raw::Encoder::new(level)?;
@@ -435,7 +436,9 @@ impl<W: Write> IoCompressionWriter<W> {
 
     pub fn try_new(codec: &str, inner: W) -> Result<Self> {
         match codec {
-            "lz4" => Ok(Self::LZ4(lz4rip::frame::FrameEncoder::new(inner))),
+            "lz4" => Ok(Self::LZ4(
+                lz4rip::frame::FrameEncoder::new(inner).profile(lz4rip::Profile::Standard),
+            )),
             "zstd" => Ok(Self::ZSTD(zstd::Encoder::new(
                 inner,
                 conf::SPARK_IO_COMPRESSION_ZSTD_LEVEL.value().unwrap_or(1),
