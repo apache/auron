@@ -330,6 +330,10 @@ pub fn make_nested_eq_comparator(
     right: &dyn Array,
 ) -> Result<DynEqComparator, ArrowError> {
     let eq = make_eq_comparator(left, right, true)?;
+    if left.data_type() == &DataType::Null {
+        return Ok(eq);
+    }
+
     let l = left.logical_nulls().filter(|x| x.null_count() > 0);
     let r = right.logical_nulls().filter(|x| x.null_count() > 0);
 
