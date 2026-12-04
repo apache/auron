@@ -46,7 +46,9 @@ async fn residual_hash_join_operator_and_spill_parity() -> Result<()> {
         joins::{
             ColumnIndex, JoinFilter as CompactFilter,
             bucketed_group::{BucketGroupBuilder, append_bucket_id_column},
-            join_hash_map::join_hash_map_schema,
+            join_hash_map::{
+                create_join_hash_map_with_hashes, join_create_hashes, join_hash_map_schema,
+            },
         },
     };
     MemManager::init(1000000);
@@ -160,7 +162,7 @@ async fn residual_hash_join_operator_and_spill_parity() -> Result<()> {
             // compound=true wraps the condition in a top-level AND so the
             // filter is not a recognized primitive comparison and keeps the
             // generic path covered
-            for (mode, compound) in (0..3).flat_map(|mode| [false, true].map(|c| (mode, c))) {
+            for (mode, compound) in (0..4).flat_map(|mode| [false, true].map(|c| (mode, c))) {
                 let key = Arc::new(Column::new(if build_left { "lk" } else { "rk" }, 0))
                     as PhysicalExprRef;
                 let build_batch = if build_left {
@@ -202,6 +204,22 @@ async fn residual_hash_join_operator_and_spill_parity() -> Result<()> {
                         Arc::new(TestMemoryExec::try_new(
                             &[group_batches],
                             hash_map_schema,
+                            None,
+                        )?)
+                    }
+                    3 => {
+                        let key_columns = vec![build_batch.column(0).clone()];
+                        let hashes = join_create_hashes(build_batch.num_rows(), &key_columns);
+                        let map = create_join_hash_map_with_hashes(
+                            build_batch.clone(),
+                            key_columns,
+                            hashes,
+                        )?;
+                        assert!(!map.exact_key_matches());
+                        let batches = map.to_hash_map_batches(None)?;
+                        Arc::new(TestMemoryExec::try_new(
+                            &[batches],
+                            join_hash_map_schema(&build_batch.schema()),
                             None,
                         )?)
                     }
@@ -898,6 +916,148 @@ mod semi_build_side_output {
         }
         Ok(())
     }
+}
+
+#[tokio::test]
+async fn primitive_and_general_join_paths_match_without_residual() -> Result<()> {
+    use arrow::array::{ArrayRef, Int64Array};
+    use datafusion::{
+        common::{JoinSide, ScalarValue},
+        physical_plan::{
+            ExecutionPlan, common::collect, joins::utils::build_join_schema, test::TestMemoryExec,
+        },
+    };
+
+    use crate::{
+        broadcast_join_exec::BroadcastJoinExec,
+        joins::join_hash_map::{
+            create_join_hash_map_from_data_batch, create_join_hash_map_with_hashes,
+            join_create_hashes, join_hash_map_schema,
+        },
+    };
+
+    let batch = |prefix: &str, rows: &[(Option<i64>, i64)]| {
+        RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new(format!("{prefix}k"), DataType::Int64, true),
+                Field::new(format!("{prefix}v"), DataType::Int64, false),
+            ])),
+            vec![
+                Arc::new(Int64Array::from_iter(rows.iter().map(|r| r.0))) as ArrayRef,
+                Arc::new(Int64Array::from_iter_values(rows.iter().map(|r| r.1))),
+            ],
+        )
+    };
+    auron_memmgr::MemManager::init(1000000);
+    let left = batch(
+        "l",
+        &[(None, 0), (Some(1), 10), (Some(1), 11), (Some(2), 20)],
+    )?;
+    let right = batch(
+        "r",
+        &[(Some(1), 12), (Some(1), 13), (None, 1), (Some(3), 30)],
+    )?;
+    let memory = |batches: Vec<RecordBatch>, schema| -> Result<Arc<dyn ExecutionPlan>> {
+        Ok(Arc::new(TestMemoryExec::try_new(&[batches], schema, None)?))
+    };
+    let rows = |batches: Vec<RecordBatch>| -> Result<Vec<Vec<String>>> {
+        let mut rows = Vec::new();
+        for batch in batches {
+            for row in 0..batch.num_rows() {
+                rows.push(
+                    batch
+                        .columns()
+                        .iter()
+                        .map(|col| ScalarValue::try_from_array(col, row).map(|v| v.to_string()))
+                        .collect::<Result<Vec<_>>>()?,
+                );
+            }
+        }
+        rows.sort();
+        Ok(rows)
+    };
+    for jt in [
+        JoinType::Inner,
+        JoinType::Left,
+        JoinType::Right,
+        JoinType::Full,
+        JoinType::LeftSemi,
+        JoinType::LeftAnti,
+        JoinType::RightSemi,
+        JoinType::RightAnti,
+        JoinType::Existence,
+    ] {
+        let schema = if jt == JoinType::Existence {
+            Arc::new(Schema::new(
+                [
+                    left.schema().fields().to_vec(),
+                    vec![Arc::new(Field::new("exists", DataType::Boolean, false))],
+                ]
+                .concat(),
+            ))
+        } else {
+            Arc::new(build_join_schema(&left.schema(), &right.schema(), &jt.try_into()?).0)
+        };
+        for build_left in [false, true] {
+            let mut outputs = Vec::new();
+            for primitive in [false, true] {
+                let (build, probe, key_name) = if build_left {
+                    (&left, &right, "lk")
+                } else {
+                    (&right, &left, "rk")
+                };
+                let keys = vec![build.column(0).clone()];
+                let key = Arc::new(Column::new(key_name, 0)) as PhysicalExprRef;
+                let map = if primitive {
+                    create_join_hash_map_from_data_batch(build.clone(), &[key])?
+                } else {
+                    create_join_hash_map_with_hashes(
+                        build.clone(),
+                        keys.clone(),
+                        join_create_hashes(build.num_rows(), &keys),
+                    )?
+                };
+                assert_eq!(map.exact_key_matches(), primitive);
+                let built = memory(
+                    map.to_hash_map_batches(None)?,
+                    join_hash_map_schema(&build.schema()),
+                )?;
+                let probed = memory(vec![probe.slice(0, 2), probe.slice(2, 2)], probe.schema())?;
+                let (left_plan, right_plan) = if build_left {
+                    (built, probed)
+                } else {
+                    (probed, built)
+                };
+                let join = BroadcastJoinExec::try_new(
+                    schema.clone(),
+                    left_plan,
+                    right_plan,
+                    vec![(
+                        Arc::new(Column::new("lk", 0)),
+                        Arc::new(Column::new("rk", 0)),
+                    )],
+                    jt,
+                    if build_left {
+                        JoinSide::Left
+                    } else {
+                        JoinSide::Right
+                    },
+                    true,
+                    None,
+                    false,
+                    None,
+                )?;
+                outputs.push(rows(
+                    collect(join.execute(0, SessionContext::new().task_ctx())?).await?,
+                )?);
+            }
+            assert_eq!(
+                outputs[0], outputs[1],
+                "join={jt:?} build_left={build_left}"
+            );
+        }
+    }
+    Ok(())
 }
 
 #[test]
