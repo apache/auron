@@ -40,6 +40,9 @@ fearless_simd = { workspace = true }
 itertools = { workspace = true }
 jni = { workspace = true }
 log = { workspace = true }
+# Not used here. Parquet and Arrow IPC depend on lz4_flex without default
+# features; this keeps their LZ4 paths on lz4_flex's safe encoder and decoder.
+lz4_flex = { workspace = true, features = ["safe-encode", "safe-decode"] }
 lz4rip = { workspace = true }
 num = { workspace = true }
 once_cell = { workspace = true }

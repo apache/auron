@@ -1330,6 +1330,7 @@ dependencies = [
  "itertools 0.15.0",
  "jni",
  "log",
+ "lz4_flex 0.14.0",
  "lz4rip",
  "num",
  "once_cell",
