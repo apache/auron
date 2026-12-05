@@ -358,7 +358,9 @@ message PhysicalGetIndexedFieldExprNode {
 
 message PhysicalGetMapValueExprNode {
   PhysicalExprNode expr = 1;
-  ScalarValue key = 2;
+  reserved 2;
+  reserved "key";
+  PhysicalExprNode key_expr = 3;
 }
 
 message PhysicalNamedStructExprNode {

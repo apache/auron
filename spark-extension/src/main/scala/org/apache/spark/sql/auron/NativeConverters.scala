@@ -83,7 +83,7 @@ import org.apache.spark.sql.types.TimestampType
 import org.apache.spark.unsafe.types.UTF8String
 import org.apache.spark.util.Utils
 
-import org.apache.auron.{protobuf => pb}
+import org.apache.auron.{protobuf => pb, sparkver}
 import org.apache.auron.protobuf.PhysicalExprNode
 import org.apache.auron.spark.configuration.SparkAuronConfiguration
 import org.apache.auron.util.SparkVersionUtil
@@ -348,6 +348,7 @@ object NativeConverters extends Logging {
             BoundReference(nextBindIndex, p.dataType, p.nullable))
         } catch {
           case _: Exception | _: NotImplementedError =>
+            // we assume ansi is always false, otherwise we shoudl consider cast here
             p.mapChildren(bind(_, preserveInputs || p.isInstanceOf[FromUnixTime]))
         }
     }
@@ -1315,15 +1316,13 @@ object NativeConverters extends Logging {
               .setKey(convertExpr(Literal(ordinalValue.longValue() + 1, LongType)).getLiteral))
         }
 
-      case e: GetMapValue if e.key.isInstanceOf[Literal] =>
-        val value = e.key.asInstanceOf[Literal].value
-        val dataType = e.key.asInstanceOf[Literal].dataType
+      case e: GetMapValue if supportsMapLookup(e) =>
         buildExprNode {
           _.setGetMapValueExpr(
             pb.PhysicalGetMapValueExprNode
               .newBuilder()
               .setExpr(convertExprWithFallback(e.child, isPruningExpr, fallback))
-              .setKey(convertExpr(Literal(value, dataType)).getLiteral))
+              .setKeyExpr(convertExprWithFallback(e.key, isPruningExpr, fallback)))
         }
 
       case e: GetStructField =>
@@ -1692,6 +1691,24 @@ object NativeConverters extends Logging {
     }
     Cast(expr, dataType)
   }
+
+  private def supportsMapLookup(lookup: GetMapValue): Boolean = lookup.key match {
+    case _: Literal => true
+    case _: AttributeReference | _: BoundReference
+        if lookup.deterministic && missingMapKeyReturnsNull(lookup) =>
+      lookup.key.dataType match {
+        case StringType | ByteType | ShortType | IntegerType | LongType => true
+        case _ => false
+      }
+    case _ => false
+  }
+
+  @sparkver("3.1 / 3.2 / 3.3")
+  private def missingMapKeyReturnsNull(lookup: GetMapValue): Boolean = !lookup.failOnError
+
+  @sparkver("3.0 / 3.4 / 3.5 / 4.0 / 4.1 / 4.2")
+  @scala.annotation.nowarn("cat=unused")
+  private def missingMapKeyReturnsNull(lookup: GetMapValue): Boolean = true
 
   private def isNoOpAnsiCast(expr: Expression): Boolean =
     expr.getClass.getSimpleName == "AnsiCast" &&
