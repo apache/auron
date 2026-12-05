@@ -454,15 +454,8 @@ impl ScalarUDFImpl for SizeUdf {
     fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
         Ok(DataType::Int32)
     }
-    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        let ScalarFunctionArgs {
-            args: mut values,
-            arg_fields: mut fields,
-            number_rows,
-            return_field,
-            config_options,
-        } = args;
-        let legacy_size_of_null = match values.as_slice() {
+    fn invoke_with_args(&self, mut args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        let legacy_size_of_null = match args.args.as_slice() {
             [_, ColumnarValue::Scalar(ScalarValue::Boolean(Some(legacy)))] => *legacy,
             _ => {
                 return exec_err!(
@@ -470,17 +463,10 @@ impl ScalarUDFImpl for SizeUdf {
                 );
             }
         };
-        values.truncate(1);
-        fields.truncate(1);
-        let input = values[0].clone();
-        let size = forward(
-            &self.inner,
-            values,
-            fields,
-            number_rows,
-            return_field,
-            config_options,
-        )?;
+        args.args.truncate(1);
+        args.arg_fields.truncate(1);
+        let input = args.args[0].clone();
+        let size = self.inner.invoke_with_args(args)?;
         if legacy_size_of_null {
             Ok(size)
         } else {
