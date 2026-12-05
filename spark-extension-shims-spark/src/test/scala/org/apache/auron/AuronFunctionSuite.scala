@@ -21,9 +21,9 @@ import java.text.SimpleDateFormat
 import scala.util.Try
 
 import org.apache.spark.SparkConf
-import org.apache.spark.sql.{AuronQueryTest, Row}
+import org.apache.spark.sql.{AuronQueryTest, DataFrame, Row}
 import org.apache.spark.sql.auron.NativeConverters
-import org.apache.spark.sql.catalyst.expressions.{Alias, FromUnixTime, GetJsonObject}
+import org.apache.spark.sql.catalyst.expressions.{Alias, FromUnixTime, GetJsonObject, Literal}
 import org.apache.spark.sql.execution.ProjectExec
 import org.apache.spark.sql.execution.auron.plan.NativeProjectBase
 import org.apache.spark.sql.functions.{col, split}
@@ -481,33 +481,39 @@ class AuronFunctionSuite extends AuronQueryTest with BaseAuronSQLSuite {
     }
   }
 
+  private def assertNativeSizes(df: DataFrame, expectedLegacyFlags: Seq[Boolean]): Unit = {
+    val project = collectFirst(df.queryExecution.executedPlan) { case p: NativeProjectBase =>
+      p
+    }.get
+    val sizes = project.expressions.collect { case Alias(child, _) =>
+      NativeConverters.convertExpr(child).getScalarFunction
+    }
+    assert(sizes.map(_.getName) == expectedLegacyFlags.map(_ => "Spark_Size"))
+    assert(
+      sizes.map(_.getArgs(1)) ==
+        expectedLegacyFlags.map(flag => NativeConverters.convertExpr(Literal(flag))))
+  }
+
   test("size and cardinality functions") {
     withTable("t1") {
-      sql("create table t1(id int, arr array<int>, m map<string, int>) using parquet")
+      sql("""create table t1(
+          |  id int, arr array<int>, m map<string, int>, bins array<binary>
+          |) using parquet""".stripMargin)
       sql("""insert into t1 values
-          |  (1, array(1, 2, 3), map('a', 1, 'b', null)),
-          |  (2, array(), cast(map() as map<string, int>)),
-          |  (3, null, null),
-          |  (4, array(null, 5), map('c', 3))
+          |  (1, array(1, 2, 3), map('a', 1, 'b', null), array(X'01', X'02')),
+          |  (2, array(), cast(map() as map<string, int>), cast(array() as array<binary>)),
+          |  (3, null, null, null),
+          |  (4, array(null, 5), map('c', 3), array(cast(null as binary)))
           |""".stripMargin)
       for (ansi <- Seq("false", "true"); legacy <- Seq("true", "false")) {
         withSQLConf("spark.sql.ansi.enabled" -> ansi, "spark.sql.legacy.sizeOfNull" -> legacy) {
-          checkSparkAnswerAndOperator(
-            "select id, size(arr), size(m), cardinality(arr), cardinality(m) from t1")
-          val nullPredicate = if (SQLConf.get.legacySizeOfNull) "= -1" else "is null"
+          val legacySizeOfNull = SQLConf.get.legacySizeOfNull
+          val df = checkSparkAnswerAndOperator(
+            "select id, size(arr), size(m), cardinality(arr), cardinality(m), size(bins) from t1")
+          assertNativeSizes(df, Seq.fill(5)(legacySizeOfNull))
+          val nullPredicate = if (legacySizeOfNull) "= -1" else "is null"
           checkSparkAnswerAndOperator(s"select id from t1 where size(arr) $nullPredicate")
           checkSparkAnswerAndOperator(s"select id from t1 where size(m) $nullPredicate")
-
-          val df = checkSparkAnswerAndOperator("select size(arr), size(m) from t1")
-          val project = collectFirst(df.queryExecution.executedPlan) {
-            case p: NativeProjectBase => p
-          }.get
-          val nativeExprs = project.expressions.collect { case a: Alias =>
-            NativeConverters.convertExpr(a.child)
-          }
-          assert(nativeExprs.size == 2)
-          assert(nativeExprs.forall(e =>
-            e.hasScalarFunction && e.getScalarFunction.getName == "Spark_Size"))
         }
       }
 
@@ -517,7 +523,8 @@ class AuronFunctionSuite extends AuronQueryTest with BaseAuronSQLSuite {
           Seq(Row(1, 3), Row(2, 0), Row(3, -1), Row(4, 2)))
         if (SparkVersionUtil.SPARK_RUNTIME_VERSION >= "3.3") {
           val query = "select id, size(arr), array_size(arr) from t1"
-          checkSparkAnswerAndOperator(query)
+          val df = checkSparkAnswerAndOperator(query)
+          assertNativeSizes(df, Seq(true, false))
           checkAnswer(sql(query), Seq(Row(1, 3, 3), Row(2, 0, 0), Row(3, -1, null), Row(4, 2, 2)))
         }
       }
