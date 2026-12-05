@@ -340,6 +340,9 @@ message PhysicalSparkUDFWrapperExprNode {
   bool return_nullable = 3;
   repeated PhysicalExprNode params = 4;
   string expr_string = 5;
+  // Zero for scalar-only expressions. A positive budget permits evaluator-side fusion.
+  uint32 fusion_max_fields = 7;
+  bool fusion_subexpression_elimination = 8;
 }
 
 message PhysicalSparkScalarSubqueryWrapperExprNode {
@@ -507,6 +510,8 @@ message BroadcastJoinExecNode {
   // when true, the output must preserve the probe side's original row
   // ordering even if a hybrid (bucketed hash) join fallback is triggered.
   bool required_reserved_order = 10;
+  // Identity broadcasts carry ordinary rows without the serialized hash-table column.
+  bool broadcast_rows = 11;
 }
 
 message RenameColumnsExecNode {
@@ -701,8 +706,8 @@ message PhysicalSingleRepartition {
 }
 
 message PhysicalHashRepartition {
-  repeated PhysicalExprNode hash_expr = 1;
   uint64 partition_count = 2;
+  PhysicalExprNode partition_id_expr = 3;
 }
 
 message PhysicalRoundRobinRepartition {

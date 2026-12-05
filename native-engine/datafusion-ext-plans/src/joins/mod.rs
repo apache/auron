@@ -38,10 +38,13 @@ pub mod join_utils;
 
 // join implementations
 pub mod bhj;
+pub(crate) mod bnlj;
 pub mod bucket_repartitioner;
 pub mod bucketed_group;
 pub mod join_filter;
+pub mod join_general_hash_map;
 pub mod join_hash_map;
+pub mod join_prim_hash_map;
 pub mod smj;
 pub mod stream_cursor;
 mod test;
