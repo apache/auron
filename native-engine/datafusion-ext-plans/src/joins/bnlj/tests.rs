@@ -293,10 +293,11 @@ async fn raw_broadcast_preserves_zero_column_and_empty_inputs() -> Result<()> {
 
 #[tokio::test]
 async fn concurrent_joins_share_the_same_raw_broadcast() -> Result<()> {
-    use crate::common::stream_exec::create_record_batch_stream_exec;
     use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
     use futures::stream;
     use tokio::sync::oneshot;
+
+    use crate::common::stream_exec::create_record_batch_stream_exec;
 
     let int_batch = |name, values: Vec<i32>| {
         RecordBatch::try_from_iter([(name, Arc::new(Int32Array::from(values)) as ArrayRef)])
@@ -311,7 +312,8 @@ async fn concurrent_joins_share_the_same_raw_broadcast() -> Result<()> {
             Ok(build.slice(1, 1)),
         ]),
     );
-    // This plan can provide its build stream once. A second uncached read is empty.
+    // This plan can provide its build stream once. A second uncached read is
+    // empty.
     let build_plan = create_record_batch_stream_exec(Box::pin(build_stream), 0)?;
 
     let probe = int_batch("id", vec![1])?;
@@ -361,7 +363,8 @@ async fn concurrent_joins_share_the_same_raw_broadcast() -> Result<()> {
 }
 
 /// Two probe rows repeat one nested list. NullArray stores only its length,
-/// so the inner list can cross the real i32 offset limit without a 2 GiB fixture.
+/// so the inner list can cross the real i32 offset limit without a 2 GiB
+/// fixture.
 #[tokio::test]
 async fn keyless_join_respects_nested_offsets() -> Result<()> {
     use arrow::{
@@ -374,7 +377,7 @@ async fn keyless_join_respects_nested_offsets() -> Result<()> {
         physical_expr::expressions::{BinaryExpr, Literal, is_not_null},
     };
 
-    use crate::{common::column_pruning::ExecuteWithColumnPruning, joins::ColumnIndex};
+    use crate::joins::ColumnIndex;
 
     let probe =
         RecordBatch::try_from_iter([("id", Arc::new(Int32Array::from(vec![7, 9])) as ArrayRef)])?;
@@ -395,7 +398,8 @@ async fn keyless_join_respects_nested_offsets() -> Result<()> {
         let lookup = list(list(Arc::new(NullArray::new(child_len))));
         let build = RecordBatch::try_from_iter([("lookup", lookup)])?;
         if child_len == 1 << 30 && !filtered {
-            // One probe matching two separate build batches also crosses the offset limit.
+            // One probe matching two separate build batches also crosses the
+            // offset limit.
             let left = TestMemoryExec::try_new(&[vec![probe.slice(0, 1)]], probe.schema(), None)?;
             let right = TestMemoryExec::try_new(
                 &[vec![build.clone(), build.clone()]],
@@ -454,8 +458,9 @@ async fn keyless_join_respects_nested_offsets() -> Result<()> {
             None
         };
         if filtered {
-            // Reverse the build side: one probe list is repeated for two build IDs.
-            // The list is only read by the predicate, so output splitting cannot help.
+            // Reverse the build side: one probe list is repeated for two build
+            // IDs. The list is only read by the predicate, so
+            // output splitting cannot help.
             let predicate = condition.as_ref().expect("filtered case");
             let prepared = crate::joins::join_filter::JoinFilter::try_new(
                 predicate.expression.clone(),
@@ -463,20 +468,26 @@ async fn keyless_join_respects_nested_offsets() -> Result<()> {
                 1,
                 datafusion::physical_plan::metrics::Time::new(),
             )?;
-            // Physical-batch-aligned candidate ranges use this evaluator directly.
+            // Physical-batch-aligned candidate ranges use this evaluator
+            // directly.
             assert_eq!(
                 super::output::filter_one_probe(&prepared, false, &build, 0, &probe, 0, 2)?,
                 [1]
             );
-            let join = keyless_broadcast_join(
+            let join: Arc<dyn ExecutionPlan> = Arc::new(keyless_broadcast_join(
                 &probe,
                 &build,
                 JoinType::Right,
                 JoinSide::Left,
                 condition.clone(),
-            )?;
-            let output =
-                collect(join.execute_projected(0, SessionContext::new().task_ctx(), &[0])?).await?;
+            )?);
+            let output = collect(crate::joins::test::execute_projected(
+                &join,
+                0,
+                SessionContext::new().task_ctx(),
+                &[0],
+            )?)
+            .await?;
             assert_eq!(output.len(), 1);
             assert_eq!(output[0].num_columns(), 1);
             assert_eq!(output[0].column(0), &probe.column(0).slice(1, 1));
@@ -509,7 +520,7 @@ async fn keyless_join_respects_nested_offsets() -> Result<()> {
 /// batches, so build-side matches must survive multiple calls to `join`.
 #[tokio::test]
 async fn conditional_join_preserves_matches_and_order_across_chunks() -> Result<()> {
-    use std::{borrow::Borrow, pin::pin};
+    use std::pin::pin;
 
     use arrow::util::display::array_value_to_string;
     use datafusion::{
@@ -521,11 +532,10 @@ async fn conditional_join_preserves_matches_and_order_across_chunks() -> Result<
     use super::broadcast_nest_loop_join_exec::BnljJoiner;
     use crate::{
         broadcast_join_exec::Joiner,
-        common::execution_context::{ExecutionContext, WrappedRecordBatchSender},
+        common::execution_context::{ExecutionContext, WrappedLazyBatchSender},
         joins::{
-            JoinParams, JoinProjection,
-            join_filter::JoinFilter,
-            join_hash_map::{JoinBuildRows, JoinHashMap},
+            JoinParams, JoinProjection, join_filter::JoinFilter,
+            join_hash_map::create_join_hash_map_from_data_batches,
         },
     };
 
@@ -599,12 +609,13 @@ async fn conditional_join_preserves_matches_and_order_across_chunks() -> Result<
                 is_null_aware_anti_join: false,
                 output_time: Time::new(),
             };
-            let map = Arc::new(JoinHashMap::create_from_data_batches(
+            let map = create_join_hash_map_from_data_batches(
                 vec![build.slice(0, 1), build.slice(1, 2)],
                 &[],
-            )?);
-            let rows: &JoinBuildRows = map.as_ref().borrow();
+            )?;
+            let rows = map.materialized_build_rows()?;
             assert_eq!(rows.data_batches().len(), 2);
+            let rows = Arc::new(rows);
             let ctx = ExecutionContext::new(
                 SessionContext::new().task_ctx(),
                 0,
@@ -613,20 +624,20 @@ async fn conditional_join_preserves_matches_and_order_across_chunks() -> Result<
             );
             let (tx, mut rx) = tokio::sync::mpsc::channel(32);
             {
-                let sender = WrappedRecordBatchSender::new(ctx, tx);
-                let mut joiner = pin!(BnljJoiner::new(side, params, map, sender));
+                let sender = WrappedLazyBatchSender::new(ctx, tx);
+                let mut joiner = pin!(BnljJoiner::new(side, params, rows, sender));
                 let time = Time::new();
                 for batch in [probe.slice(0, 2), probe.slice(2, 1)] {
                     joiner
                         .as_mut()
-                        .join(batch, &time, &time, &time, &time)
+                        .join(Arc::new(batch), &time, &time, &time, &time)
                         .await?;
                 }
                 joiner.as_mut().finish(&time).await?;
             }
             let mut rows = vec![];
             while let Some(batch) = rx.recv().await {
-                let batch = batch?;
+                let batch = batch?.materialize()?;
                 for row in 0..batch.num_rows() {
                     let values = batch
                         .columns()

@@ -20,7 +20,7 @@ use std::{
 
 use arrow::{
     array::{Array, ArrayRef, BooleanArray, RecordBatchOptions},
-    datatypes::{Field, Fields, Schema, SchemaRef},
+    datatypes::{DataType, Field, Fields, Schema, SchemaRef},
     record_batch::RecordBatch,
     row::{RowConverter, Rows, SortField},
 };
@@ -29,7 +29,7 @@ use auron_jni_bridge::{
     conf::{BooleanConf, DoubleConf, IntConf},
 };
 use datafusion::{common::Result, physical_expr::PhysicalExprRef};
-use datafusion_ext_commons::{downcast_any, suggested_batch_mem_size};
+use datafusion_ext_commons::{SliceAsRawBytes, downcast_any, suggested_batch_mem_size};
 use once_cell::sync::OnceCell;
 use parking_lot::Mutex;
 
@@ -38,6 +38,11 @@ use crate::{
         AggExecMode, AggExpr, AggMode, GroupingExpr,
         acc::AccTable,
         agg::{Agg, IdxSelection},
+        agg_binary_hash_map,
+        agg_hash_map::{AggHashMap, AggKeySet, AggKeySlice, AggKeys, GroupingKeyShape},
+        agg_prim_hash_map,
+        agg_row_based_hash_map::AggRowBasedHashMap,
+        agg_table::OwnedKey,
         spark_udaf_wrapper::{AccUDAFBufferRowsColumn, SparkUDAFMemTracker, SparkUDAFWrapper},
     },
     common::{
@@ -57,6 +62,9 @@ pub struct AggContext {
     pub output_schema: SchemaRef,
     pub grouping_row_converter: Arc<Mutex<RowConverter>>,
     pub groupings: Vec<GroupingExpr>,
+    /// grouping key shape; a single value-backed column is grouped by value
+    /// (`AggPrimHashMap`/`AggBinaryHashMap`) instead of by row-format bytes
+    pub grouping_key_shape: GroupingKeyShape,
     pub aggs: Vec<AggExpr>,
     pub input_acc_arrays_len: usize,
     pub output_acc_arrays_len: usize,
@@ -104,6 +112,22 @@ impl AggContext {
                 .map(|field| SortField::new(field.data_type().clone()))
                 .collect(),
         )?));
+
+        // a single fixed-width primitive or string/binary grouping column is
+        // grouped by value (AggPrimHashMap/AggBinaryHashMap) instead of by
+        // row-format bytes
+        let grouping_key_shape = if groupings.len() == 1 {
+            let data_type = grouping_schema.field(0).data_type();
+            if agg_prim_hash_map::supports_key_data_type(data_type) {
+                GroupingKeyShape::Prim(data_type.clone())
+            } else if agg_binary_hash_map::supports_key_data_type(data_type) {
+                GroupingKeyShape::Bytes(data_type.clone())
+            } else {
+                GroupingKeyShape::Rows
+            }
+        } else {
+            GroupingKeyShape::Rows
+        };
 
         // final aggregates may not exist along with partial/partial-merge
         let need_partial_update = aggs.iter().any(|agg| agg.mode == AggMode::Partial);
@@ -215,6 +239,7 @@ impl AggContext {
             output_schema,
             grouping_row_converter,
             groupings,
+            grouping_key_shape,
             aggs,
             input_acc_arrays_len,
             output_acc_arrays_len,
@@ -239,18 +264,57 @@ impl AggContext {
         )
     }
 
-    pub fn create_grouping_rows(&self, input_batch: &RecordBatch) -> Result<Rows> {
-        let grouping_arrays: Vec<ArrayRef> = self
-            .groupings
+    /// Creates a grouping-key hash map matching this context's key shape.
+    pub fn create_agg_hash_map(&self) -> Box<dyn AggHashMap> {
+        match &self.grouping_key_shape {
+            GroupingKeyShape::Prim(_) => Box::new(agg_prim_hash_map::AggPrimHashMap::default()),
+            GroupingKeyShape::Bytes(_) => {
+                Box::new(agg_binary_hash_map::AggBinaryHashMap::default())
+            }
+            GroupingKeyShape::Rows => Box::new(AggRowBasedHashMap::default()),
+        }
+    }
+
+    pub fn eval_grouping_arrays(&self, input_batch: &RecordBatch) -> Result<Vec<ArrayRef>> {
+        self.groupings
             .iter()
             .map(|grouping| grouping.expr.evaluate(&input_batch))
             .map(|r| r.and_then(|columnar| columnar.into_array(input_batch.num_rows())))
             .collect::<Result<_>>()
-            .map_err(|err| err.context("agg: evaluating grouping arrays error"))?;
+            .map_err(|err| err.context("agg: evaluating grouping arrays error"))
+    }
+
+    pub fn create_grouping_rows(&self, input_batch: &RecordBatch) -> Result<Rows> {
+        let grouping_arrays = self.eval_grouping_arrays(input_batch)?;
         Ok(self
             .grouping_row_converter
             .lock()
             .convert_columns(&grouping_arrays)?)
+    }
+
+    /// Evaluates the grouping keys of `batch` and upserts them into `map`,
+    /// returning the record index of each input row.
+    pub fn upsert_batch_to_map(
+        &self,
+        map: &mut dyn AggHashMap,
+        batch: &RecordBatch,
+    ) -> Result<Vec<u32>> {
+        if let GroupingKeyShape::Rows = self.grouping_key_shape {
+            let grouping_rows = self.create_grouping_rows(batch)?;
+            let row_keys = grouping_rows
+                .iter()
+                .map(|row| row.as_ref().as_raw_bytes())
+                .collect();
+            return Ok(map.upsert_records(AggKeys::Rows(row_keys)));
+        }
+        let grouping_arrays = self.eval_grouping_arrays(batch)?;
+        let array = grouping_arrays[0].as_ref();
+        let keys = match &self.grouping_key_shape {
+            GroupingKeyShape::Prim(_) => AggKeys::Prim(array),
+            GroupingKeyShape::Bytes(_) => AggKeys::Bytes(array),
+            GroupingKeyShape::Rows => unreachable!(),
+        };
+        Ok(map.upsert_records(keys))
     }
 
     pub fn update_batch_to_acc_table(
@@ -423,18 +487,67 @@ impl AggContext {
         }
     }
 
+    /// Converts a drained [`AggKeySet`] into row-format keys, the on-disk key
+    /// format of spills. Value-backed keys (widened primitives / raw value
+    /// bytes) go through the grouping row converter here; row-format keys pass
+    /// through unchanged.
+    pub fn key_set_into_owned_rows(&self, keys: AggKeySet) -> Result<Vec<OwnedKey>> {
+        match keys {
+            AggKeySet::Rows(rows) => Ok(rows),
+            AggKeySet::Prim(prim_keys) => self.key_array_into_owned_rows(
+                agg_prim_hash_map::keys_to_array(&prim_keys, self.value_key_type()),
+            ),
+            AggKeySet::Bytes(byte_keys) => self.key_array_into_owned_rows(
+                agg_binary_hash_map::keys_to_array(&byte_keys, self.value_key_type()),
+            ),
+        }
+    }
+
+    fn key_array_into_owned_rows(&self, key_array: ArrayRef) -> Result<Vec<OwnedKey>> {
+        let key_rows = self
+            .grouping_row_converter
+            .lock()
+            .convert_columns(&[key_array])?;
+        Ok(key_rows
+            .iter()
+            .map(|row| OwnedKey::from_slice_copy(row.as_ref()))
+            .collect())
+    }
+
+    fn value_key_type(&self) -> &DataType {
+        self.grouping_key_shape
+            .value_key_type()
+            .expect("value key type must exist for prim/bytes keys")
+    }
+
     pub fn convert_records_to_batch(
         &self,
-        keys: &[impl AsRef<[u8]>],
+        keys: AggKeySlice<'_>,
         acc_table: &mut AccTable,
         acc_idx: IdxSelection,
     ) -> Result<RecordBatch> {
-        let grouping_row_converter = self.grouping_row_converter.lock();
-        let grouping_row_parser = grouping_row_converter.parser();
-        let grouping_columns = grouping_row_converter.convert_rows(
-            keys.iter()
-                .map(|key| grouping_row_parser.parse(key.as_ref())),
-        )?;
+        let grouping_columns = match keys {
+            AggKeySlice::Prim(prim_keys) => {
+                vec![agg_prim_hash_map::keys_to_array(
+                    prim_keys,
+                    self.value_key_type(),
+                )]
+            }
+            AggKeySlice::Bytes(byte_keys) => {
+                vec![agg_binary_hash_map::keys_to_array(
+                    byte_keys,
+                    self.value_key_type(),
+                )]
+            }
+            AggKeySlice::Rows(rows) => {
+                let grouping_row_converter = self.grouping_row_converter.lock();
+                let grouping_row_parser = grouping_row_converter.parser();
+                grouping_row_converter.convert_rows(
+                    rows.iter()
+                        .map(|key| grouping_row_parser.parse(key.as_ref())),
+                )?
+            }
+        };
         let agg_columns = self.build_agg_columns(acc_table, acc_idx)?;
 
         // at least one column exists

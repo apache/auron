@@ -178,61 +178,65 @@ struct AuronSchemaAdapter {
 }
 
 impl AuronSchemaAdapter {
-    fn resolve_column_index(&self, index: usize, file_schema: &Schema) -> Result<Option<usize>> {
-        let file_index = self.map_column_index(index, file_schema);
-        let field = self.table_schema.field(index);
-        // Iceberg resolves a file by field ID as soon as any field has an ID.
-        // Files without IDs need a separate resolution policy before applying defaults.
-        if file_index.is_none()
-            && initial_default(&self.initial_defaults, field).is_some()
-            && !file_schema.fields().is_empty()
-            && !file_schema
-                .flattened_fields()
-                .iter()
-                .any(|field| field.metadata().contains_key(PARQUET_FIELD_ID_META_KEY))
-        {
-            return df_execution_err!(
-                "Cannot determine whether Iceberg field {} is missing from a Parquet file without field IDs",
-                field.name()
-            );
+    fn file_column_index(
+        &self,
+        field: &Field,
+        file_schema: &Schema,
+        use_fallback_ids: bool,
+    ) -> Option<usize> {
+        if use_fallback_ids {
+            // Iceberg assigns one-based IDs in the original file's top-level column order.
+            let file_index = field
+                .metadata()
+                .get(PARQUET_FIELD_ID_META_KEY)?
+                .parse::<usize>()
+                .ok()?
+                .checked_sub(1)?;
+            return (file_index < file_schema.fields().len()).then_some(file_index);
         }
-        Ok(file_index)
+        let requires_id = initial_default(&self.initial_defaults, field).is_some();
+
+        file_schema.fields().iter().position(|file_field| {
+            (!requires_id || has_field_id(file_field)) && fields_match(field, file_field)
+        })
     }
 }
 
 impl SchemaAdapter for AuronSchemaAdapter {
     fn map_column_index(&self, index: usize, file_schema: &Schema) -> Option<usize> {
         let field = self.table_schema.field(index);
-        let requires_id = initial_default(&self.initial_defaults, field).is_some();
-
-        file_schema.fields().iter().position(|file_field| {
-            (!requires_id
-                || file_field
-                    .metadata()
-                    .contains_key(PARQUET_FIELD_ID_META_KEY))
-                && fields_match(field, file_field)
-        })
+        let use_fallback_ids = has_field_id(field) && !file_has_field_ids(file_schema);
+        self.file_column_index(field, file_schema, use_fallback_ids)
     }
 
     fn map_schema(&self, file_schema: &Schema) -> Result<(Arc<dyn SchemaMapper>, Vec<usize>)> {
         let mut projection = Vec::with_capacity(file_schema.fields().len());
         let mut field_mappings = vec![None; self.table_schema.fields().len()];
-        let mut default_matches = HashMap::new();
-        let mut fields_without_default = Vec::with_capacity(self.table_schema.fields().len());
+        let mut id_matches = HashMap::new();
+        let mut remaining_fields = Vec::with_capacity(self.table_schema.fields().len());
+        // Only Iceberg supplies logical field IDs to this adapter.
+        let file_uses_fallback_ids = self
+            .table_schema
+            .fields()
+            .iter()
+            .any(|field| has_field_id(field))
+            && !file_has_field_ids(file_schema);
 
         for (table_idx, field) in self.table_schema.fields().iter().enumerate() {
-            if initial_default(&self.initial_defaults, field).is_some() {
-                if let Some(file_idx) = self.resolve_column_index(table_idx, file_schema)? {
-                    default_matches.insert(file_idx, table_idx);
+            let use_fallback_id = file_uses_fallback_ids && has_field_id(field);
+            if use_fallback_id || initial_default(&self.initial_defaults, field).is_some() {
+                if let Some(file_idx) = self.file_column_index(field, file_schema, use_fallback_id)
+                {
+                    id_matches.insert(file_idx, table_idx);
                 }
             } else {
-                fields_without_default.push((table_idx, field));
+                remaining_fields.push((table_idx, field));
             }
         }
 
         for (file_idx, file_field) in file_schema.fields.iter().enumerate() {
-            let table_idx = default_matches.get(&file_idx).copied().or_else(|| {
-                fields_without_default
+            let table_idx = id_matches.get(&file_idx).copied().or_else(|| {
+                remaining_fields
                     .iter()
                     .find_map(|&(table_idx, table_field)| {
                         fields_match(table_field, file_field).then_some(table_idx)
@@ -252,6 +256,19 @@ impl SchemaAdapter for AuronSchemaAdapter {
         ));
         Ok((schema_mapper, projection))
     }
+}
+
+fn has_field_id(field: &Field) -> bool {
+    field.metadata().contains_key(PARQUET_FIELD_ID_META_KEY)
+}
+
+fn file_has_field_ids(file_schema: &Schema) -> bool {
+    file_schema.fields().iter().any(|field| has_field_id(field))
+        || (file_schema
+            .fields()
+            .iter()
+            .any(|field| field.data_type().is_nested())
+            && file_schema.flattened_fields().into_iter().any(has_field_id))
 }
 
 fn fields_match(table_field: &Field, file_field: &Field) -> bool {
@@ -295,7 +312,7 @@ impl PhysicalExprAdapter for AuronPhysicalExprAdapter {
             let field = self.logical.table_schema.field(index);
             let mapped: PhysicalExprRef = match self
                 .logical
-                .resolve_column_index(index, &self.physical_file_schema)?
+                .map_column_index(index, &self.physical_file_schema)
             {
                 Some(file_index) => {
                     let file_field = self.physical_file_schema.field(file_index);
@@ -539,6 +556,24 @@ mod tests {
                 ],
                 None,
             ),
+            (
+                vec![Field::new("legacy_id", DataType::Int32, true)],
+                vec![Arc::new(Int32Array::from(vec![Some(1)])) as ArrayRef],
+                Some(7),
+            ),
+            (
+                vec![
+                    Field::new("value", DataType::Int32, true),
+                    Field::new("unrelated", DataType::Int32, true),
+                    Field::new("legacy_value", DataType::Int32, true),
+                ],
+                vec![
+                    Arc::new(Int32Array::from(vec![Some(1)])) as ArrayRef,
+                    Arc::new(Int32Array::from(vec![Some(2)])),
+                    Arc::new(Int32Array::from(vec![Some(99)])),
+                ],
+                Some(99),
+            ),
         ] {
             let physical_schema = Arc::new(Schema::new(file_fields));
             let batch = RecordBatch::try_new(physical_schema.clone(), file_columns)?;
@@ -563,18 +598,6 @@ mod tests {
                 &expected
             );
         }
-        let idless = Arc::new(Schema::new(vec![Field::new(
-            "unknown",
-            DataType::Int32,
-            true,
-        )]));
-        assert!(schema_adapter.map_schema(&idless).is_err());
-        let expr_adapter = PhysicalExprAdapterFactory::create(&factory, logical_schema, idless)?;
-        assert!(
-            expr_adapter
-                .rewrite(Arc::new(Column::new("value", 0)))
-                .is_err()
-        );
         Ok(())
     }
 

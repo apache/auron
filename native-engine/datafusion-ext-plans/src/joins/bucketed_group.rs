@@ -29,7 +29,7 @@ use datafusion::{common::Result, physical_expr::PhysicalExprRef};
 use datafusion_ext_commons::arrow::{array_size::BatchSize, coalesce::coalesce_batches_unchecked};
 use once_cell::sync::OnceCell;
 
-use crate::joins::join_hash_map::{JoinHashMap, join_create_hashes};
+use crate::joins::join_hash_map::{create_join_hash_map_from_data_batch, join_create_hashes};
 
 /// Number of buckets used to partition hybrid join build/probe sides.
 /// Fixed at compile time for now; could be made configurable later.
@@ -149,7 +149,7 @@ fn find_safe_cut_point(
 /// Incrementally consumes bucket-sorted build-side batches (`data columns +
 /// ~BUCKET`) and emits bucketed-group hash-map-batches (`data columns +
 /// ~TABLE`, with the bucket group id packed into each batch's `~TABLE`
-/// metadata - see [`JoinHashMap::into_hash_map_batches`]), each bounded to
+/// metadata - see [`JoinHashMap::to_hash_map_batches`]), each bounded to
 /// roughly `threshold_mem_size` bytes (except under extreme single-bucket
 /// data skew, where correctness takes priority over the memory bound).
 pub struct BucketGroupBuilder {
@@ -286,9 +286,9 @@ impl BucketGroupBuilder {
             coalesce_batches_unchecked(bucket_schema(&self.data_schema), &group_with_bucket);
         let data_batch = remove_last_column(coalesced);
 
-        let hash_map = JoinHashMap::create_from_data_batch(data_batch, &self.keys)?;
+        let hash_map = create_join_hash_map_from_data_batch(data_batch, &self.keys)?;
         Ok(hash_map
-            .into_hash_map_batches(Some(group_max_bucket))?
+            .to_hash_map_batches(Some(group_max_bucket))?
             .into_iter()
             .filter(|b| b.num_rows() > 0)
             .collect())
@@ -301,7 +301,7 @@ mod tests {
     use datafusion::physical_expr::expressions::Column;
 
     use super::*;
-    use crate::joins::join_hash_map::peek_group_max_bucket;
+    use crate::joins::join_hash_map::{load_join_hash_map_batches, peek_group_max_bucket};
 
     fn int32_batch(schema: SchemaRef, values: Vec<i32>) -> RecordBatch {
         RecordBatch::try_new(schema, vec![Arc::new(Int32Array::from(values)) as ArrayRef])
@@ -423,7 +423,7 @@ mod tests {
             Some(0)
         );
 
-        let map = JoinHashMap::load_from_hash_map_batches(all_groups, &keys)?;
+        let map = load_join_hash_map_batches(all_groups, &keys)?;
         assert_eq!(map.num_rows(), total_pushed_rows);
         Ok(())
     }

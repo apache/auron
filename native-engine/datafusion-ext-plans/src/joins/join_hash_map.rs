@@ -22,35 +22,67 @@ use std::{
 
 use arrow::{
     array::{
-        Array, ArrayRef, AsArray, BinaryBuilder, RecordBatch, RecordBatchOptions, UInt32Array,
-        new_null_array,
+        Array, ArrayRef, AsArray, BinaryBuilder, Int32Array, RecordBatch, RecordBatchOptions,
+        UInt32Array, new_null_array,
     },
+    buffer::ScalarBuffer,
     datatypes::{DataType, Field, FieldRef, Schema, SchemaRef},
 };
-use datafusion::{common::Result, physical_expr::PhysicalExprRef};
+use datafusion::{
+    common::{DataFusionError, Result},
+    physical_expr::PhysicalExprRef,
+    physical_plan::metrics::Time,
+};
 use datafusion_ext_commons::{
-    SliceAsRawBytes, UninitializedInit,
     arrow::{
         array_size::{BatchSize, max_i32_offset_span},
         coalesce::coalesce_arrays_unchecked,
         selection::{create_array_interleaver, take_cols},
     },
     io::{read_len, write_len},
-    prefetch_read_data,
     spark_hash::create_hashes,
-    suggested_batch_mem_size, unchecked,
+    suggested_batch_mem_size,
 };
-use fearless_simd::{Level, Simd, dispatch, prelude::*, u32x8};
-use itertools::Itertools;
 use once_cell::sync::OnceCell;
-use unchecked_index::UncheckedIndex;
+
+use super::{
+    join_general_hash_map::JoinGeneralHashMap,
+    join_prim_hash_map::{JoinPrimHashMap, supports_key_columns},
+};
+use crate::common::lazy::{
+    LazyBatchRef, LazyColumnRef, concat_batches_lazy, evaluate_columns, take_columns,
+};
+
+/// Zero-copy reinterpret of u32 global row ids as i32 row indices. Row
+/// spaces are int-bounded (Spark row ids), so values always fit.
+pub fn i32_row_indices(indices: &UInt32Array) -> Int32Array {
+    Int32Array::new(
+        ScalarBuffer::new(indices.values().inner().clone(), 0, indices.len()),
+        indices.nulls().cloned(),
+    )
+}
+
+fn is_identity_u32(indices: &UInt32Array, len: usize) -> bool {
+    if indices.len() != len || indices.null_count() != 0 {
+        return false;
+    }
+    // cheap first/last rejection before the full scan
+    if len > 0 && (indices.value(0) != 0 || indices.value(len - 1) != (len - 1) as u32) {
+        return false;
+    }
+    indices
+        .values()
+        .iter()
+        .enumerate()
+        .all(|(row, &index)| index as usize == row)
+}
 
 // empty:  lead=0, value=0
 // range:  lead=0, value=start, mapped_indices[start-1]=len
 // single: lead=1, value=idx
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 #[repr(transparent)]
-pub struct MapValue(u32);
+pub struct MapValue(pub(super) u32);
 
 impl MapValue {
     pub const EMPTY: MapValue = MapValue(0);
@@ -79,428 +111,76 @@ impl MapValue {
         self.0 & 0x7fffffff
     }
 
-    pub fn get_range<'a>(&self, map: &'a JoinHashMap) -> &'a [u32] {
+    pub fn get_range<'a>(&self, indices: &'a [u32]) -> &'a [u32] {
         let start = self.0 as usize;
-        let len = map.table.mapped_indices[start - 1] as usize;
+        let len = indices[start - 1] as usize;
         let end = start + len;
-        &map.table.mapped_indices[start..end]
+        &indices[start..end]
     }
 }
 
-const MAP_VALUE_GROUP_SIZE: usize = 8;
-
-#[derive(Clone, Copy, Default)]
-#[repr(align(64))] // ensure one group can be cached into a cache line
-struct MapValueGroup {
-    hashes: [u32; MAP_VALUE_GROUP_SIZE],
-    values: [MapValue; MAP_VALUE_GROUP_SIZE],
-}
-const _MAP_VALUE_GROUP_SIZE_CHECKER: [(); 64] = [(); size_of::<MapValueGroup>()];
-
-struct Table {
-    num_valid_items: usize,
-    map_mod_bits: u32,
-    map: UncheckedIndex<Vec<MapValueGroup>>,
-    mapped_indices: UncheckedIndex<Vec<u32>>,
-}
-
-impl Table {
-    fn create_from_key_columns(num_rows: usize, key_columns: &[ArrayRef]) -> Result<Self> {
-        assert!(
-            num_rows < 1073741824,
-            "join hash table: number of rows exceeded 2^30: {num_rows}"
-        );
-        let hashes = join_create_hashes(num_rows, key_columns);
-        Self::create_from_key_columns_and_hashes(num_rows, key_columns, hashes)
-    }
-
-    fn create_from_key_columns_and_hashes(
+pub trait JoinHashMap: Send + Sync + Debug {
+    fn data(&self) -> &JoinHashMapData;
+    fn mapped_indices(&self) -> &[u32];
+    fn num_valid_items(&self) -> usize;
+    fn exact_key_matches(&self) -> bool;
+    fn probe_batch(
+        &self,
         num_rows: usize,
-        key_columns: &[ArrayRef],
-        hashes: Vec<u32>,
-    ) -> Result<Self> {
-        dispatch!(Level::new(), simd => Self::create_from_key_columns_and_hashes_impl(simd, num_rows, key_columns, hashes))
-    }
+        keys: &[ArrayRef],
+        hash_time: &Time,
+        search_time: &Time,
+    ) -> Result<Vec<MapValue>>;
+    fn write_table(&self, w: &mut dyn Write) -> Result<()>;
 
-    #[inline(always)]
-    fn create_from_key_columns_and_hashes_impl<S: Simd>(
-        simd: S,
-        num_rows: usize,
-        key_columns: &[ArrayRef],
-        hashes: Vec<u32>,
-    ) -> Result<Self> {
-        assert!(
-            num_rows < 1073741824,
-            "join hash table: number of rows exceeded 2^30: {num_rows}"
-        );
-
-        let key_nulls: Vec<_> = key_columns
+    fn materialized_build_rows(&self) -> Result<JoinBuildRows> {
+        let data_batches = self
+            .data()
+            .data_batches
             .iter()
-            .filter_map(|col| col.logical_nulls())
-            .collect();
-        let key_is_valid = |row_idx| key_nulls.iter().all(|nulls| nulls.is_valid(row_idx));
-        let mut mapped_indices = unchecked!(vec![]);
-        let mut num_valid_items = 0;
-
-        // collect map items
-        let mut map_items = unchecked!(vec![]);
-        for (hash, chunk) in hashes
-            .into_iter()
-            .enumerate()
-            .filter(|(idx, _)| key_is_valid(*idx))
-            .map(|(idx, hash)| {
-                num_valid_items += 1;
-                (idx as u32, hash)
-            })
-            .sorted_unstable_by_key(|&(idx, hash)| (hash, idx))
-            .chunk_by(|(_, hash)| *hash)
-            .into_iter()
-        {
-            let pos = mapped_indices.len() as u32;
-            mapped_indices.push(0);
-            mapped_indices.extend(chunk.map(|(idx, _hash)| idx));
-
-            let start = pos + 1;
-            let len = mapped_indices.len() as u32 - start;
-            mapped_indices[pos as usize] = len;
-
-            map_items.push((
-                hash,
-                match len {
-                    0 => unreachable!(),
-                    1 => {
-                        let single = mapped_indices.pop().expect("missing index");
-                        let _len = mapped_indices.pop().expect("missing length");
-                        MapValue::new_single(single)
-                    }
-                    _ => MapValue::new_range(start),
-                },
-            ));
-        }
-
-        // build map
-        let map_mod_bits = (map_items.len().max(128) * 2 / MAP_VALUE_GROUP_SIZE)
-            .next_power_of_two()
-            .trailing_zeros();
-        let mut map = unchecked!(vec![MapValueGroup::default(); 1usize << map_mod_bits]);
-        let zeros = u32x8::splat(simd, 0);
-
-        macro_rules! entries {
-            [$i:expr] => (map_items[$i].0 % (1 << map_mod_bits))
-        }
-
-        const PREFETCH_AHEAD: usize = 4;
-        for i in 0..map_items.len() {
-            if i + PREFETCH_AHEAD < map_items.len() {
-                prefetch_read_data!(&map[entries![i + PREFETCH_AHEAD] as usize]);
-            }
-
-            let mut e = entries![i] as usize;
-            loop {
-                let empty_bits = u32x8::from_slice(simd, &map[e].hashes)
-                    .simd_eq(zeros)
-                    .to_bitmask();
-                if empty_bits != 0 {
-                    let empty_pos = empty_bits.trailing_zeros() as usize;
-                    map[e].hashes[empty_pos] = map_items[i].0;
-                    map[e].values[empty_pos] = map_items[i].1;
-                    break;
-                }
-                e += 1;
-                e %= 1 << map_mod_bits;
-            }
-        }
-
-        Ok(Table {
-            num_valid_items,
-            map_mod_bits,
-            map,
-            mapped_indices,
-        })
+            .map(|batch| batch.materialize())
+            .collect::<Result<Vec<_>>>()?;
+        JoinBuildRows::from_batches(data_batches)
+    }
+    fn data_schema(&self) -> SchemaRef {
+        self.data().data_schema()
+    }
+    fn num_rows(&self) -> usize {
+        self.data().num_rows()
+    }
+    fn key_columns(&self) -> &[ArrayRef] {
+        self.data().key_columns()
+    }
+    fn is_all_nulls(&self) -> bool {
+        self.num_valid_items() == 0
+    }
+    fn has_null_keys(&self) -> bool {
+        self.num_valid_items() < self.num_rows()
+    }
+    fn is_empty(&self) -> bool {
+        self.num_rows() == 0
+    }
+    fn get_range(&self, value: MapValue) -> &[u32] {
+        value.get_range(self.mapped_indices())
+    }
+    fn build_column(&self, index: usize) -> Result<LazyColumnRef> {
+        self.data().build_column(index)
+    }
+    fn gather_columns(
+        &self,
+        col_indices: &[usize],
+        row_indices: UInt32Array,
+    ) -> Result<Vec<ArrayRef>> {
+        self.data().gather_columns(col_indices, row_indices)
+    }
+    fn gather_lazy_columns(
+        &self,
+        col_indices: &[usize],
+        row_indices: UInt32Array,
+    ) -> Result<Vec<LazyColumnRef>> {
+        self.data().gather_lazy_columns(col_indices, row_indices)
     }
 
-    pub fn read_from(mut r: impl Read) -> Result<Self> {
-        // read map
-        let num_valid_items = read_len(&mut r)?;
-        let map_mod_bits = read_len(&mut r)? as u32;
-        let mut map = Vec::uninitialized_init(1usize << map_mod_bits);
-        r.read_exact(map.as_raw_bytes_mut())?;
-
-        // read mapped indices
-        let mapped_indices_len = read_len(&mut r)?;
-        let mut mapped_indices = Vec::with_capacity(mapped_indices_len);
-        for _ in 0..mapped_indices_len {
-            mapped_indices.push(read_len(&mut r)? as u32);
-        }
-
-        Ok(Self {
-            num_valid_items,
-            map_mod_bits,
-            map: unchecked!(map),
-            mapped_indices: unchecked!(mapped_indices),
-        })
-    }
-
-    pub fn write_to(self, mut w: impl Write) -> Result<()> {
-        // write map
-        write_len(self.num_valid_items, &mut w)?;
-        write_len(self.map_mod_bits as usize, &mut w)?;
-        w.write_all(self.map.as_raw_bytes())?;
-
-        // write mapped indices
-        write_len(self.mapped_indices.len(), &mut w)?;
-        for &v in self.mapped_indices.as_slice() {
-            write_len(v as usize, &mut w)?;
-        }
-        Ok(())
-    }
-
-    pub fn lookup_many(&self, hashes: Vec<u32>) -> Vec<MapValue> {
-        dispatch!(Level::new(), simd => self.lookup_many_impl(simd, hashes))
-    }
-
-    #[inline(always)]
-    fn lookup_many_impl<S: Simd>(&self, simd: S, hashes: Vec<u32>) -> Vec<MapValue> {
-        let mut hashes = unchecked!(hashes);
-        const PREFETCH_AHEAD: usize = 4;
-        let zeros = u32x8::splat(simd, 0);
-
-        macro_rules! entries {
-            [$i:expr] => (hashes[$i] % (1 << self.map_mod_bits))
-        }
-
-        macro_rules! prefetch_at {
-            ($i:expr) => {{
-                if $i < hashes.len() {
-                    prefetch_read_data!(&self.map[entries!($i) as usize]);
-                }
-            }};
-        }
-
-        for i in 0..PREFETCH_AHEAD {
-            prefetch_at!(i);
-        }
-
-        for i in 0..hashes.len() {
-            prefetch_at!(i + PREFETCH_AHEAD);
-            let mut e = entries![i] as usize;
-            loop {
-                let group_hashes = u32x8::from_slice(simd, &self.map[e].hashes);
-                let hash_matched = group_hashes.simd_eq(u32x8::splat(simd, hashes[i]));
-
-                // Fast path: check hash match first (common case).
-                //
-                // Checking the hash-match mask before the empty mask is
-                // valid because of a build-time invariant: within a
-                // `MapValueGroup`, occupied lanes are packed into a prefix —
-                // there is never an empty lane before a later occupied lane.
-                // This holds because insertion always fills the lowest empty
-                // lane (see `create_from_key_columns_and_hashes_impl`), so
-                // the first occupied lane is also the first non-empty lane.
-                // A future change that introduces tombstones/deletes or a
-                // different insertion strategy must preserve this, otherwise
-                // a hash match past a gap would be missed here.
-                let matched_bits = hash_matched.to_bitmask();
-                if matched_bits != 0 {
-                    let pos = matched_bits.trailing_zeros() as usize;
-                    hashes[i] = self.map[e].values[pos].0;
-                    break;
-                }
-
-                // Slow path: check empty slot only when no match
-                let empty_bits = group_hashes.simd_eq(zeros).to_bitmask();
-                if empty_bits != 0 {
-                    hashes[i] = MapValue::EMPTY.0;
-                    break;
-                }
-
-                e += 1;
-                e %= 1 << self.map_mod_bits;
-            }
-        }
-
-        unsafe {
-            // safety: transmute Vec<u32> to Vec<MapValue(u32)>
-            std::mem::transmute(hashes)
-        }
-    }
-}
-
-/// Build-side data shared by hash joins and nested loop joins. Rows retain their
-/// Arrow batch boundaries so variable-length columns need not be concatenated.
-pub(crate) struct JoinBuildRows {
-    // Raw broadcasts and skewed hybrid groups can span multiple physical batches.
-    data_batches: Vec<RecordBatch>,
-    // row-count prefix sums over `data_batches`, length == data_batches.len()
-    // + 1, used to resolve a global (virtual) row id into (batch_idx,
-    // local_row_idx).
-    row_offsets: Vec<u32>,
-    offset_spans: OnceLock<Vec<usize>>,
-}
-
-pub struct JoinHashMap {
-    rows: JoinBuildRows,
-    key_columns: Vec<ArrayRef>,
-    table: Table,
-}
-
-impl std::borrow::Borrow<JoinBuildRows> for JoinHashMap {
-    fn borrow(&self) -> &JoinBuildRows {
-        &self.rows
-    }
-}
-
-// safety: JoinHashMap is Send + Sync
-unsafe impl Send for JoinHashMap {}
-unsafe impl Sync for JoinHashMap {}
-
-impl Debug for JoinHashMap {
-    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        write!(f, "JoinHashMap(..)")
-    }
-}
-
-/// Evaluate `key_exprs` against every batch in `data_batches` and merge each
-/// key column into a single flat `ArrayRef` spanning all batches (using the
-/// same global row-id numbering as `row_offsets`).
-///
-/// NOTE: this still goes through `coalesce_arrays_unchecked`, so if a key
-/// column is itself Utf8/Binary and its total size across one skewed bucket
-/// exceeds 2GB, the i32 offset overflow described in `bucketed_group.rs`
-/// still applies here. This is treated as an out-of-scope, extremely rare
-/// edge case (real-world join keys are not multi-GB blobs).
-fn evaluate_merged_key_columns(
-    data_batches: &[RecordBatch],
-    key_exprs: &[PhysicalExprRef],
-) -> Result<Vec<ArrayRef>> {
-    if data_batches.len() == 1 {
-        return key_exprs
-            .iter()
-            .map(|expr| {
-                Ok(expr
-                    .evaluate(&data_batches[0])?
-                    .into_array(data_batches[0].num_rows())?)
-            })
-            .collect();
-    }
-    key_exprs
-        .iter()
-        .map(|expr| {
-            let per_batch: Vec<ArrayRef> = data_batches
-                .iter()
-                .map(|batch| Ok(expr.evaluate(batch)?.into_array(batch.num_rows())?))
-                .collect::<Result<_>>()?;
-            let data_type = per_batch[0].data_type().clone();
-            Ok(coalesce_arrays_unchecked(&data_type, &per_batch))
-        })
-        .collect()
-}
-
-impl JoinHashMap {
-    pub fn create_from_data_batch(
-        data_batch: RecordBatch,
-        key_exprs: &[PhysicalExprRef],
-    ) -> Result<Self> {
-        Self::create_from_data_batches(vec![data_batch], key_exprs)
-    }
-
-    /// Like [`Self::create_from_data_batch`], but builds a single logical
-    /// hash map spanning multiple (not coalesced) data batches. Used by
-    /// hybrid join when a bucket group is too skewed to safely coalesce
-    /// into one `RecordBatch`.
-    pub fn create_from_data_batches(
-        data_batches: Vec<RecordBatch>,
-        key_exprs: &[PhysicalExprRef],
-    ) -> Result<Self> {
-        let rows = JoinBuildRows::from_batches(data_batches)?;
-        let key_columns = evaluate_merged_key_columns(rows.data_batches(), key_exprs)?;
-        let table = Table::create_from_key_columns(rows.num_rows(), &key_columns)?;
-        Ok(Self {
-            rows,
-            key_columns,
-            table,
-        })
-    }
-
-    pub fn create_from_data_batch_and_hashes(
-        data_batch: RecordBatch,
-        key_columns: Vec<ArrayRef>,
-        hashes: Vec<u32>,
-    ) -> Result<Self> {
-        let table =
-            Table::create_from_key_columns_and_hashes(data_batch.num_rows(), &key_columns, hashes)?;
-        Ok(Self {
-            rows: JoinBuildRows::from_batches(vec![data_batch])?,
-            key_columns,
-            table,
-        })
-    }
-
-    pub fn create_empty(hash_map_schema: SchemaRef, key_exprs: &[PhysicalExprRef]) -> Result<Self> {
-        let data_batch = RecordBatch::new_empty(hash_map_schema);
-        Self::create_from_data_batch(data_batch, key_exprs)
-    }
-
-    pub fn load_from_hash_map_batch(
-        hash_map_batch: RecordBatch,
-        key_exprs: &[PhysicalExprRef],
-    ) -> Result<Self> {
-        Self::load_from_hash_map_batches(vec![hash_map_batch], key_exprs)
-    }
-
-    /// Like [`Self::load_from_hash_map_batch`], but accepts multiple
-    /// consecutive hash-map-batches belonging to the same logical bucket
-    /// group (see [`Self::into_hash_map_batches`]/`bucketed_group.rs`), or
-    /// multiple physical batches a single plain (non hybrid-join) hash map
-    /// happened to be split into during its IPC round trip. Either way,
-    /// exactly one row across all batches carries the table bytes (the
-    /// sentinel row for hybrid-join groups, row 0 for plain hash maps);
-    /// this is located by scanning every batch for its last non-null
-    /// metadata row (see [`JoinHashMap::into_hash_map_batches`]).
-    pub fn load_from_hash_map_batches(
-        hash_map_batches: Vec<RecordBatch>,
-        key_exprs: &[PhysicalExprRef],
-    ) -> Result<Self> {
-        let mut data_batches = hash_map_batches;
-
-        // Strip the metadata column from every batch and find the last non-null
-        // metadata value, which for both plain and hybrid-join groups always
-        // carries the table bytes (and the bucket id for hybrid groups).
-        let mut last_metadata: Option<Vec<u8>> = None;
-        for batch in &mut data_batches {
-            let col_idx = batch.num_columns() - 1;
-            let col = batch.remove_column(col_idx);
-            let col = col.as_binary::<i32>();
-            for i in (0..col.len()).rev() {
-                if !col.is_null(i) {
-                    last_metadata = Some(col.value(i).to_vec());
-                    break;
-                }
-            }
-        }
-
-        let last = last_metadata.ok_or_else(|| {
-            datafusion::common::DataFusionError::Execution(
-                "first hash-map-batch must carry table bytes".to_string(),
-            )
-        })?;
-        let (_, table_bytes) = decode_metadata(&last)?;
-        let table_bytes = table_bytes.expect("first hash-map-batch must carry table bytes");
-        let table = Table::read_from(&mut Cursor::new(table_bytes))?;
-
-        let key_columns = evaluate_merged_key_columns(&data_batches, key_exprs)?;
-        Ok(Self {
-            rows: JoinBuildRows::from_batches(data_batches)?,
-            key_columns,
-            table,
-        })
-    }
-
-    /// Serialize this hash map back into one or more hash-map-batches. When
-    /// `data_batches` holds a single batch (the overwhelming common case),
-    /// behaves identically to the previous single-batch `into_hash_map_batch`.
-    /// Otherwise emits one output batch per input data batch.
-    ///
     /// `group_max_bucket` should be `None` for a plain (non hybrid-join)
     /// hash map, or `Some(bucket)` when this hash map represents one
     /// bucketed-group of a hybrid (bucketed hash) join. It is encoded into
@@ -530,18 +210,19 @@ impl JoinHashMap {
     /// For non-hybrid batches the cheaper "row 0 only" sparse encoding
     /// (real SQL null elsewhere) is kept, since there is only one group and
     /// no boundary detection is needed.
-    pub fn into_hash_map_batches(self, group_max_bucket: Option<i32>) -> Result<Vec<RecordBatch>> {
-        let schema = join_hash_map_schema(&self.data_schema());
+    fn to_hash_map_batches(&self, group_max_bucket: Option<i32>) -> Result<Vec<RecordBatch>> {
+        let schema = join_hash_map_schema(&self.data().data_batches[0].schema());
         if self.num_rows() == 0 {
             return Ok(vec![RecordBatch::new_empty(schema)]);
         }
 
         let mut table_data = vec![];
-        self.table.write_to(&mut table_data)?;
+        self.write_table(&mut table_data)?;
 
-        let total_batches = self.rows.data_batches.len();
+        let total_batches = self.data().data_batches.len();
         let mut output = Vec::with_capacity(total_batches);
-        for (i, data_batch) in self.rows.data_batches.into_iter().enumerate() {
+        for (i, data_batch) in self.data().data_batches.iter().enumerate() {
+            let data_batch = data_batch.materialize()?;
             let is_last_batch = i == total_batches - 1;
             let mut metadata_col_builder = BinaryBuilder::new();
             for j in 0..data_batch.num_rows() {
@@ -584,37 +265,291 @@ impl JoinHashMap {
         }
         Ok(output)
     }
+}
+
+/// Build-side data shared by hash joins and nested loop joins. Rows retain their
+/// Arrow batch boundaries so variable-length columns need not be concatenated.
+pub struct JoinBuildRows {
+    // Raw broadcasts and skewed hybrid groups can span multiple physical batches.
+    data_batches: Vec<RecordBatch>,
+    // row-count prefix sums over `data_batches`, length == data_batches.len()
+    // + 1, used to resolve a global (virtual) row id into (batch_idx,
+    // local_row_idx).
+    row_offsets: Vec<u32>,
+    offset_spans: OnceLock<Vec<usize>>,
+}
+
+const TABLE_DISCRIMINATOR: usize = 1 << 30;
+const TABLE_MAGIC: [u8; 4] = *b"JPHM";
+const TABLE_VERSION: u8 = 2;
+
+pub(super) fn write_table_header(mut w: &mut dyn Write, kind: u8) -> Result<()> {
+    write_len(TABLE_DISCRIMINATOR, &mut w)?;
+    w.write_all(&TABLE_MAGIC)?;
+    w.write_all(&[TABLE_VERSION, kind])?;
+    Ok(())
+}
+
+fn read_join_hash_map(data: JoinHashMapData, bytes: &[u8]) -> Result<Arc<dyn JoinHashMap>> {
+    let mut r = Cursor::new(bytes);
+    let discriminator = read_len(&mut r)?;
+    if discriminator != TABLE_DISCRIMINATOR {
+        return Err(DataFusionError::Execution(
+            "unknown join table discriminator".to_owned(),
+        ));
+    }
+    let mut header = [0; 6];
+    r.read_exact(&mut header)?;
+    if header[..4] != TABLE_MAGIC || header[4] != TABLE_VERSION {
+        return Err(DataFusionError::Execution(
+            "unknown join table magic or version".to_owned(),
+        ));
+    }
+    match header[5] {
+        0 => Ok(Arc::new(JoinGeneralHashMap::read_from(
+            data,
+            &bytes[r.position() as usize..],
+        )?)),
+        1 => {
+            let key_type = data.key_columns()[0].data_type().clone();
+            Ok(Arc::new(JoinPrimHashMap::read_from(
+                data,
+                &bytes[r.position() as usize..],
+                key_type,
+            )?))
+        }
+        _ => Err(DataFusionError::Execution(
+            "unknown join table kind".to_owned(),
+        )),
+    }
+}
+
+pub fn create_join_hash_map(
+    data_batches: Vec<LazyBatchRef>,
+    keys: &[PhysicalExprRef],
+) -> Result<Arc<dyn JoinHashMap>> {
+    let data = JoinHashMapData::create_from_lazy_batches(data_batches, keys)?;
+    if supports_key_columns(data.key_columns()) {
+        Ok(Arc::new(JoinPrimHashMap::create(data)?))
+    } else {
+        Ok(Arc::new(JoinGeneralHashMap::create(data)?))
+    }
+}
+
+pub fn create_join_hash_map_from_data_batch(
+    data_batch: RecordBatch,
+    keys: &[PhysicalExprRef],
+) -> Result<Arc<dyn JoinHashMap>> {
+    create_join_hash_map_from_data_batches(vec![data_batch], keys)
+}
+
+pub fn create_join_hash_map_from_data_batches(
+    data_batches: Vec<RecordBatch>,
+    keys: &[PhysicalExprRef],
+) -> Result<Arc<dyn JoinHashMap>> {
+    create_join_hash_map(
+        data_batches
+            .into_iter()
+            .map(|batch| Arc::new(batch) as LazyBatchRef)
+            .collect(),
+        keys,
+    )
+}
+
+pub fn create_join_hash_map_with_hashes(
+    data_batch: RecordBatch,
+    key_columns: Vec<ArrayRef>,
+    hashes: Vec<u32>,
+) -> Result<Arc<dyn JoinHashMap>> {
+    let data = JoinHashMapData::create_with_key_columns(data_batch, key_columns)?;
+    Ok(Arc::new(JoinGeneralHashMap::create_with_hashes(
+        data, hashes,
+    )?))
+}
+
+pub fn create_empty_join_hash_map(
+    schema: SchemaRef,
+    keys: &[PhysicalExprRef],
+) -> Result<Arc<dyn JoinHashMap>> {
+    create_join_hash_map_from_data_batch(RecordBatch::new_empty(schema), keys)
+}
+
+pub fn load_join_hash_map(
+    batch: RecordBatch,
+    keys: &[PhysicalExprRef],
+) -> Result<Arc<dyn JoinHashMap>> {
+    load_join_hash_map_batches(vec![batch], keys)
+}
+
+pub fn load_join_hash_map_batches(
+    hash_map_batches: Vec<RecordBatch>,
+    key_exprs: &[PhysicalExprRef],
+) -> Result<Arc<dyn JoinHashMap>> {
+    let mut data_batches = hash_map_batches;
+
+    // Strip the metadata column from every batch and find the last non-null
+    // metadata value, which for both plain and hybrid-join groups always
+    // carries the table bytes (and the bucket id for hybrid groups).
+    let mut last_metadata: Option<Vec<u8>> = None;
+    for batch in &mut data_batches {
+        let col_idx = batch.num_columns() - 1;
+        let col = batch.remove_column(col_idx);
+        let col = col.as_binary::<i32>();
+        for i in (0..col.len()).rev() {
+            if !col.is_null(i) {
+                last_metadata = Some(col.value(i).to_vec());
+                break;
+            }
+        }
+    }
+
+    let last = last_metadata.ok_or_else(|| {
+        datafusion::common::DataFusionError::Execution(
+            "first hash-map-batch must carry table bytes".to_string(),
+        )
+    })?;
+    let (_, table_bytes) = decode_metadata(&last)?;
+    let table_bytes =
+        table_bytes.ok_or_else(|| DataFusionError::Execution("missing table bytes".to_owned()))?;
+
+    let data_batches = data_batches
+        .into_iter()
+        .map(|batch| Arc::new(batch) as LazyBatchRef)
+        .collect::<Vec<_>>();
+    let row_offsets = compute_row_offsets(&data_batches);
+    let key_columns = evaluate_merged_key_columns(&data_batches, key_exprs)?;
+    let build_batch = concat_batches_lazy(data_batches[0].schema(), &data_batches)?;
+    let data = JoinHashMapData {
+        data_batches,
+        build_batch,
+        row_offsets,
+        key_columns,
+    };
+    read_join_hash_map(data, table_bytes)
+}
+
+pub struct JoinHashMapData {
+    // normally a single batch; may hold multiple un-coalesced batches when a
+    // hybrid-join bucket group is too skewed to safely coalesce into one
+    // `RecordBatch` without risking a >2GB offset overflow on variable-length
+    // columns (see `crate::joins::bucketed_group`).
+    data_batches: Vec<LazyBatchRef>,
+    build_batch: LazyBatchRef,
+    // row-count prefix sums over `data_batches`, length == data_batches.len()
+    // + 1, used to resolve a global (virtual) row id into (batch_idx,
+    // local_row_idx).
+    row_offsets: Vec<u32>,
+    key_columns: Vec<ArrayRef>,
+}
+
+unsafe impl Send for JoinHashMapData {}
+unsafe impl Sync for JoinHashMapData {}
+
+impl Debug for JoinHashMapData {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        write!(f, "JoinHashMapData(..)")
+    }
+}
+
+fn compute_row_offsets(data_batches: &[LazyBatchRef]) -> Vec<u32> {
+    let mut offsets = Vec::with_capacity(data_batches.len() + 1);
+    let mut acc = 0u32;
+    offsets.push(acc);
+    for batch in data_batches {
+        acc += batch.num_rows() as u32;
+        offsets.push(acc);
+    }
+    offsets
+}
+
+/// Evaluate `key_exprs` against every batch in `data_batches` and merge each
+/// key column into a single flat `ArrayRef` spanning all batches (using the
+/// same global row-id numbering as `row_offsets`).
+///
+/// NOTE: this still goes through `coalesce_arrays_unchecked`, so if a key
+/// column is itself Utf8/Binary and its total size across one skewed bucket
+/// exceeds 2GB, the i32 offset overflow described in `bucketed_group.rs`
+/// still applies here. This is treated as an out-of-scope, extremely rare
+/// edge case (real-world join keys are not multi-GB blobs).
+fn evaluate_merged_key_columns(
+    data_batches: &[LazyBatchRef],
+    key_exprs: &[PhysicalExprRef],
+) -> Result<Vec<ArrayRef>> {
+    let per_batch = data_batches
+        .iter()
+        .map(|batch| evaluate_columns(batch.as_ref(), key_exprs))
+        .collect::<Result<Vec<_>>>()?;
+    if per_batch.len() == 1 {
+        return per_batch
+            .into_iter()
+            .next()
+            .ok_or_else(|| DataFusionError::Internal("missing join keys".to_owned()));
+    }
+    (0..key_exprs.len())
+        .map(|i| {
+            let arrays = per_batch
+                .iter()
+                .map(|cols| cols[i].clone())
+                .collect::<Vec<_>>();
+            Ok(coalesce_arrays_unchecked(arrays[0].data_type(), &arrays))
+        })
+        .collect()
+}
+
+impl JoinHashMapData {
+    fn create_from_lazy_batches(
+        data_batches: Vec<LazyBatchRef>,
+        key_exprs: &[PhysicalExprRef],
+    ) -> Result<Self> {
+        if data_batches.is_empty() {
+            return Err(DataFusionError::Execution(
+                "join hash map requires at least one batch to determine its schema".to_string(),
+            ));
+        }
+        let row_offsets = compute_row_offsets(&data_batches);
+        let key_columns = evaluate_merged_key_columns(&data_batches, key_exprs)?;
+
+        let build_batch = concat_batches_lazy(data_batches[0].schema(), &data_batches)?;
+        Ok(Self {
+            data_batches,
+            build_batch,
+            row_offsets,
+            key_columns,
+        })
+    }
+
+    fn create_with_key_columns(
+        data_batch: RecordBatch,
+        key_columns: Vec<ArrayRef>,
+    ) -> Result<Self> {
+        let data_batches = vec![Arc::new(data_batch) as LazyBatchRef];
+        let row_offsets = compute_row_offsets(&data_batches);
+
+        let build_batch = concat_batches_lazy(data_batches[0].schema(), &data_batches)?;
+        Ok(Self {
+            data_batches,
+            build_batch,
+            row_offsets,
+            key_columns,
+        })
+    }
 
     pub fn data_schema(&self) -> SchemaRef {
-        self.rows.data_batches[0].schema()
+        self.data_batches[0].schema()
     }
 
     pub fn num_rows(&self) -> usize {
-        self.rows.num_rows()
+        *self.row_offsets.last().expect("row_offsets non-empty") as usize
     }
 
     pub fn key_columns(&self) -> &[ArrayRef] {
         &self.key_columns
     }
 
-    pub fn is_all_nulls(&self) -> bool {
-        self.table.num_valid_items == 0
-    }
-
-    pub fn has_null_keys(&self) -> bool {
-        self.table.num_valid_items < self.num_rows()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.num_rows() == 0
-    }
-
-    pub fn lookup_many(&self, hashes: Vec<u32>) -> Vec<MapValue> {
-        self.table.lookup_many(hashes)
-    }
-
-    pub fn get_range(&self, map_value: MapValue) -> &[u32] {
-        map_value.get_range(self)
+    /// The build-side data column at `index`, for callers that read build
+    /// values at candidate row indices without gathering.
+    pub fn build_column(&self, index: usize) -> Result<LazyColumnRef> {
+        self.build_batch.get_column(index)
     }
 
     pub fn gather_columns(
@@ -622,7 +557,31 @@ impl JoinHashMap {
         col_indices: &[usize],
         row_indices: impl Into<UInt32Array>,
     ) -> Result<Vec<ArrayRef>> {
-        self.rows.gather_columns(col_indices, row_indices)
+        let row_indices = row_indices.into();
+        let columns = col_indices
+            .iter()
+            .map(|&index| self.build_batch.get_column(index))
+            .collect::<Result<Vec<_>>>()?;
+        take_columns(&columns, &i32_row_indices(&row_indices))
+    }
+
+    pub fn gather_lazy_columns(
+        &self,
+        col_indices: &[usize],
+        row_indices: impl Into<UInt32Array>,
+    ) -> Result<Vec<LazyColumnRef>> {
+        let row_indices = row_indices.into();
+        if is_identity_u32(&row_indices, self.num_rows()) {
+            return col_indices
+                .iter()
+                .map(|&index| self.build_batch.get_column(index))
+                .collect();
+        }
+        let indices = i32_row_indices(&row_indices);
+        let selected = self.build_batch.take(Some(col_indices), &indices)?;
+        (0..col_indices.len())
+            .map(|index| selected.get_column(index))
+            .collect()
     }
 }
 
@@ -864,19 +823,6 @@ pub fn join_table_field() -> FieldRef {
 
 /// Encode a hash-map-batch row-0 metadata value (the `~TABLE` column).
 ///
-/// Historically this column held nothing but the serialized hash table
-/// bytes (or null for "no table here"). Hybrid (bucketed hash) join needs
-/// an extra per-batch piece of information - which bucket group a batch
-/// belongs to - but the broadcast exchange's declared schema on the Scala
-/// side is fixed to `data columns + ~TABLE` (one single binary column,
-/// see `NativeBroadcastExchangeBase.broadcastSchema (hashed mode)`), so a separate
-/// `~BUCKET_END` column is not an option: whenever a batch produced by the
-/// hybrid-join fallback carried that extra column, reading it back through
-/// the broadcast exchange's IPC round trip (which decodes using the fixed
-/// declared schema) silently decoded the wrong number of columns and
-/// corrupted the whole stream.
-///
-/// Instead, both pieces of information are packed into this single binary
 /// value: `[group_max_bucket: varint (0 = None, else value+1)][has_table:
 /// varint][table_len: varint][table_bytes]` (the last two fields only
 /// present when `has_table != 0`). This keeps the declared schema
@@ -916,7 +862,14 @@ fn decode_metadata(bytes: &[u8]) -> Result<(Option<i32>, Option<&[u8]>)> {
     let table_bytes = if has_table {
         let len = read_len(&mut cursor)?;
         let start = cursor.position() as usize;
-        Some(&bytes[start..start + len])
+        let end = start
+            .checked_add(len)
+            .ok_or_else(|| DataFusionError::Execution("metadata length overflow".to_owned()))?;
+        Some(
+            bytes
+                .get(start..end)
+                .ok_or_else(|| DataFusionError::Execution("truncated metadata".to_owned()))?,
+        )
     } else {
         None
     };
@@ -927,7 +880,7 @@ fn decode_metadata(bytes: &[u8]) -> Result<(Option<i32>, Option<&[u8]>)> {
 /// by decoding **row 0** of its `~TABLE` metadata column. This is reliable
 /// even when row 0 isn't the sentinel row of its group (i.e. the batch is
 /// a non-final fragment of a multi-batch bucket group), because
-/// [`JoinHashMap::into_hash_map_batches`] always writes a non-null,
+/// [`JoinHashMap::to_hash_map_batches`] always writes a non-null,
 /// payload-less marker (`encode_metadata(None, None)`) into hybrid-join
 /// rows that aren't the sentinel, whereas a plain (non hybrid-join) batch
 /// always carries the table bytes at row 0 (`encode_metadata(None,
@@ -952,7 +905,7 @@ pub fn peek_is_hybrid_join(hash_map_batch: &RecordBatch) -> Result<bool> {
 
 /// Peek the bucket group id (if any) a hash-map-batch belongs to, by
 /// scanning its `~TABLE` metadata column backward from the last row to
-/// find the bucket sentinel (see [`JoinHashMap::into_hash_map_batches`]).
+/// find the bucket sentinel (see [`JoinHashMap::to_hash_map_batches`]).
 /// Returns `None` for a plain (non hybrid-join) batch, or for a
 /// hybrid-join batch that doesn't contain its group's sentinel row (e.g. a
 /// non-final fragment of a multi-batch bucket group) - use
@@ -981,7 +934,7 @@ pub fn peek_group_max_bucket(hash_map_batch: &RecordBatch) -> Result<Option<i32>
 /// belonging to the same logical bucket group, returned as `(bucket, slice)`
 /// pairs in original row order. A group ends at the row whose `~TABLE`
 /// metadata carries a bucket sentinel (the non-marker, non-null value
-/// written by [`JoinHashMap::into_hash_map_batches`] as the last row of
+/// written by [`JoinHashMap::to_hash_map_batches`] as the last row of
 /// every group). All rows up to and including that sentinel belong to the
 /// same group; rows after it start the next group. Payload-less marker
 /// rows (non-null but no bucket - see [`peek_is_hybrid_join`]) are treated
@@ -1018,12 +971,29 @@ pub fn split_hash_map_batch_by_group(batch: RecordBatch) -> Result<Vec<(i32, Rec
 #[cfg(test)]
 mod tests {
     use arrow::{
-        array::Int32Array,
+        array::{Int32Array, StringArray},
         datatypes::{DataType, Field, Schema},
     };
     use datafusion::physical_expr::expressions::Column;
 
     use super::*;
+    use crate::common::lazy::{ColumnBatch, column, take_lazy_columns};
+
+    #[test]
+    fn is_identity_u32_rejects_quickly_and_exactly() {
+        assert!(is_identity_u32(&UInt32Array::from(vec![0, 1, 2]), 3));
+        assert!(is_identity_u32(&UInt32Array::from(Vec::<u32>::new()), 0));
+        // first mismatch
+        assert!(!is_identity_u32(&UInt32Array::from(vec![1, 1, 2]), 3));
+        // last mismatch
+        assert!(!is_identity_u32(&UInt32Array::from(vec![0, 1, 3]), 3));
+        // middle mismatch only
+        assert!(!is_identity_u32(&UInt32Array::from(vec![0, 5, 2]), 3));
+        // length mismatch
+        assert!(!is_identity_u32(&UInt32Array::from(vec![0, 1]), 3));
+        // nulls are never identity
+        assert!(!is_identity_u32(&UInt32Array::from(vec![Some(0), None]), 2));
+    }
 
     fn int32_data_batch(values: Vec<i32>) -> RecordBatch {
         let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int32, true)]));
@@ -1067,27 +1037,100 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn loading_broadcast_batches_preserves_multiple_sources() -> Result<()> {
+        let key: PhysicalExprRef = Arc::new(Column::new("k", 0));
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("k", DataType::Int32, true),
+            Field::new("payload", DataType::Utf8, true),
+        ]));
+        let sources: [ArrayRef; 2] = [
+            Arc::new(StringArray::from(vec![Some("a"), None])),
+            Arc::new(StringArray::from(vec![Some("c"), Some("d")])),
+        ];
+        let data_batches = vec![
+            RecordBatch::try_new(
+                schema.clone(),
+                vec![Arc::new(Int32Array::from(vec![10, 20])), sources[0].clone()],
+            )?,
+            RecordBatch::try_new(
+                schema,
+                vec![Arc::new(Int32Array::from(vec![30, 40])), sources[1].clone()],
+            )?,
+        ];
+        let batches = create_join_hash_map_from_data_batches(
+            data_batches.clone(),
+            std::slice::from_ref(&key),
+        )?
+        .to_hash_map_batches(None)?;
+        assert_eq!(batches.len(), 2);
+        let map = load_join_hash_map_batches(batches, std::slice::from_ref(&key))?;
+        assert_eq!(map.data().data_batches.len(), 2);
+        assert!(!map.data().build_batch.is_materialized());
+        assert!(
+            !map.gather_lazy_columns(&[1], UInt32Array::from(vec![0, 1, 2, 3]))?[0]
+                .is_materialized()
+        );
+        for (batch, source) in map.data().data_batches.iter().zip(&sources) {
+            assert_eq!(
+                batch.get_column(1)?.materialize()?.to_data(),
+                source.to_data()
+            );
+        }
+        let counts = sources.iter().map(Arc::strong_count).collect::<Vec<_>>();
+        let first = map.gather_lazy_columns(&[1], UInt32Array::from(vec![3, 0]))?;
+        for (source, count) in sources.iter().zip(counts) {
+            assert_eq!(Arc::strong_count(source), count);
+        }
+        let second = map.gather_lazy_columns(&[1], UInt32Array::from(vec![2, 1]))?;
+        let counts = sources.iter().map(Arc::strong_count).collect::<Vec<_>>();
+        let taken = take_lazy_columns(&first, &Int32Array::from(vec![Some(1), None, Some(0)]))?;
+
+        for (source, count) in sources.iter().zip(counts) {
+            assert_eq!(Arc::strong_count(source), count);
+        }
+        drop(map);
+        assert_eq!(
+            first[0].materialize()?.as_string::<i32>(),
+            &StringArray::from(vec!["d", "a"])
+        );
+        assert_eq!(
+            second[0].materialize()?.as_string::<i32>(),
+            &StringArray::from(vec![Some("c"), None])
+        );
+        assert_eq!(
+            taken[0].materialize()?.as_string::<i32>(),
+            &StringArray::from(vec![Some("a"), None, Some("d")])
+        );
+        let hybrid =
+            create_join_hash_map_from_data_batches(data_batches, std::slice::from_ref(&key))?
+                .to_hash_map_batches(Some(1))?;
+        let hybrid = load_join_hash_map_batches(hybrid, &[key])?;
+        assert_eq!(hybrid.data().data_batches.len(), 2);
+        Ok(())
+    }
+
     /// Normal (non hybrid-join) and hybrid-join hash-map-batches must share
     /// *exactly* the same declared schema (`data columns + ~TABLE`) -
     /// otherwise reading them back through the broadcast exchange's fixed
-    /// Scala-declared schema (`NativeBroadcastExchangeBase.broadcastSchema (hashed mode)`)
+    /// Scala-declared schema (`NativeBroadcastExchangeBase.hashMapOutput`)
     /// silently decodes the wrong number of columns and corrupts the whole
     /// IPC stream. See the module-level docs on `encode_metadata`.
     #[test]
     fn normal_and_hybrid_batches_share_identical_schema() -> Result<()> {
         let key: PhysicalExprRef = Arc::new(Column::new("k", 0));
 
-        let normal_batches = JoinHashMap::create_from_data_batch(
+        let normal_batches = create_join_hash_map_from_data_batch(
             int32_data_batch(vec![1, 2, 3]),
             std::slice::from_ref(&key),
         )?
-        .into_hash_map_batches(None)?;
+        .to_hash_map_batches(None)?;
 
-        let hybrid_batches = JoinHashMap::create_from_data_batches(
+        let hybrid_batches = create_join_hash_map_from_data_batches(
             vec![int32_data_batch(vec![1, 2]), int32_data_batch(vec![3])],
             &[key],
         )?
-        .into_hash_map_batches(Some(7))?;
+        .to_hash_map_batches(Some(7))?;
 
         assert_eq!(normal_batches[0].schema(), hybrid_batches[0].schema());
         for b in normal_batches.iter().chain(hybrid_batches.iter()) {
@@ -1123,14 +1166,14 @@ mod tests {
     fn peek_is_hybrid_join_detects_first_batch_of_oversized_first_group() -> Result<()> {
         let key: PhysicalExprRef = Arc::new(Column::new("k", 0));
 
-        // multi-batch hybrid group: into_hash_map_batches(Some(_)) emits one
+        // multi-batch hybrid group: to_hash_map_batches(Some(_)) emits one
         // batch per input data batch; take the FIRST one, which (being an
         // oversized group spanning >1 batches) carries no sentinel.
-        let hybrid_batches = JoinHashMap::create_from_data_batches(
+        let hybrid_batches = create_join_hash_map_from_data_batches(
             vec![int32_data_batch(vec![1, 2]), int32_data_batch(vec![3])],
             std::slice::from_ref(&key),
         )?
-        .into_hash_map_batches(Some(7))?;
+        .to_hash_map_batches(Some(7))?;
         assert_eq!(hybrid_batches.len(), 2, "expected one batch per data batch");
         let first_batch_of_oversized_group = &hybrid_batches[0];
 
@@ -1142,8 +1185,8 @@ mod tests {
         // sanity check: a plain (non hybrid-join) batch must still be
         // correctly identified as NOT hybrid.
         let normal_batches =
-            JoinHashMap::create_from_data_batch(int32_data_batch(vec![1, 2, 3]), &[key])?
-                .into_hash_map_batches(None)?;
+            create_join_hash_map_from_data_batch(int32_data_batch(vec![1, 2, 3]), &[key])?
+                .to_hash_map_batches(None)?;
         assert!(!peek_is_hybrid_join(&normal_batches[0])?);
         Ok(())
     }
@@ -1151,16 +1194,225 @@ mod tests {
     #[test]
     fn gather_no_columns_from_multiple_batches_preserves_rows() -> Result<()> {
         let key: PhysicalExprRef = Arc::new(Column::new("k", 0));
-        let map = JoinHashMap::create_from_data_batches(
+        let map = create_join_hash_map_from_data_batches(
             vec![int32_data_batch(vec![1, 2]), int32_data_batch(vec![3])],
             &[key],
         )?;
 
         // Column pruning can remove every build-side output column while
         // the join still needs to gather matched and unmatched build rows.
-        let columns = map.gather_columns(&[], vec![Some(0), Some(2), None])?;
+        let columns = map.gather_columns(&[], UInt32Array::from(vec![Some(0), Some(2), None]))?;
         assert!(columns.is_empty());
         assert_eq!(map.num_rows(), 3);
+        Ok(())
+    }
+
+    #[test]
+    fn gather_plain_multi_batch_columns_share_output_keys() -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("k", DataType::Int32, true),
+            Field::new("payload", DataType::Utf8, true),
+        ]));
+        let batches = vec![
+            RecordBatch::try_new(
+                schema.clone(),
+                vec![
+                    Arc::new(Int32Array::from(vec![10, 20])),
+                    Arc::new(StringArray::from(vec!["a", "b"])),
+                ],
+            )?,
+            RecordBatch::try_new(
+                schema,
+                vec![
+                    Arc::new(Int32Array::from(vec![30])),
+                    Arc::new(StringArray::from(vec!["c"])),
+                ],
+            )?,
+        ];
+        let sources = batches
+            .iter()
+            .map(|batch| batch.columns().to_vec())
+            .collect::<Vec<_>>();
+        let key: PhysicalExprRef = Arc::new(Column::new("k", 0));
+        let map = create_join_hash_map_from_data_batches(batches, &[key])?;
+        for _ in 0..3 {
+            let counts = sources
+                .iter()
+                .map(|sources| sources.iter().map(Arc::strong_count).collect::<Vec<_>>())
+                .collect::<Vec<_>>();
+            let output =
+                map.gather_lazy_columns(&[0, 1], UInt32Array::from(vec![Some(2), None, Some(0)]))?;
+            for (batch_sources, counts) in sources.iter().zip(counts) {
+                for (source, count) in batch_sources.iter().zip(counts) {
+                    assert_eq!(Arc::strong_count(source), count);
+                }
+            }
+            assert_eq!(
+                output[0]
+                    .materialize()?
+                    .as_primitive::<arrow::datatypes::Int32Type>(),
+                &Int32Array::from(vec![Some(30), None, Some(10)])
+            );
+            assert_eq!(
+                output[1].materialize()?.as_string::<i32>(),
+                &StringArray::from(vec![Some("c"), None, Some("a")])
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn gather_identity_reuses_payload_buffers() -> Result<()> {
+        let batch = int32_data_batch(vec![10, 20, 30]);
+        let source = batch.column(0).clone();
+        let key: PhysicalExprRef = Arc::new(Column::new("k", 0));
+        let map = create_join_hash_map_from_data_batch(batch, &[key])?;
+        let cols = map.gather_lazy_columns(&[0, 0], UInt32Array::from(vec![0, 1, 2]))?;
+        for col in cols {
+            assert!(Arc::ptr_eq(&source, &col.materialize()?));
+        }
+        for indices in [
+            UInt32Array::from(vec![2, 1, 0]),
+            UInt32Array::from(vec![Some(0), None, Some(2)]),
+        ] {
+            assert_eq!(
+                map.gather_lazy_columns(&[0], indices.clone())?[0]
+                    .materialize()?
+                    .to_data(),
+                arrow::compute::take(source.as_ref(), &indices, None)?.to_data()
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn gather_lazy_columns_preserves_shared_source() -> Result<()> {
+        let source: ArrayRef = Arc::new(Int32Array::from(vec![Some(10), None, Some(30), Some(40)]));
+        let schema = int32_data_batch(vec![]).schema();
+        let batches = vec![
+            ColumnBatch::try_new(
+                schema.clone(),
+                vec![column(source.clone()).take_lazy(&Int32Array::from(vec![
+                    Some(2),
+                    None,
+                    Some(0),
+                ]))?],
+                3,
+            )?,
+            ColumnBatch::try_new(
+                schema,
+                vec![column(source.clone()).take_lazy(&Int32Array::from(vec![3, 1]))?],
+                2,
+            )?,
+        ];
+        let key: PhysicalExprRef = Arc::new(Column::new("k", 0));
+        let map = create_join_hash_map(batches, &[key])?;
+        let gathered = map.gather_lazy_columns(
+            &[0],
+            UInt32Array::from(vec![Some(3), Some(0), None, Some(1), Some(4), Some(2)]),
+        )?;
+        drop(map);
+        assert_eq!(Arc::strong_count(&source), 1);
+        assert_eq!(
+            gathered[0]
+                .materialize()?
+                .as_primitive::<arrow::datatypes::Int32Type>(),
+            &Int32Array::from(vec![Some(40), Some(30), None, None, None, Some(10)]),
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn gather_lazy_columns_retains_source_metadata() -> Result<()> {
+        let source: ArrayRef = Arc::new(Int32Array::from(vec![10, 20]));
+        let schema = int32_data_batch(vec![]).schema();
+        let batches = vec![
+            ColumnBatch::try_new(schema.clone(), vec![column(source.clone())], 2)?,
+            ColumnBatch::try_new(
+                schema,
+                vec![column(source.clone()).take_lazy(&Int32Array::from(vec![1, 0]))?],
+                2,
+            )?,
+            Arc::new(int32_data_batch(vec![30])) as LazyBatchRef,
+        ];
+        let key: PhysicalExprRef = Arc::new(Column::new("k", 0));
+        let map = create_join_hash_map(batches, &[key])?;
+        let gathered = map.gather_lazy_columns(&[0], UInt32Array::from(vec![0, 2, 3]))?;
+        drop(map);
+        assert_eq!(Arc::strong_count(&source), 1);
+        assert_eq!(
+            gathered[0]
+                .materialize()?
+                .as_primitive::<arrow::datatypes::Int32Type>(),
+            &Int32Array::from(vec![10, 20, 10])
+        );
+        drop(gathered);
+        assert_eq!(Arc::strong_count(&source), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn gather_lazy_columns_interleaves_selected_sources() -> Result<()> {
+        let key: PhysicalExprRef = Arc::new(Column::new("k", 0));
+        let batches = vec![
+            int32_data_batch(vec![10, 20]),
+            int32_data_batch(vec![30, 40]),
+        ];
+        let sources = batches
+            .iter()
+            .map(|batch| batch.column(0).clone())
+            .collect::<Vec<_>>();
+        let map = create_join_hash_map_from_data_batches(batches, &[key])?;
+        let indices = UInt32Array::from(vec![Some(3), None, Some(0), Some(2), Some(3)]);
+        let gathered = map.gather_lazy_columns(&[0], indices.clone())?;
+
+        for source in &sources {
+            assert!(Arc::strong_count(source) > 1);
+        }
+        let expected = Int32Array::from(vec![Some(40), None, Some(10), Some(30), Some(40)]);
+        assert_eq!(
+            gathered[0]
+                .materialize()?
+                .as_primitive::<arrow::datatypes::Int32Type>(),
+            &expected
+        );
+        assert_eq!(
+            map.gather_columns(&[0], indices)?[0].as_primitive::<arrow::datatypes::Int32Type>(),
+            &expected
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn gather_lazy_columns_handles_empty_and_null_only_selections() -> Result<()> {
+        let key: PhysicalExprRef = Arc::new(Column::new("k", 0));
+        for batches in [
+            vec![int32_data_batch(vec![])],
+            vec![int32_data_batch(vec![]), int32_data_batch(vec![])],
+            vec![
+                int32_data_batch(vec![]),
+                int32_data_batch(vec![10]),
+                int32_data_batch(vec![]),
+            ],
+        ] {
+            let map = create_join_hash_map_from_data_batches(batches, std::slice::from_ref(&key))?;
+            let empty = map.gather_lazy_columns(&[0], UInt32Array::from(Vec::<u32>::new()))?;
+            assert_eq!(empty[0].materialize()?.len(), 0);
+            assert!(
+                map.gather_lazy_columns(&[], UInt32Array::from(vec![None]))?
+                    .is_empty()
+            );
+            let nulls = map.gather_lazy_columns(&[0], UInt32Array::from(vec![None, None]))?;
+            assert_eq!(nulls[0].materialize()?.null_count(), 2);
+            if !map.is_empty() {
+                assert_eq!(
+                    map.gather_columns(&[0], UInt32Array::from(vec![0]))?[0]
+                        .as_primitive::<arrow::datatypes::Int32Type>(),
+                    &Int32Array::from(vec![10])
+                );
+            }
+        }
+        assert!(create_join_hash_map(vec![], &[key]).is_err());
         Ok(())
     }
 
@@ -1183,16 +1435,213 @@ mod tests {
         Ok(())
     }
 
+    fn probe(map: &dyn JoinHashMap, keys: &[ArrayRef]) -> Result<Vec<MapValue>> {
+        map.probe_batch(keys[0].len(), keys, &Time::default(), &Time::default())
+    }
+
+    fn batch_with_table(batch: &RecordBatch, bytes: &[u8]) -> Result<RecordBatch> {
+        let mut metadata = BinaryBuilder::new();
+        metadata.append_value(encode_metadata(None, Some(bytes)));
+        metadata.append_nulls(batch.num_rows() - 1);
+        Ok(RecordBatch::try_new(
+            join_hash_map_schema(&batch.schema()),
+            vec![
+                batch.columns().to_vec(),
+                vec![Arc::new(metadata.finish()) as ArrayRef],
+            ]
+            .concat(),
+        )?)
+    }
+
+    #[test]
+    fn primitive_and_general_round_trips() -> Result<()> {
+        let key: PhysicalExprRef = Arc::new(Column::new("k", 0));
+        let keys: ArrayRef = Arc::new(Int32Array::from(vec![Some(7), None, Some(-1), Some(7)]));
+        let batch = RecordBatch::try_new(int32_data_batch(vec![]).schema(), vec![keys.clone()])?;
+        let maps = [
+            create_join_hash_map_from_data_batch(batch.clone(), std::slice::from_ref(&key))?,
+            create_join_hash_map_with_hashes(
+                batch.clone(),
+                vec![keys.clone()],
+                join_create_hashes(4, std::slice::from_ref(&keys)),
+            )?,
+        ];
+        for (i, map) in maps.iter().enumerate() {
+            assert_eq!(map.exact_key_matches(), i == 0);
+            assert!(map.has_null_keys());
+            let hash_time = Time::default();
+            let expected = map.probe_batch(
+                keys.len(),
+                std::slice::from_ref(&keys),
+                &hash_time,
+                &Time::default(),
+            )?;
+            if map.exact_key_matches() {
+                assert_eq!(hash_time.value(), 0);
+            }
+            assert_eq!(expected[0].get_range(map.mapped_indices()), &[0, 3]);
+            assert!(expected[1].is_empty());
+            assert_eq!(expected[2].get_single(), 2);
+            let loaded = load_join_hash_map_batches(
+                map.to_hash_map_batches(None)?,
+                std::slice::from_ref(&key),
+            )?;
+            assert_eq!(loaded.exact_key_matches(), map.exact_key_matches());
+            assert_eq!(
+                probe(loaded.as_ref(), std::slice::from_ref(&keys))?,
+                expected
+            );
+            assert_eq!(loaded.get_range(expected[0]), &[0, 3]);
+            let mut bytes = vec![];
+            map.write_table(&mut bytes)?;
+            let mut cursor = Cursor::new(bytes.as_slice());
+            assert_eq!(read_len(&mut cursor)?, TABLE_DISCRIMINATOR);
+            let header = cursor.position() as usize;
+            assert_eq!(bytes[header + 4], TABLE_VERSION);
+            if map.exact_key_matches() {
+                assert_eq!(bytes.len(), header + 6 + 12 + 2 * 12 + 3 * 4);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn current_table_format_rejects_unknown_and_truncation() -> Result<()> {
+        let key: PhysicalExprRef = Arc::new(Column::new("k", 0));
+        let keys: ArrayRef = Arc::new(Int32Array::from(vec![1, 1, 2]));
+        let batch = RecordBatch::try_new(int32_data_batch(vec![]).schema(), vec![keys.clone()])?;
+        let maps = [
+            create_join_hash_map_from_data_batch(batch.clone(), std::slice::from_ref(&key))?,
+            create_join_hash_map_with_hashes(
+                batch.clone(),
+                vec![keys.clone()],
+                join_create_hashes(3, std::slice::from_ref(&keys)),
+            )?,
+        ];
+        for map in maps {
+            let mut bytes = vec![];
+            map.write_table(&mut bytes)?;
+            for end in 0..bytes.len() {
+                assert!(
+                    load_join_hash_map(
+                        batch_with_table(&batch, &bytes[..end])?,
+                        std::slice::from_ref(&key)
+                    )
+                    .is_err()
+                );
+            }
+            let mut cursor = Cursor::new(bytes.as_slice());
+            read_len(&mut cursor)?;
+            let header = cursor.position() as usize;
+            for offset in [header, header + 4, header + 5] {
+                let mut unknown = bytes.clone();
+                unknown[offset] = 255;
+                assert!(
+                    load_join_hash_map(
+                        batch_with_table(&batch, &unknown)?,
+                        std::slice::from_ref(&key)
+                    )
+                    .is_err()
+                );
+            }
+            for discriminator in [TABLE_DISCRIMINATOR - 1, TABLE_DISCRIMINATOR + 1] {
+                let mut unknown = vec![];
+                write_len(discriminator, &mut unknown)?;
+                unknown.extend_from_slice(&bytes[header..]);
+                assert!(
+                    load_join_hash_map(
+                        batch_with_table(&batch, &unknown)?,
+                        std::slice::from_ref(&key)
+                    )
+                    .is_err()
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn general_probe_aligns_composite_nulls_and_string_keys() -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Utf8, true),
+            Field::new("b", DataType::Int32, true),
+        ]));
+        let columns: Vec<ArrayRef> = vec![
+            Arc::new(StringArray::from(vec![
+                Some("x"),
+                None,
+                Some("y"),
+                Some("x"),
+                Some("x"),
+            ])),
+            Arc::new(Int32Array::from(vec![
+                Some(1),
+                Some(1),
+                None,
+                Some(1),
+                Some(2),
+            ])),
+        ];
+        let exprs: Vec<PhysicalExprRef> =
+            vec![Arc::new(Column::new("a", 0)), Arc::new(Column::new("b", 1))];
+        let map = create_join_hash_map_from_data_batch(
+            RecordBatch::try_new(schema, columns.clone())?,
+            &exprs,
+        )?;
+        assert!(!map.exact_key_matches());
+        let values = probe(map.as_ref(), &columns)?;
+        assert_eq!(values.len(), 5);
+        assert!(values[1].is_empty());
+        assert!(values[2].is_empty());
+        assert_eq!(map.get_range(values[0]), &[0, 3]);
+        assert_eq!(values[4].get_single(), 4);
+        let loaded = load_join_hash_map_batches(map.to_hash_map_batches(Some(2))?, &exprs)?;
+        assert_eq!(probe(loaded.as_ref(), &columns)?, values);
+        let missing: Vec<ArrayRef> = vec![
+            Arc::new(StringArray::from(vec![Some("z"), None])),
+            Arc::new(Int32Array::from(vec![1, 2])),
+        ];
+        assert!(
+            probe(loaded.as_ref(), &missing)?
+                .iter()
+                .all(MapValue::is_empty)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn empty_factory_and_general_null_only_probe() -> Result<()> {
+        let key: PhysicalExprRef = Arc::new(Column::new("k", 0));
+        for data_type in [DataType::Int32, DataType::Utf8] {
+            let schema = Arc::new(Schema::new(vec![Field::new("k", data_type, true)]));
+            let map = create_empty_join_hash_map(schema, std::slice::from_ref(&key))?;
+            assert!(map.is_empty());
+            assert!(map.is_all_nulls());
+            assert!(probe(map.as_ref(), map.key_columns())?.is_empty());
+            assert_eq!(map.to_hash_map_batches(None)?[0].num_rows(), 0);
+        }
+        let keys: ArrayRef = Arc::new(StringArray::from(vec![None, None] as Vec<Option<&str>>));
+        let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Utf8, true)]));
+        let map = create_join_hash_map_from_data_batch(
+            RecordBatch::try_new(schema, vec![keys.clone()])?,
+            &[key],
+        )?;
+        assert!(!map.exact_key_matches());
+        assert!(map.is_all_nulls());
+        assert_eq!(probe(map.as_ref(), &[keys])?, vec![MapValue::EMPTY; 2]);
+        Ok(())
+    }
+
     #[test]
     fn load_from_hash_map_batches_round_trips_multi_batch_group() -> Result<()> {
         let key: PhysicalExprRef = Arc::new(Column::new("k", 0));
-        let batches = JoinHashMap::create_from_data_batches(
+        let batches = create_join_hash_map_from_data_batches(
             vec![int32_data_batch(vec![1, 2]), int32_data_batch(vec![3, 1])],
             std::slice::from_ref(&key),
         )?
-        .into_hash_map_batches(Some(3))?;
+        .to_hash_map_batches(Some(3))?;
 
-        let loaded = JoinHashMap::load_from_hash_map_batches(batches, &[key])?;
+        let loaded = load_join_hash_map_batches(batches, &[key])?;
         assert_eq!(loaded.num_rows(), 4);
         Ok(())
     }

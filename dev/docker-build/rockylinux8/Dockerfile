@@ -35,9 +35,11 @@ ENV DEBIAN_FRONTEND=noninteractive
 # Update system and install base packages (no EPEL)
 # ---------------------------------------------------------------------
 RUN dnf -y update && \
-    dnf -y groupinstall "Development Tools" && \
+    # Install build tools explicitly to avoid unrelated RPM packaging dependencies.
     dnf -y install \
+        gcc gcc-c++ make \
         git curl wget unzip zip \
+        tar gzip which \
         openssl openssl-devel \
         zlib-devel pkgconfig \
         ca-certificates dnf-plugins-core && \
