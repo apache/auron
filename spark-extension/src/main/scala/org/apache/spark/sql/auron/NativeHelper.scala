@@ -195,6 +195,10 @@ object NativeHelper extends Logging {
       SQLMetrics.createNanoTimingMetric(sc, "Native.shuffle_write_total_time")),
     "shuffle_read_total_time" -> (sc =>
       SQLMetrics.createNanoTimingMetric(sc, "Native.shuffle_read_total_time")),
+    "sort_time" -> (sc => SQLMetrics.createNanoTimingMetric(sc, "Native.sort_time")),
+    "serialize_time" -> (sc => SQLMetrics.createNanoTimingMetric(sc, "Native.serialize_time")),
+    "compress_time" -> (sc => SQLMetrics.createNanoTimingMetric(sc, "Native.compress_time")),
+    "output_io_time" -> (sc => SQLMetrics.createNanoTimingMetric(sc, "Native.output_io_time")),
     "input_batch_count" -> (sc => SQLMetrics.createMetric(sc, "Native.input_batches")),
     "input_row_count" -> (sc => SQLMetrics.createMetric(sc, "Native.input_rows")),
     "input_batch_mem_size" -> (sc => SQLMetrics.createSizeMetric(sc, "Native.input_mem_bytes")))
