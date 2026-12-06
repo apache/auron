@@ -473,7 +473,8 @@ fn size_rejects_invalid_legacy_flag() {
         ],
         vec![lists.clone(), ColumnarValue::Array(flags)],
     ] {
-        let err = invoke("Spark_Size", args, DataType::Int32, 4).unwrap_err();
+        let err = invoke("Spark_Size", args, DataType::Int32, 4)
+            .expect_err("invalid legacySizeOfNull flag must fail");
         assert!(err.to_string().contains("Spark_Size: expected"), "{err}");
     }
 }
