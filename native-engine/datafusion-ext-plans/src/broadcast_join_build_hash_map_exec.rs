@@ -41,11 +41,15 @@ use futures::StreamExt;
 use once_cell::sync::OnceCell;
 
 use crate::{
-    common::{execution_context::ExecutionContext, timer_helper::TimerHelper},
+    common::{
+        execution_context::ExecutionContext,
+        optimized_batch::{ExecuteOptimizedProps, materialize_optimized_stream},
+        timer_helper::TimerHelper,
+    },
     joins::{
         bucket_repartitioner::BucketRepartitioner,
         bucketed_group::{BucketGroupBuilder, NUM_BUCKETS, append_bucket_id_column, bucket_schema},
-        join_hash_map::{JoinHashMap, join_hash_map_schema},
+        join_hash_map::{create_join_hash_map_from_data_batch, join_hash_map_schema},
     },
 };
 
@@ -127,7 +131,9 @@ impl ExecutionPlan for BroadcastJoinBuildHashMapExec {
         context: Arc<TaskContext>,
     ) -> Result<SendableRecordBatchStream> {
         let exec_ctx = ExecutionContext::new(context, partition, self.schema(), &self.metrics);
-        let input = exec_ctx.execute(&self.input)?;
+        let input = materialize_optimized_stream(
+            exec_ctx.execute_optimized(&self.input, &ExecuteOptimizedProps::default())?,
+        );
         let build_time = exec_ctx.register_timer_metric("build_time");
         execute_build_hash_map(input, self.keys.clone(), exec_ctx, build_time)
     }
@@ -187,8 +193,8 @@ pub fn execute_build_hash_map(
             if !fallback_to_hybrid_join {
                 let data_batch =
                     coalesce_batches_unchecked(data_schema, &std::mem::take(&mut staging_batches));
-                let hash_map = JoinHashMap::create_from_data_batch(data_batch, &keys)?;
-                for hash_map_batch in hash_map.into_hash_map_batches(None)? {
+                let hash_map = create_join_hash_map_from_data_batch(data_batch, &keys)?;
+                for hash_map_batch in hash_map.to_hash_map_batches(None)? {
                     sender.send(hash_map_batch).await;
                 }
                 exec_ctx
@@ -269,7 +275,6 @@ mod tests {
     use super::*;
     use crate::{
         broadcast_join_exec::BroadcastJoinExec,
-        common::column_pruning::ExecuteWithColumnPruning,
         joins::{
             ColumnIndex, JoinFilter,
             bucketed_group::{BucketGroupBuilder, append_bucket_id_column},
@@ -296,11 +301,11 @@ mod tests {
             vec![Arc::new(Int32Array::from(probe_values.clone()))],
         )?;
         // Mark this hash-map batch as a hybrid group covering every bucket.
-        let built = JoinHashMap::create_from_data_batch(
+        let built = create_join_hash_map_from_data_batch(
             RecordBatch::try_new(schema.clone(), vec![Arc::new(Int32Array::from(vec![-1]))])?,
             &[],
         )?
-        .into_hash_map_batches(Some(NUM_BUCKETS as i32 - 1))?
+        .to_hash_map_batches(Some(NUM_BUCKETS as i32 - 1))?
         .into_iter()
         .next()
         .expect("build group");
@@ -383,11 +388,11 @@ mod tests {
             vec![Arc::new(Int32Array::from_iter_values((0..1 << 21).rev()))],
         )?;
         let build_values = Int32Array::from(vec![0, 2, 4]);
-        let built = JoinHashMap::create_from_data_batch(
+        let built = create_join_hash_map_from_data_batch(
             RecordBatch::try_new(schema.clone(), vec![Arc::new(build_values.clone())])?,
             &[Arc::new(Column::new("v", 0))],
         )?
-        .into_hash_map_batches(Some(NUM_BUCKETS as i32 - 1))?
+        .to_hash_map_batches(Some(NUM_BUCKETS as i32 - 1))?
         .into_iter()
         .next()
         .expect("build group");
@@ -565,7 +570,7 @@ mod tests {
                     batches[1].schema().field(0).clone(),
                 ])),
             };
-            let join = BroadcastJoinExec::try_new(
+            let join: Arc<dyn ExecutionPlan> = Arc::new(BroadcastJoinExec::try_new(
                 schema.clone(),
                 left,
                 right,
@@ -580,13 +585,23 @@ mod tests {
                 None,
                 false,
                 Some(filter),
-            )?;
+            )?);
             for projection in [
                 (0..schema.fields().len()).collect::<Vec<_>>(),
                 vec![schema.fields().len() - 1],
                 vec![],
             ] {
-                let output = collect(join.execute_projected(0, ctx.clone(), &projection)?).await?;
+                let exec_ctx = ExecutionContext::new(
+                    ctx.clone(),
+                    0,
+                    Arc::new(join.schema().project(&projection)?),
+                    &ExecutionPlanMetricsSet::new(),
+                );
+                let output = collect(materialize_optimized_stream(exec_ctx.execute_optimized(
+                    &join,
+                    &ExecuteOptimizedProps::default().with_projection(projection.clone()),
+                )?))
+                .await?;
                 let mut actual = vec![];
                 for batch in output {
                     for row in 0..batch.num_rows() {
