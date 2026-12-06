@@ -19,6 +19,7 @@ package org.apache.auron
 import org.apache.spark.sql.{AuronQueryTest, Row}
 import org.apache.spark.sql.auron.NativeRDD
 import org.apache.spark.sql.auron.join.JoinBuildSides.{JoinBuildLeft, JoinBuildRight}
+import org.apache.spark.sql.catalyst.expressions.Cast
 import org.apache.spark.sql.execution.auron.plan.NativeFilterBase
 import org.apache.spark.sql.execution.auron.plan.NativeOrcScanBase
 import org.apache.spark.sql.execution.auron.plan.NativeParquetScanBase
@@ -1126,6 +1127,28 @@ class AuronQuerySuite extends AuronQueryTest with BaseAuronSQLSuite with AuronSQ
             }.isDefined,
             plan.toString)
         }
+      }
+    }
+  }
+
+  test("ANSI broadcast left join evaluates probe keys when all build keys are NULL") {
+    assume(AuronTestUtils.isSparkV33OrGreater, "CAST_INVALID_INPUT requires Spark 3.3 or later")
+    withSQLConf(
+      "spark.sql.ansi.enabled" -> "true",
+      "spark.sql.adaptive.enabled" -> "false",
+      "spark.sql.constraintPropagation.enabled" -> "false") {
+      withTable("ansi_join_probe", "ansi_join_build") {
+        sql("CREATE TABLE ansi_join_probe USING parquet AS SELECT 'invalid-timestamp' AS s")
+        sql("CREATE TABLE ansi_join_build USING parquet AS SELECT CAST(NULL AS TIMESTAMP) AS k")
+        val df = sql("""
+          |SELECT /*+ BROADCAST(b) */ p.s, b.k
+          |FROM ansi_join_probe p LEFT JOIN ansi_join_build b ON CAST(p.s AS TIMESTAMP) = b.k
+          |""".stripMargin)
+        val plan = df.queryExecution.executedPlan
+        val nativeJoin = plan.collectFirst { case join: NativeBroadcastJoinExec => join }
+        assert(nativeJoin.exists(_.leftKeys.exists(_.isInstanceOf[Cast])), plan.toString)
+        val error = intercept[Exception](df.collect())
+        assert(error.getMessage.contains("CAST_INVALID_INPUT"), error.toString)
       }
     }
   }

@@ -1210,7 +1210,7 @@ mod fuzztest {
     use crate::joins::bucketed_group::{BucketGroupBuilder, append_bucket_id_column};
 
     #[tokio::test]
-    async fn no_valid_build_keys_skip_probe_key_evaluation() -> Result<()> {
+    async fn no_valid_build_keys_preserve_join_results() -> Result<()> {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
         use arrow::array::AsArray;
@@ -1284,7 +1284,8 @@ mod fuzztest {
                             .all(|b| b.column(1).as_boolean().true_count() == 0)
                     );
                 }
-                assert_eq!(evaluations.load(Ordering::Relaxed), 0);
+                let expected_calls = if jt == Full { 1 } else { 0 };
+                assert_eq!(evaluations.swap(0, Ordering::Relaxed), expected_calls);
             }
         }
         Ok(())
