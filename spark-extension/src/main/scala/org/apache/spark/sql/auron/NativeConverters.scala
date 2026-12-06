@@ -365,8 +365,9 @@ object NativeConverters extends Logging {
     // MakeTimestamp uses different decimal-seconds conversions in Spark's two execution modes.
     val scalarMode =
       if (isMakeTimestamp) {
-        if (SQLConf.get.getConf(SQLConf.CODEGEN_FACTORY_MODE) == "NO_CODEGEN") "interpreted"
-        else "projection"
+        // Spark 4.1 changed the factory mode from a string to an enum.
+        val factoryMode = SQLConf.get.getConf(SQLConf.CODEGEN_FACTORY_MODE).toString
+        if (factoryMode == "NO_CODEGEN") "interpreted" else "projection"
       } else if (fallbackEvaluationMode == "grouped_fused") "direct"
       else "interpreted"
     val serialized = serializeExpression(
