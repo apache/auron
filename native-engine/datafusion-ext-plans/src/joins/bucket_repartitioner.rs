@@ -86,6 +86,9 @@ impl BucketRepartitioner {
         num_buckets: usize,
     ) -> Self {
         let partition_id = exec_ctx.partition_id();
+        let sort_time = exec_ctx.register_timer_metric("sort_time");
+        let serialize_time = exec_ctx.register_timer_metric("serialize_time");
+        let compress_time = exec_ctx.register_timer_metric("compress_time");
         Self {
             exec_ctx,
             mem_consumer_info: OnceCell::new(),
@@ -95,6 +98,9 @@ impl BucketRepartitioner {
                 Partitioning::BucketPartitioning(bucket_col_idx, num_buckets),
                 partition_id,
                 Time::new(),
+                sort_time,
+                serialize_time,
+                compress_time,
             )),
             spills: Mutex::default(),
         }
@@ -149,9 +155,19 @@ impl BucketRepartitioner {
                 move |sender| async move {
                     if !data.is_empty() {
                         let mut iter = data.into_sorted_batches()?;
-                        while let Some((_bucket_id, batch_iter)) = iter.next_partition_chunk() {
-                            for batch in batch_iter {
-                                sender.send(batch).await;
+                        while let Some((_group, runs)) = iter.next_partitions_chunk() {
+                            // runs carry one bucket each - consumers split by
+                            // the ~BUCKET column
+                            for run in runs {
+                                for piece in run.pieces {
+                                    let batch = RecordBatch::try_new_with_options(
+                                        schema.clone(),
+                                        piece.cols,
+                                        &RecordBatchOptions::new()
+                                            .with_row_count(Some(piece.num_rows)),
+                                    )?;
+                                    sender.send(batch).await;
+                                }
                             }
                         }
                     }

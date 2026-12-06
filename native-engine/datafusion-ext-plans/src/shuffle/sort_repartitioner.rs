@@ -63,6 +63,9 @@ impl SortShuffleRepartitioner {
     ) -> Self {
         let partition_id = exec_ctx.partition_id();
         let num_output_partitions = partitioning.partition_count();
+        let sort_time = exec_ctx.register_timer_metric("sort_time");
+        let serialize_time = exec_ctx.register_timer_metric("serialize_time");
+        let compress_time = exec_ctx.register_timer_metric("compress_time");
         Self {
             exec_ctx,
             mem_consumer_info: OnceCell::new(),
@@ -72,6 +75,9 @@ impl SortShuffleRepartitioner {
                 partitioning,
                 partition_id,
                 output_io_time.clone(),
+                sort_time,
+                serialize_time,
+                compress_time,
             )),
             spills: Mutex::default(),
             num_output_partitions,

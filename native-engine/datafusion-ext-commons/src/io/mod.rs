@@ -20,7 +20,7 @@ use arrow::{
     datatypes::SchemaRef,
     record_batch::RecordBatch,
 };
-pub use batch_serde::{read_array, write_array};
+pub use batch_serde::{WriteBatchRequest, read_array, write_array, write_batches_coalesced};
 use datafusion::common::Result;
 pub use scalar_serde::{read_scalar, write_scalar};
 

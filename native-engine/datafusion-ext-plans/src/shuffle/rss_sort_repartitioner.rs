@@ -43,6 +43,9 @@ impl RssSortShuffleRepartitioner {
         rss_partition_writer: GlobalRef,
         partitioning: Partitioning,
         output_io_time: Time,
+        sort_time: Time,
+        serialize_time: Time,
+        compress_time: Time,
     ) -> Self {
         Self {
             mem_consumer_info: OnceCell::new(),
@@ -50,6 +53,9 @@ impl RssSortShuffleRepartitioner {
                 partitioning,
                 partition_id,
                 output_io_time,
+                sort_time,
+                serialize_time,
+                compress_time,
             )),
             rss: rss_partition_writer,
         }

@@ -49,7 +49,8 @@ use crate::{
         acc::AccTable,
         agg::IdxSelection,
         agg_ctx::AggContext,
-        agg_hash_map::AggHashMap,
+        agg_hash_map::{AggHashMap, AggKeys},
+        agg_row_based_hash_map::AggRowBasedHashMap,
         spark_udaf_wrapper::{AccUDAFBufferRowsColumn, SparkUDAFWrapper},
     },
     common::{
@@ -166,20 +167,20 @@ impl AggTable {
             let num_records = in_mem.num_records();
             let mem_used = in_mem.mem_used();
             let output_batch_size = compute_suggested_batch_size_for_output(mem_used, num_records);
-            let hashing_data = if let InMemData::Hashing(hashing_data) = in_mem.data {
+            let mut hashing_data = if let InMemData::Hashing(hashing_data) = in_mem.data {
                 hashing_data
             } else {
                 unreachable!("expect HashingData");
             };
             let mut acc_table = hashing_data.acc_table;
-            let mut keys = hashing_data.map.into_keys();
+            let mut keys = hashing_data.map.take_keys();
 
             // output in reversed order, so we can truncate records and free
             // memory as soon as possible
             for begin in (0..num_records).step_by(output_batch_size).rev() {
                 let end = std::cmp::min(begin + output_batch_size, num_records);
                 let batch = self.agg_ctx.convert_records_to_batch(
-                    &keys[begin..end],
+                    keys.slice(begin..end),
                     &mut acc_table,
                     IdxSelection::Range(begin, end),
                 )?;
@@ -245,7 +246,7 @@ impl AggTable {
             RadixQueue::new(cursors, num_spill_buckets);
         assert!(cursors.len() > 0);
 
-        let mut map = AggHashMap::default();
+        let mut map = AggRowBasedHashMap::default();
         let mut acc_table = self.agg_ctx.create_acc_table(0);
 
         while let cur_bucket_idx = cursors.peek().cur_bucket_idx
@@ -257,7 +258,7 @@ impl AggTable {
             {
                 // merge records of current bucket
                 let (mut bucket_acc_table, bucket_key_rows) = min_cursor.read_bucket()?;
-                let map_indices = map.upsert_records(bucket_key_rows);
+                let map_indices = map.upsert_records(AggKeys::OwnedRows(bucket_key_rows));
                 let udaf_indices_cache = OnceCell::new();
 
                 for (agg_idx, agg) in self.agg_ctx.aggs.iter().enumerate() {
@@ -286,7 +287,7 @@ impl AggTable {
             for begin in (0..keys.len()).step_by(batch_size) {
                 let end = std::cmp::min(begin + batch_size, keys.len());
                 let batch = self.agg_ctx.convert_records_to_batch(
-                    &keys[begin..end],
+                    keys.slice(begin..end),
                     &mut acc_table,
                     IdxSelection::Range(begin, end),
                 )?;
@@ -473,7 +474,7 @@ impl InMemTable {
 pub struct HashingData {
     agg_ctx: Arc<AggContext>,
     acc_table: AccTable,
-    map: AggHashMap,
+    map: Box<dyn AggHashMap>,
     num_input_records: usize,
     hashing_time: Time,
 }
@@ -490,7 +491,7 @@ impl HashingData {
 
         Ok(Self {
             acc_table,
-            map: AggHashMap::default(),
+            map: agg_ctx.create_agg_hash_map(),
             num_input_records: 0,
             agg_ctx,
             hashing_time,
@@ -509,7 +510,7 @@ impl HashingData {
 
     fn mem_used(&self) -> usize {
         let mut mem_used = 0;
-        mem_used += self.map.mem_size(); // hash map memory usage
+        mem_used += self.map.mem_used(); // hash map memory usage
         mem_used += self.acc_table.mem_size(); // acc table memory usage
         mem_used += self.num_records() * size_of::<(u32, u32)>(); // sorting indices memory usage
         mem_used += self.num_records() * size_of::<u64>(); // overheads
@@ -522,13 +523,9 @@ impl HashingData {
         let num_rows = batch.num_rows();
         self.num_input_records += num_rows;
 
-        let grouping_rows = self.agg_ctx.create_grouping_rows(&batch)?;
-        let record_indices = self.map.upsert_records(
-            grouping_rows
-                .iter()
-                .map(|row| row.as_ref().as_raw_bytes())
-                .collect(),
-        );
+        let record_indices = self
+            .agg_ctx
+            .upsert_batch_to_map(self.map.as_mut(), &batch)?;
         self.agg_ctx.update_batch_to_acc_table(
             &batch,
             &mut self.acc_table,
@@ -537,13 +534,13 @@ impl HashingData {
         Ok(())
     }
 
-    fn try_into_spill(self, spill: &mut Box<dyn Spill>, spill_idx: usize) -> Result<()> {
+    fn try_into_spill(mut self, spill: &mut Box<dyn Spill>, spill_idx: usize) -> Result<()> {
         let bucket_batch_size =
             compute_suggested_batch_size_for_kway_merge(self.mem_used(), self.num_records());
 
         // sort all records using radix sort on hashcodes of keys
         let num_spill_buckets = self.agg_ctx.num_spill_buckets(self.mem_used());
-        let key_rows = self.map.into_keys();
+        let key_rows = self.agg_ctx.key_set_into_owned_rows(self.map.take_keys())?;
         let mut acc_table = self.acc_table;
         let mut entries = key_rows
             .iter()

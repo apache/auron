@@ -127,6 +127,9 @@ impl ExecutionPlan for RssShuffleWriterExec {
     ) -> Result<SendableRecordBatchStream> {
         let exec_ctx = ExecutionContext::new(context, partition, self.schema(), &self.metrics);
         let output_io_time = exec_ctx.register_timer_metric("output_io_time");
+        let sort_time = exec_ctx.register_timer_metric("sort_time");
+        let serialize_time = exec_ctx.register_timer_metric("serialize_time");
+        let compress_time = exec_ctx.register_timer_metric("compress_time");
 
         let resource_id = jni_new_string!(&self.rss_partition_writer_resource_id)?;
         let rss_partition_writer_local = jni_call_static!(
@@ -146,6 +149,9 @@ impl ExecutionPlan for RssShuffleWriterExec {
                     rss_partition_writer,
                     self.partitioning.clone(),
                     output_io_time,
+                    sort_time,
+                    serialize_time,
+                    compress_time,
                 ));
                 MemManager::register_consumer(partitioner.clone(), true);
                 partitioner
@@ -172,6 +178,9 @@ impl ExecutionPlan for RssShuffleWriterExec {
                     rss_partition_writer,
                     self.partitioning.clone(),
                     output_io_time,
+                    sort_time,
+                    serialize_time,
+                    compress_time,
                 ));
                 MemManager::register_consumer(partitioner.clone(), true);
                 partitioner

@@ -86,7 +86,8 @@ use crate::{
         filter_read_columns,
         join_filter::JoinFilter as PreparedJoinFilter,
         join_hash_map::{
-            JoinBuildRows, JoinHashMap, join_data_schema, join_hash_map_schema,
+            JoinBuildRows, JoinHashMap, create_empty_join_hash_map, create_join_hash_map,
+            join_data_schema, join_hash_map_schema, load_join_hash_map_batches,
             peek_is_hybrid_join, split_hash_map_batch_by_group,
         },
         join_utils::{JoinType, JoinType::*},
@@ -153,7 +154,8 @@ impl BroadcastJoinExec {
         })
     }
 
-    /// Consume the original Arrow batches supplied by an identity broadcast exchange.
+    /// Consume the original Arrow batches supplied by an identity broadcast
+    /// exchange.
     pub fn with_broadcast_rows(mut self) -> Result<Self> {
         if self.build_input == BuildInput::Local
             || !self.on.is_empty()
@@ -186,7 +188,8 @@ impl BroadcastJoinExec {
         self.broadcast_side
     }
 
-    // Built hash maps append a private table column, absent from join input rows.
+    // Built hash maps append a private table column, absent from join input
+    // rows.
     fn data_schemas(&self) -> (SchemaRef, SchemaRef) {
         let left = self.left.schema();
         let right = self.right.schema();
@@ -429,7 +432,7 @@ impl DisplayAs for BroadcastJoinExec {
 fn create_joiner(
     broadcast_side: JoinSide,
     join_params: JoinParams,
-    map: Arc<JoinHashMap>,
+    map: Arc<dyn JoinHashMap>,
     sender: Arc<WrappedLazyBatchSender>,
 ) -> Result<Pin<Box<dyn Joiner + Send>>> {
     if join_params.left_keys.is_empty() {
@@ -758,11 +761,11 @@ async fn run_hybrid_join(
         let group_batches = std::mem::take(&mut current_group_batches);
 
         let total_rows: usize = group_batches.iter().map(|b| b.num_rows()).sum();
-        let map = Arc::new(if total_rows == 0 {
-            JoinHashMap::create_empty(hash_map_schema.clone(), &map_keys)?
+        let map = if total_rows == 0 {
+            create_empty_join_hash_map(hash_map_schema.clone(), &map_keys)?
         } else {
-            JoinHashMap::load_from_hash_map_batches(group_batches, &map_keys)?
-        });
+            load_join_hash_map_batches(group_batches, &map_keys)?
+        };
         // NULL-aware anti joins have one key. Its NULLs are in bucket 0,
         // so they are encountered before any probe rows can be emitted.
         if join_params.is_null_aware_anti_join && map.has_null_keys() {
@@ -829,7 +832,7 @@ async fn run_hybrid_join(
     // virtual tail group: probe rows with no matching build-side group must
     // still be visited once, to preserve outer/anti/existence semantics.
     if pending_probe.is_some() || !probe_exhausted {
-        let empty_map = Arc::new(JoinHashMap::create_empty(hash_map_schema, &map_keys)?);
+        let empty_map = create_empty_join_hash_map(hash_map_schema, &map_keys)?;
         let mut joiner = create_joiner(broadcast_side, join_params, empty_map, sender)?;
 
         if let Some(pending) = pending_probe.take() {
@@ -1114,14 +1117,15 @@ async fn collect_lazy_build(
     }
     build_time.with_timer(|| {
         let batch = concat_batches(schema, &batches)?;
-        Ok(CollectJoinHashMapResult::Map(Arc::new(
-            JoinHashMap::create_from_lazy_batches(vec![batch], keys)?,
-        )))
+        Ok(CollectJoinHashMapResult::Map(create_join_hash_map(
+            vec![batch],
+            keys,
+        )?))
     })
 }
 
 enum CollectJoinHashMapResult {
-    Map(Arc<JoinHashMap>),
+    Map(Arc<dyn JoinHashMap>),
     BucketedGroups(Pin<Box<Peekable<SendableRecordBatchStream>>>),
 }
 
@@ -1179,7 +1183,7 @@ async fn collect_join_hash_map_without_caching(
     let hash_map_schema = input.get_ref().schema();
     // The build exec's schema is always `data columns + ~TABLE` whether or not
     // it fell back to hybrid join, so detect the fallback by decoding the
-    // bucket-group id that `JoinHashMap::into_hash_map_batches` packs into
+    // bucket-group id that `JoinHashMap::to_hash_map_batches` packs into
     // `~TABLE`'s metadata. `peek_is_hybrid_join` answers from just row 0 of one
     // batch, so it works even when the first group spans multiple batches.
     let is_bucketed_group_join = if let Some(Ok(batch)) = input.as_mut().peek().await {
@@ -1195,13 +1199,13 @@ async fn collect_join_hash_map_without_caching(
     build_time.with_timer(|| {
         let total_rows: usize = hash_map_batches.iter().map(|b| b.num_rows()).sum();
         let join_hash_map = if total_rows == 0 {
-            JoinHashMap::create_empty(hash_map_schema, key_exprs)?
+            create_empty_join_hash_map(hash_map_schema, key_exprs)?
         } else {
             // Logically one group, but IpcReaderExec may still emit several
             // physical batches (it coalesces to a threshold, never to one).
-            JoinHashMap::load_from_hash_map_batches(hash_map_batches, key_exprs)?
+            load_join_hash_map_batches(hash_map_batches, key_exprs)?
         };
-        Ok(CollectJoinHashMapResult::Map(Arc::new(join_hash_map)))
+        Ok(CollectJoinHashMapResult::Map(join_hash_map))
     })
 }
 
@@ -1248,17 +1252,27 @@ async fn get_cached_join_hash_map<Fut: Future<Output = Result<CollectJoinHashMap
     cached_id: &str,
     init: impl FnOnce() -> Fut,
 ) -> Result<CollectJoinHashMapResult> {
-    static CACHED_JOIN_HASH_MAP: BuildCache<JoinHashMap> = OnceCell::new();
-    let slot = cache_slot(&CACHED_JOIN_HASH_MAP, cached_id);
+    type Slot = Arc<tokio::sync::Mutex<Option<Weak<dyn JoinHashMap>>>>;
+    static CACHED_JOIN_HASH_MAP: OnceCell<Mutex<HashMap<String, Slot>>> = OnceCell::new();
+    let slot = {
+        let mut slots = CACHED_JOIN_HASH_MAP.get_or_init(Mutex::default).lock();
+        slots.retain(|_, slot| {
+            Arc::strong_count(slot) > 1
+                || slot
+                    .try_lock()
+                    .is_ok_and(|value| value.as_ref().is_some_and(|weak| weak.strong_count() > 0))
+        });
+        slots.entry(cached_id.to_owned()).or_default().clone()
+    };
     let mut slot = slot.lock().await;
-    if let Some(cached) = slot.upgrade() {
+    if let Some(cached) = slot.as_ref().and_then(Weak::upgrade) {
         log::info!("got cached broadcast join hash map: ${cached_id}");
         Ok(CollectJoinHashMapResult::Map(cached))
     } else {
         log::info!("collecting broadcast join hash map: ${cached_id}");
         match init().await? {
             CollectJoinHashMapResult::Map(map) => {
-                *slot = Arc::downgrade(&map);
+                *slot = Some(Arc::downgrade(&map));
                 Ok(CollectJoinHashMapResult::Map(map))
             }
             CollectJoinHashMapResult::BucketedGroups(stream) => {
@@ -1288,7 +1302,12 @@ mod fuzztest {
     use rand::{Rng, RngExt, SeedableRng};
 
     use super::*;
-    use crate::joins::bucketed_group::{BucketGroupBuilder, append_bucket_id_column};
+    use crate::joins::{
+        bucketed_group::{BucketGroupBuilder, append_bucket_id_column},
+        join_hash_map::{
+            create_join_hash_map_from_data_batch, create_join_hash_map_from_data_batches,
+        },
+    };
 
     fn gen_batch(prefix: &str, rng: &mut impl Rng, n: usize, key_range: i32) -> RecordBatch {
         let schema = Arc::new(Schema::new(vec![
@@ -1362,11 +1381,12 @@ mod fuzztest {
         )?))
     }
 
-    /// Re-chunk hash-map-batches with different, row-count-based boundaries that
-    /// freely merge rows from adjacent logical groups into one physical batch -
-    /// what `IpcReaderExec` does to a broadcast exchange's stream on the read
-    /// side. This is the scenario the sentinel-row encoding exists to survive
-    /// and that `build_bucketed_groups`'s original batch boundaries miss.
+    /// Re-chunk hash-map-batches with different, row-count-based boundaries
+    /// that freely merge rows from adjacent logical groups into one
+    /// physical batch - what `IpcReaderExec` does to a broadcast exchange's
+    /// stream on the read side. This is the scenario the sentinel-row
+    /// encoding exists to survive and that `build_bucketed_groups`'s
+    /// original batch boundaries miss.
     fn simulate_ipc_reader_coalesce(
         groups: Vec<RecordBatch>,
         schema: SchemaRef,
@@ -1555,11 +1575,11 @@ mod fuzztest {
                     let groups = if path == "hybrid" {
                         build_bucketed_group_batches(build.clone(), key.clone(), 1)?
                     } else {
-                        JoinHashMap::create_from_data_batch(
+                        create_join_hash_map_from_data_batch(
                             build.clone(),
                             std::slice::from_ref(&key),
                         )?
-                        .into_hash_map_batches(None)?
+                        .to_hash_map_batches(None)?
                     };
                     Arc::new(TestMemoryExec::try_new(
                         &[groups],
@@ -1657,8 +1677,8 @@ mod fuzztest {
             let other = batch_for_lazy_chain("r", vec![0], vec![43])?;
             sources.push(other.column(1).clone());
             let key: PhysicalExprRef = Arc::new(Column::new("rk", 0));
-            let batches = JoinHashMap::create_from_data_batches(vec![right, other], &[key])?
-                .into_hash_map_batches(None)?;
+            let batches = create_join_hash_map_from_data_batches(vec![right, other], &[key])?
+                .to_hash_map_batches(None)?;
             Arc::new(TestMemoryExec::try_new(
                 &[batches],
                 join_hash_map_schema(&right_schema),
@@ -1813,8 +1833,9 @@ mod fuzztest {
 
     /// Like `fuzztest_hybrid_join_matches_direct_hash_join`, but re-chunks the
     /// build batches across their original group boundaries first (see
-    /// `simulate_ipc_reader_coalesce`), stressing `split_hash_map_batch_by_group`
-    /// / `peek_is_hybrid_join` / the sentinel-row encoding.
+    /// `simulate_ipc_reader_coalesce`), stressing
+    /// `split_hash_map_batch_by_group` / `peek_is_hybrid_join` / the
+    /// sentinel-row encoding.
     #[tokio::test]
     async fn fuzztest_hybrid_join_with_coalesced_build_batches_matches_direct_hash_join()
     -> Result<()> {
@@ -1891,17 +1912,17 @@ mod fuzztest {
         out
     }
 
-    /// Verify that a forced hybrid join with `required_reserved_order` preserves
-    /// the probe side's row order, against a plain in-memory hash join as the
-    /// reference. Only join-type/broadcast-side combos where the probe side
-    /// drives output order are exercised.
+    /// Verify that a forced hybrid join with `required_reserved_order`
+    /// preserves the probe side's row order, against a plain in-memory hash
+    /// join as the reference. Only join-type/broadcast-side combos where
+    /// the probe side drives output order are exercised.
     ///
     /// Checked invariant: grouping consecutive output rows by probe row id, the
     /// id sequence must match the reference and each group must hold the same
-    /// multiset of rows. Ties among multiple build matches for one probe row are
-    /// unordered (hash map iteration order differs between the reference's
-    /// single map and the hybrid join's per-group maps); unmatched build-only
-    /// rows are compared as an unordered tail.
+    /// multiset of rows. Ties among multiple build matches for one probe row
+    /// are unordered (hash map iteration order differs between the
+    /// reference's single map and the hybrid join's per-group maps);
+    /// unmatched build-only rows are compared as an unordered tail.
     async fn run_one_reserved_order(seed: u64, simulate_reader_coalesce: bool) -> Result<()> {
         let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
         let left_n = rng.random_range(1..40);

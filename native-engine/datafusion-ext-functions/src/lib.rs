@@ -76,6 +76,7 @@ pub fn create_auron_ext_function(
         "Spark_ArrayUnion" => shared_function!(spark_array::array_union),
         "Spark_ArrayIntersect" => shared_function!(spark_array::array_intersect),
         "Spark_ArrayContains" => shared_function!(spark_array::array_contains),
+        "Spark_ArrayPosition" => shared_function!(spark_array::array_position),
         "Spark_ArraysOverlap" => shared_function!(spark_array::arrays_overlap),
         "Spark_ArrayReverse" => shared_function!(spark_array::array_reverse),
         "Spark_ArrayFlatten" => shared_function!(spark_array::array_flatten),
@@ -108,6 +109,7 @@ pub fn create_auron_ext_function(
         "Spark_Second" => shared_function!(spark_dates::spark_second),
         "Spark_MakeDate" => shared_function!(spark_dates::spark_make_date),
         "Spark_MonthsBetween" => shared_function!(spark_dates::spark_months_between),
+        "Spark_FromUnixTime" => shared_function!(spark_dates::spark_from_unixtime),
         "Spark_BrickhouseArrayUnion" => shared_function!(brickhouse::array_union::array_union),
         "Spark_NormalizeNanAndZero" => {
             shared_function!(spark_normalize_nan_and_zero::spark_normalize_nan_and_zero)

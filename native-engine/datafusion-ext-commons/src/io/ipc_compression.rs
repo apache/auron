@@ -30,7 +30,7 @@ use zstd::stream::{raw, raw::Operation, zio};
 
 use crate::{
     df_execution_err,
-    io::{read_one_batch, write_one_batch},
+    io::{WriteBatchRequest, read_one_batch, write_batches_coalesced, write_one_batch},
 };
 
 /// Block-level compressor used by [`IpcCompressionWriter`]. Unlike
@@ -118,6 +118,20 @@ impl<W: Write> IpcCompressionWriter<W> {
             return Ok(());
         }
         write_one_batch(num_rows, cols, &mut self.block_writer)?;
+        self.after_block_written()
+    }
+
+    /// Fused concat + serialize: writes `batches` as one logical record batch
+    /// without materializing the concatenation (see [`write_batches_coalesced`]).
+    pub fn write_batches_coalesced(&mut self, batches: &[WriteBatchRequest]) -> Result<()> {
+        if batches.iter().map(|b| b.num_rows).sum::<usize>() == 0 {
+            return Ok(());
+        }
+        write_batches_coalesced(batches, &mut self.block_writer)?;
+        self.after_block_written()
+    }
+
+    fn after_block_written(&mut self) -> Result<()> {
         self.block_empty = false;
 
         let buf_len = self.shared_buf.inner().len();

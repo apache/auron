@@ -15,12 +15,16 @@
 
 pub mod acc;
 pub mod agg;
+pub mod agg_binary_hash_map;
 pub mod agg_ctx;
 pub mod agg_hash_map;
+pub mod agg_prim_hash_map;
+pub mod agg_row_based_hash_map;
 pub mod agg_table;
 pub mod avg;
 pub mod bloom_filter;
 pub mod brickhouse;
+pub mod byte_key_table;
 pub mod collect;
 pub mod count;
 pub mod first;
