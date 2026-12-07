@@ -32,6 +32,7 @@ exclude = [
     "dev/vendors/packages/arrow-rs",
     "dev/vendors/packages/serde_json",
     "dev/vendors/packages/orc-rust",
+    "dev/vendors/packages/sonic-rs",
 ]
 
 [workspace.package]
@@ -188,7 +189,7 @@ prost-reflect = "0.16.4"
 rand = "0.10"
 rand_distr = "0.6"
 smallvec = "2.0.0-alpha.11"
-sonic-rs = "0.5.8"
+sonic-rs = "=0.5.10"
 tempfile = "3"
 tokio = "1.52.3"
 tonic-build = "0.13.1"
@@ -227,3 +228,6 @@ parquet = { path = "./dev/vendors/packages/arrow-rs/parquet"}
 
 # serde_json: branch=v1.0.96-auron
 serde_json = { path = "./dev/vendors/packages/serde_json" }
+
+# Strict multi-path extraction on the pinned sonic-rs release.
+sonic-rs = { path = "./dev/vendors/packages/sonic-rs" }
