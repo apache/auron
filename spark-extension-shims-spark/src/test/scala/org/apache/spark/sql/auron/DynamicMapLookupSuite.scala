@@ -125,7 +125,12 @@ class DynamicMapLookupSuite extends AuronQueryTest with BaseAuronSQLSuite {
             }
             val causes = Iterator.iterate[Throwable](failure)(_.getCause).takeWhile(_ != null)
             assert(
-              causes.exists(e => e.toString.contains("Failed to execute user defined function")))
+              causes.exists { cause =>
+                val message = cause.toString
+                message.contains("[FAILED_EXECUTE_UDF]") ||
+                message.contains("Failed to execute user defined function")
+              },
+              failure)
           }
         }
       }
