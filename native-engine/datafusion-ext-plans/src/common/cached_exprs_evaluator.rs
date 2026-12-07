@@ -922,11 +922,13 @@ mod tests {
         ];
         let (exprs, _) = transform_to_cached_exprs(&exprs)?;
         let cached_parse = |expr: &PhysicalExprRef| {
-            let parse = expr.children()[0].downcast_ref::<CachedExpr>().unwrap();
+            let parse = expr.children()[0]
+                .downcast_ref::<CachedExpr>()
+                .expect("the JSON extraction should read from a cached parse");
             let udf = parse
                 .orig_expr
                 .downcast_ref::<ScalarFunctionExpr>()
-                .unwrap();
+                .expect("the cached expression should wrap the JSON parser UDF");
             (parse.id, udf.fun().clone())
         };
         let (id_a, shared) = cached_parse(&exprs[0]);
