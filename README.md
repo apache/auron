@@ -123,10 +123,14 @@ the table's files already contain field IDs. The reason is recorded in
 `auron.never.convert.reason`; tables without name mapping remain eligible for
 native scans.
 
-Auron evaluates `m[key_column]` natively for deterministic lookups with a
-string or integral key column when Spark returns null for a missing key.
-Lookups with computed keys use the existing expression fallback. In a projection such as
-`SELECT m[k] = 'active', m[k] = 'new'`, both comparisons can reuse the lookup.
+Auron translates the map and key in `m[key]` as ordinary child expressions.
+The native lookup evaluates computed keys only on rows with a non-null map.
+Floating-point keys compare `-0.0` and `+0.0` as equal. A missing key returns
+`NULL`. On Spark 3.1–3.3, this assumes `spark.sql.ansi.enabled=false`.
+In a native projection such as `SELECT m[k] = 'active', m[k] = 'new'`, the
+comparisons can share the lookup when each operand is a column or a literal.
+Inside a JVM fallback call, identical native arguments can share one input,
+including repeated lookups with computed keys.
 
 ## Native conversion diagnostics in the Spark UI
 

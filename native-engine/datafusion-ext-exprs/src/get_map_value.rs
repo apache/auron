@@ -25,13 +25,16 @@ use arrow::{
     record_batch::RecordBatch,
 };
 use datafusion::{
-    common::{Result, ScalarValue},
+    common::{Result, ScalarValue, utils::normalize_float_zero},
     logical_expr::ColumnarValue,
-    physical_expr::{PhysicalExpr, PhysicalExprRef},
+    physical_expr::{
+        PhysicalExpr, PhysicalExprRef,
+        expressions::{Column, Literal},
+    },
 };
 use datafusion_ext_commons::{df_execution_err, df_unimplemented_err};
 
-/// Looks up a literal or column key in each row of a map.
+/// Looks up a key expression in each row of a map.
 #[derive(Debug, Eq, Hash)]
 pub struct GetMapValueExpr {
     arg: PhysicalExprRef,
@@ -76,13 +79,27 @@ impl PhysicalExpr for GetMapValueExpr {
             return Ok(null_result());
         }
 
-        let key = self.key_expr.evaluate(batch)?;
+        let key = if let Some(validity) = map.nulls()
+            && validity.null_count() > 0
+            && !self.key_expr.is::<Column>()
+            && !self.key_expr.is::<Literal>()
+        {
+            // Spark skips the key on null-map rows. Columns and literals already hold their values.
+            self.key_expr
+                .evaluate_selection(batch, &BooleanArray::from(validity.inner().clone()))?
+        } else {
+            self.key_expr.evaluate(batch)?
+        };
         let (keys, key_stride) = match key {
             ColumnarValue::Scalar(key) if key.is_null() => return Ok(null_result()),
             ColumnarValue::Scalar(key) => (key.to_array()?, 0),
             ColumnarValue::Array(keys) => (keys, 1),
         };
-        let compare = make_comparator(map.keys(), &keys, SortOptions::default())?;
+        let compare = make_comparator(
+            &normalize_signed_zeros(map.keys())?,
+            &normalize_signed_zeros(&keys)?,
+            SortOptions::default(),
+        )?;
         let offsets = map.value_offsets();
         let indices = UInt32Array::from_iter((0..rows).map(|row| {
             let map_row = row * map_stride;
@@ -114,6 +131,29 @@ impl PhysicalExpr for GetMapValueExpr {
     fn fmt_sql(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         write!(f, "fmt_sql not used")
     }
+}
+
+/// Arrow orders signed zeros separately, including inside array and struct keys.
+fn normalize_signed_zeros(array: &ArrayRef) -> Result<ArrayRef> {
+    let ty = array.data_type();
+    if !ty.is_nested() && !matches!(ty, DataType::Dictionary(..) | DataType::RunEndEncoded(..)) {
+        return Ok(normalize_float_zero(array));
+    }
+    let data = array.to_data();
+    let mut changed = None;
+    for (i, child) in data.child_data().iter().enumerate() {
+        let original = make_array(child.clone());
+        let normalized = normalize_signed_zeros(&original)?;
+        if !Arc::ptr_eq(&original, &normalized) {
+            changed.get_or_insert_with(|| data.child_data().to_vec())[i] = normalized.to_data();
+        }
+    }
+    let Some(children) = changed else {
+        return Ok(Arc::clone(array));
+    };
+    Ok(make_array(
+        data.into_builder().child_data(children).build()?,
+    ))
 }
 
 /// A scalar map is already a one-row Arrow array. Reuse its offsets for every lookup.
@@ -151,7 +191,8 @@ mod test {
     use arrow::{
         array::*,
         buffer::Buffer,
-        datatypes::{DataType, Field, ToByteSlice},
+        compute::CastOptions,
+        datatypes::{DataType, Field, Float64Type, ToByteSlice},
         record_batch::RecordBatch,
     };
     use datafusion::{
@@ -160,11 +201,106 @@ mod test {
         logical_expr::ColumnarValue,
         physical_plan::{
             PhysicalExpr,
-            expressions::{Column, Literal},
+            expressions::{CastExpr, Column, Literal},
         },
     };
 
     use super::{GetMapValueExpr, map_rows};
+
+    #[test]
+    fn null_maps_skip_failing_keys_in_a_mixed_batch() -> datafusion::common::Result<()> {
+        let mut maps = MapBuilder::new(None, Int32Builder::new(), StringBuilder::new());
+        for valid in [false, true, false, true, true] {
+            if valid {
+                maps.keys().append_value(1);
+                maps.values().append_value("hit");
+            }
+            maps.append(valid)?;
+        }
+        let batch = RecordBatch::try_from_iter(vec![
+            ("map", Arc::new(maps.finish()) as ArrayRef),
+            (
+                "key",
+                Arc::new(StringArray::from(vec!["bad", "1", "bad", "2", "bad"])) as ArrayRef,
+            ),
+        ])?;
+        let lookup = GetMapValueExpr::new(
+            Arc::new(Column::new("map", 0)),
+            Arc::new(CastExpr::new(
+                Arc::new(Column::new("key", 1)),
+                DataType::Int32,
+                Some(CastOptions {
+                    safe: false,
+                    ..Default::default()
+                }),
+            )),
+        );
+        let slice = batch.slice(1, 3);
+        assert_eq!(
+            lookup.evaluate(&slice)?.into_array(3)?.as_ref(),
+            &StringArray::from(vec![Some("hit"), None, None])
+        );
+        assert_eq!(
+            lookup
+                .evaluate(&batch.slice(0, 1))?
+                .into_array(1)?
+                .null_count(),
+            1
+        );
+        assert!(lookup.evaluate(&batch).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn signed_zero_and_nan_match_in_float_keys() -> datafusion::common::Result<()> {
+        let mut maps = MapBuilder::new(None, Float32Builder::new(), StringBuilder::new());
+        for (key, value) in [(-0.0, "zero"), (f32::from_bits(0xffc0_0001), "nan")] {
+            maps.keys().append_value(key);
+            maps.values().append_value(value);
+        }
+        maps.append(true)?;
+        let map = Arc::new(Literal::new(ScalarValue::Map(Arc::new(maps.finish()))));
+        let keys = Float32Array::from(vec![0.0, f32::NAN, 1.0]);
+        let batch = RecordBatch::try_from_iter(vec![("key", Arc::new(keys) as ArrayRef)])?;
+        let lookup = GetMapValueExpr::new(map.clone(), Arc::new(Column::new("key", 0)));
+        assert_eq!(
+            lookup.evaluate(&batch)?.into_array(3)?.as_ref(),
+            &StringArray::from(vec![Some("zero"), Some("nan"), None])
+        );
+        let literal = GetMapValueExpr::new(map, Arc::new(Literal::new(0.0_f32.into())));
+        assert_eq!(
+            literal.evaluate(&batch)?.into_array(3)?.as_ref(),
+            &StringArray::from(vec!["zero"; 3])
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn signed_zero_matches_inside_list_keys() -> datafusion::common::Result<()> {
+        let mut maps = MapBuilder::new(
+            None,
+            ListBuilder::new(Float64Builder::new()),
+            StringBuilder::new(),
+        );
+        maps.keys().values().append_value(0.0);
+        maps.keys().append(true);
+        maps.values().append_value("hit");
+        maps.append(true)?;
+        let map = Arc::new(Literal::new(ScalarValue::Map(Arc::new(maps.finish()))));
+        let keys = ListArray::from_iter_primitive::<Float64Type, _, _>([
+            Some(vec![Some(1.0)]),
+            Some(vec![Some(-0.0)]),
+            Some(vec![None]),
+        ]);
+        let batch =
+            RecordBatch::try_from_iter(vec![("key", Arc::new(keys) as ArrayRef)])?.slice(1, 2);
+        let lookup = GetMapValueExpr::new(map, Arc::new(Column::new("key", 0)));
+        assert_eq!(
+            lookup.evaluate(&batch)?.into_array(2)?.as_ref(),
+            &StringArray::from(vec![Some("hit"), None])
+        );
+        Ok(())
+    }
 
     #[test]
     fn dynamic_string_lookup() -> datafusion::common::Result<()> {

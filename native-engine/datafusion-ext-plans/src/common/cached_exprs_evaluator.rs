@@ -49,7 +49,9 @@ use datafusion::{
 use datafusion_ext_commons::{
     arrow::cast::cast, downcast_any, downcast_any_dyn, uda::UserDefinedArray,
 };
-use datafusion_ext_exprs::spark_udf_wrapper::SparkUDFWrapperExpr;
+use datafusion_ext_exprs::{
+    get_map_value::GetMapValueExpr, spark_udf_wrapper::SparkUDFWrapperExpr,
+};
 use itertools::Itertools;
 use parking_lot::Mutex;
 
@@ -332,6 +334,16 @@ impl<'a> BatchState<'a> {
     }
 }
 
+fn contains_computed_map_lookup(expr: &PhysicalExprRef) -> bool {
+    let children = expr.children();
+    if expr.is::<GetMapValueExpr>() {
+        return children
+            .into_iter()
+            .any(|child| !child.is::<Column>() && !child.is::<Literal>());
+    }
+    children.into_iter().any(contains_computed_map_lookup)
+}
+
 struct FusedOutput {
     expr_index: usize,
     ordinals: Vec<usize>,
@@ -349,6 +361,7 @@ fn fuse_projection_fallbacks(
     let options = |expr: &PhysicalExprRef| {
         expr.downcast_ref::<SparkUDFWrapperExpr>()
             .and_then(SparkUDFWrapperExpr::fusion_options)
+            .filter(|_| !contains_computed_map_lookup(expr))
     };
     for run in exprs.chunk_by(|a, b| options(a) == options(b)) {
         let start = end;
@@ -400,6 +413,9 @@ fn transform_to_cached_exprs(exprs: &[PhysicalExprRef]) -> Result<(Vec<PhysicalE
             .entry(ExprKey(expr.clone()))
             .and_modify(|count| *count += 1)
             .or_insert(1);
+        if expr.is::<GetMapValueExpr>() {
+            return;
+        }
         expr.children()
             .iter()
             .for_each(|child| count(&child, expr_counts));
@@ -427,8 +443,13 @@ fn transform_to_cached_exprs(exprs: &[PhysicalExprRef]) -> Result<(Vec<PhysicalE
         // insert exprs with occurrences more than its parent
         let expr_key = ExprKey(expr.clone());
         let current_count = expr_counts.get(&expr_key).cloned().unwrap_or(0);
-        if current_count > parent_count {
+        if current_count > parent_count && !contains_computed_map_lookup(expr) {
             dups.insert(expr_key);
+        }
+
+        // Computed map operands may be nondeterministic or evaluated on a subset of rows.
+        if expr.is::<GetMapValueExpr>() {
+            return;
         }
 
         // traverse children, excluding exprs with short circuiting evaluation
@@ -487,7 +508,9 @@ fn transform_to_cached_exprs(exprs: &[PhysicalExprRef]) -> Result<(Vec<PhysicalE
         let current_cache_id = cached_expr_ids.get(&expr_key).cloned();
 
         // transform children
-        let transformed_expr = if matches!(downcast_any_dyn!(expr, CaseExpr), Ok(_))
+        let transformed_expr = if expr.is::<GetMapValueExpr>() {
+            expr
+        } else if matches!(downcast_any_dyn!(expr, CaseExpr), Ok(_))
             || matches!(downcast_any_dyn!(expr, SCAndExpr), Ok(_))
             || matches!(downcast_any_dyn!(expr, SCOrExpr), Ok(_))
             || matches!(downcast_any_dyn!(expr, BinaryExpr), Ok(e) if e.op() == &Operator::And)
@@ -1106,6 +1129,48 @@ mod tests {
     }
 
     #[test]
+    fn map_key_subset_does_not_populate_the_full_batch_cache() -> Result<()> {
+        use arrow::array::{Int32Builder, MapBuilder};
+
+        let mut maps = MapBuilder::new(None, Int32Builder::new(), Int32Builder::new());
+        for i in 0..4 {
+            if i % 2 == 1 {
+                maps.keys().append_value((i + 1) * 2);
+                maps.values().append_value(i);
+            }
+            maps.append(i % 2 == 1)?;
+        }
+        let batch = RecordBatch::try_from_iter(vec![
+            ("v", batch()?.column(0).clone()),
+            ("m", Arc::new(maps.finish()) as ArrayRef),
+        ])?;
+        let key = Arc::new(BinaryExpr::new(
+            increment(),
+            Operator::Multiply,
+            Arc::new(Literal::new(2_i32.into())),
+        ));
+        let lookup = Arc::new(GetMapValueExpr::new(Arc::new(Column::new("m", 1)), key));
+        let output = CachedExprsEvaluator::try_new(
+            vec![],
+            vec![lookup, increment()],
+            Arc::new(Schema::new(vec![
+                Field::new("lookup", DataType::Int32, true),
+                Field::new("increment", DataType::Int32, false),
+            ])),
+        )?
+        .filter_project(&batch)?;
+        assert_eq!(
+            output.column(0).as_ref(),
+            &Int32Array::from(vec![None, Some(1), None, Some(3)])
+        );
+        assert_eq!(
+            output.column(1).as_ref(),
+            &Int32Array::from(vec![1, 2, 3, 4])
+        );
+        Ok(())
+    }
+
+    #[test]
     fn case_subset_does_not_reuse_full_domain_cache() -> Result<()> {
         let batch = batch()?;
         let condition: PhysicalExprRef = Arc::new(BinaryExpr::new(
@@ -1192,6 +1257,55 @@ mod tests {
             .expect("scalar fallback")
             .with_fusion_options(field_budget, true),
         )
+    }
+
+    #[test]
+    fn only_map_lookups_with_column_or_literal_operands_are_shared() -> Result<()> {
+        use arrow::array::{Int32Builder, MapBuilder};
+
+        let map: PhysicalExprRef = Arc::new(Column::new("m", 0));
+        let key: PhysicalExprRef = Arc::new(Column::new("k", 1));
+        let mut maps = MapBuilder::new(None, Int32Builder::new(), Int32Builder::new());
+        maps.append(true)?;
+        let literal_map: PhysicalExprRef =
+            Arc::new(Literal::new(ScalarValue::Map(Arc::new(maps.finish()))));
+        let literal_key: PhysicalExprRef = Arc::new(Literal::new(1_i32.into()));
+        let computed_key = Arc::new(BinaryExpr::new(
+            key.clone(),
+            Operator::Plus,
+            literal_key.clone(),
+        ));
+        let computed_map = Arc::new(CaseExpr::try_new(
+            None,
+            vec![(Arc::new(Column::new("condition", 2)), map.clone())],
+            Some(literal_map.clone()),
+        )?);
+
+        for (arg, key, reusable) in [
+            (map.clone(), key.clone(), true),
+            (map.clone(), literal_key.clone(), true),
+            (literal_map.clone(), key.clone(), true),
+            (literal_map, literal_key.clone(), true),
+            (map, computed_key, false),
+            (computed_map, key, false),
+        ] {
+            let lookup: PhysicalExprRef = Arc::new(GetMapValueExpr::new(arg, key));
+            let parent: PhysicalExprRef = Arc::new(BinaryExpr::new(
+                lookup.clone(),
+                Operator::Eq,
+                literal_key.clone(),
+            ));
+            let (_, cache) = transform_to_cached_exprs(&[lookup, parent.clone(), parent.clone()])?;
+            assert_eq!(cache.values.lock().len(), if reusable { 2 } else { 0 });
+
+            let wrappers = vec![
+                fallback(0, 3).with_new_children(vec![parent.clone()])?,
+                fallback(1, 3).with_new_children(vec![parent])?,
+            ];
+            let (_, groups) = fuse_projection_fallbacks(wrappers);
+            assert_eq!(groups.len(), usize::from(reusable));
+        }
+        Ok(())
     }
 
     #[test]
