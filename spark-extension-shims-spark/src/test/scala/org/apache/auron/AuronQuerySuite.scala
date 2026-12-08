@@ -1156,7 +1156,7 @@ class AuronQuerySuite extends AuronQueryTest with BaseAuronSQLSuite with AuronSQ
   }
 
   test("ANSI broadcast left join evaluates probe keys when all build keys are NULL") {
-    assume(AuronTestUtils.isSparkV33OrGreater, "CAST_INVALID_INPUT requires Spark 3.3 or later")
+    assume(AuronTestUtils.isSparkV33OrGreater, "This test requires Spark 3.3 or later")
     withSQLConf(
       "spark.sql.ansi.enabled" -> "true",
       "spark.sql.adaptive.enabled" -> "false",
@@ -1172,7 +1172,9 @@ class AuronQuerySuite extends AuronQueryTest with BaseAuronSQLSuite with AuronSQ
         val nativeJoin = plan.collectFirst { case join: NativeBroadcastJoinExec => join }
         assert(nativeJoin.exists(_.leftKeys.exists(_.isInstanceOf[Cast])), plan.toString)
         val error = intercept[Exception](df.collect())
-        assert(error.getMessage.contains("CAST_INVALID_INPUT"), error.toString)
+        val message = error.toString
+        assert(message.contains("invalid-timestamp"), message)
+        assert(message.contains("cannot be cast to \"TIMESTAMP\""), message)
       }
     }
   }
