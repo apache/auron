@@ -46,6 +46,7 @@ VENDOR_DEFS=(
   "arrow-rs|https://github.com/apache/arrow-rs.git|59.2.0"
   "orc-rust|https://github.com/datafusion-contrib/orc-rust.git|v0.7.1"
   "serde_json|https://github.com/serde-rs/json.git|v1.0.96"
+  "sonic-rs|https://github.com/cloudwego/sonic-rs.git|v0.5.10"
 )
 
 vendor_lookup() {
