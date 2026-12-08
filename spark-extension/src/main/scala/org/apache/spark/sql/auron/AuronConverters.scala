@@ -620,7 +620,7 @@ object AuronConverters extends Logging {
     def runtimeSize(plan: SparkPlan): Option[BigInt] = plan match {
       case stage: QueryStageExec => stage.computeStats().map(_.sizeInBytes)
       case _: NativeSortBase | _: SortExec | _: NativeRenameColumnsBase | _: ConvertToNativeBase |
-          _: InputAdapter =>
+          _: InputAdapter | _: ForceNativeExecutionWrapperBase =>
         runtimeSize(plan.children.head)
       case reader if Seq("AQEShuffleRead", "CustomShuffleReader").contains(reader.nodeName) =>
         runtimeSize(reader.children.head)
