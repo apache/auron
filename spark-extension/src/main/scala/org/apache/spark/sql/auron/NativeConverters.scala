@@ -348,6 +348,7 @@ object NativeConverters extends Logging {
             BoundReference(nextBindIndex, p.dataType, p.nullable))
         } catch {
           case _: Exception | _: NotImplementedError =>
+            // we assume ansi is always false, otherwise we shoudl consider cast here
             p.mapChildren(bind(_, preserveInputs || p.isInstanceOf[FromUnixTime]))
         }
     }
@@ -1315,15 +1316,13 @@ object NativeConverters extends Logging {
               .setKey(convertExpr(Literal(ordinalValue.longValue() + 1, LongType)).getLiteral))
         }
 
-      case e: GetMapValue if e.key.isInstanceOf[Literal] =>
-        val value = e.key.asInstanceOf[Literal].value
-        val dataType = e.key.asInstanceOf[Literal].dataType
+      case e: GetMapValue =>
         buildExprNode {
           _.setGetMapValueExpr(
             pb.PhysicalGetMapValueExprNode
               .newBuilder()
               .setExpr(convertExprWithFallback(e.child, isPruningExpr, fallback))
-              .setKey(convertExpr(Literal(value, dataType)).getLiteral))
+              .setKeyExpr(convertExprWithFallback(e.key, isPruningExpr, fallback)))
         }
 
       case e: GetStructField =>

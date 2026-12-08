@@ -1088,7 +1088,7 @@ impl PhysicalPlanner {
             }
             ExprType::GetMapValueExpr(e) => {
                 let expr = self.try_parse_physical_expr_box_required(&e.expr, input_schema)?;
-                let key = convert_required!(e.key)?;
+                let key = self.try_parse_physical_expr_box_required(&e.key_expr, input_schema)?;
                 Arc::new(GetMapValueExpr::new(expr, key))
             }
             ExprType::StringStartsWithExpr(e) => {
