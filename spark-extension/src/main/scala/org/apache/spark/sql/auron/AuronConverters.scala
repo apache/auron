@@ -146,6 +146,13 @@ object AuronConverters extends Logging {
   private val supportedShuffleManagers: Seq[String] =
     Seq("AuronShuffleManager", "AuronUniffleShuffleManager", "AuronCelebornShuffleManager")
 
+  private val supportedParquetFileFormats: Set[String] =
+    Set("org.apache.spark.sql.execution.datasources.parquet.ParquetFileFormat")
+
+  private val supportedOrcFileFormats: Set[String] = Set(
+    "org.apache.spark.sql.execution.datasources.orc.OrcFileFormat",
+    "org.apache.spark.sql.hive.orc.OrcFileFormat")
+
   def supportedShuffleManager: Boolean = {
     val name = SQLConf.get.getConfString(
       config.SHUFFLE_MANAGER.key,
@@ -550,7 +557,7 @@ object AuronConverters extends Logging {
         "dataFilters" -> dataFilters,
         "tableIdentifier" -> tableIdentifier))
     relation.fileFormat match {
-      case p if p.getClass.getName.endsWith("ParquetFileFormat") =>
+      case p if supportedParquetFileFormats.contains(p.getClass.getName) =>
         assert(enableScanParquet)
         if (!enableScanParquetTimestamp) {
           assert(
@@ -561,7 +568,7 @@ object AuronConverters extends Logging {
               "or remove timestamp columns from the query.")
         }
         addRenameColumnsExec(Shims.get.createNativeParquetScanExec(exec))
-      case p if p.getClass.getName.endsWith("OrcFileFormat") =>
+      case p if supportedOrcFileFormats.contains(p.getClass.getName) =>
         assert(enableScanOrc)
         if (!enableScanOrcTimestamp) {
           assert(
