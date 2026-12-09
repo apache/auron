@@ -9,8 +9,8 @@ AdaptiveSparkPlan (165)
                +- ShuffleQueryStage (101), Statistics(X)
                   +- NativeShuffleExchange (100)
                      +- NativeHashAggregate (99)
-                        +- NativeProject (98)
-                           +- NativeExpand (97)
+                        +- NativeExpand (98)
+                           +- NativeProject (97)
                               +- NativeProject (96)
                                  +- NativeSortMergeJoin Inner (95)
                                     :- NativeSort (86)
@@ -573,50 +573,50 @@ Join condition: None
 Output [11]: [cs_quantity#5, cs_list_price#6, cs_sales_price#7, cs_coupon_amt#8, cs_net_profit#9, cd_dep_count#13, c_birth_year#18, i_item_id#27, ca_country#23, ca_state#22, ca_county#21]
 Input [13]: [cs_item_sk#4, cs_quantity#5, cs_list_price#6, cs_sales_price#7, cs_coupon_amt#8, cs_net_profit#9, cd_dep_count#13, c_birth_year#18, ca_county#21, ca_state#22, ca_country#23, #26#26, #27#27]
 
-(97) NativeExpand
+(97) NativeProject
+Output [11]: [i_item_id#27, ca_country#23, ca_state#22, ca_county#21, cast(cs_quantity#5 as decimal(12,2)) AS _c5#28, cast(cs_list_price#6 as decimal(12,2)) AS _c6#29, cast(cs_coupon_amt#8 as decimal(12,2)) AS _c7#30, cast(cs_sales_price#7 as decimal(12,2)) AS _c8#31, cast(cs_net_profit#9 as decimal(12,2)) AS _c9#32, cast(c_birth_year#18 as decimal(12,2)) AS _c10#33, cast(cd_dep_count#13 as decimal(12,2)) AS _c11#34]
 Input [11]: [cs_quantity#5, cs_list_price#6, cs_sales_price#7, cs_coupon_amt#8, cs_net_profit#9, cd_dep_count#13, c_birth_year#18, i_item_id#27, ca_country#23, ca_state#22, ca_county#21]
-Arguments: [[cs_quantity#5, cs_list_price#6, cs_sales_price#7, cs_coupon_amt#8, cs_net_profit#9, cd_dep_count#13, c_birth_year#18, i_item_id#27, ca_country#23, ca_state#22, ca_county#21, 0], [cs_quantity#5, cs_list_price#6, cs_sales_price#7, cs_coupon_amt#8, cs_net_profit#9, cd_dep_count#13, c_birth_year#18, i_item_id#27, ca_country#23, ca_state#22, null, 1], [cs_quantity#5, cs_list_price#6, cs_sales_price#7, cs_coupon_amt#8, cs_net_profit#9, cd_dep_count#13, c_birth_year#18, i_item_id#27, ca_country#23, null, null, 3], [cs_quantity#5, cs_list_price#6, cs_sales_price#7, cs_coupon_amt#8, cs_net_profit#9, cd_dep_count#13, c_birth_year#18, i_item_id#27, null, null, null, 7], [cs_quantity#5, cs_list_price#6, cs_sales_price#7, cs_coupon_amt#8, cs_net_profit#9, cd_dep_count#13, c_birth_year#18, null, null, null, null, 15]], [cs_quantity#5, cs_list_price#6, cs_sales_price#7, cs_coupon_amt#8, cs_net_profit#9, cd_dep_count#13, c_birth_year#18, i_item_id#28, ca_country#29, ca_state#30, ca_county#31, spark_grouping_id#32]
 
-(98) NativeProject
-Output [12]: [i_item_id#28 AS i_item_id#28, ca_country#29 AS ca_country#29, ca_state#30 AS ca_state#30, ca_county#31 AS ca_county#31, spark_grouping_id#32 AS spark_grouping_id#32, cast(cs_quantity#5 as decimal(12,2)) AS _c5#33, cast(cs_list_price#6 as decimal(12,2)) AS _c6#34, cast(cs_coupon_amt#8 as decimal(12,2)) AS _c7#35, cast(cs_sales_price#7 as decimal(12,2)) AS _c8#36, cast(cs_net_profit#9 as decimal(12,2)) AS _c9#37, cast(c_birth_year#18 as decimal(12,2)) AS _c10#38, cast(cd_dep_count#13 as decimal(12,2)) AS _c11#39]
-Input [12]: [cs_quantity#5, cs_list_price#6, cs_sales_price#7, cs_coupon_amt#8, cs_net_profit#9, cd_dep_count#13, c_birth_year#18, i_item_id#28, ca_country#29, ca_state#30, ca_county#31, spark_grouping_id#32]
+(98) NativeExpand
+Input [11]: [i_item_id#27, ca_country#23, ca_state#22, ca_county#21, _c5#28, _c6#29, _c7#30, _c8#31, _c9#32, _c10#33, _c11#34]
+Arguments: [[i_item_id#27, ca_country#23, ca_state#22, ca_county#21, 0, _c5#28, _c6#29, _c7#30, _c8#31, _c9#32, _c10#33, _c11#34], [i_item_id#27, ca_country#23, ca_state#22, null, 1, _c5#28, _c6#29, _c7#30, _c8#31, _c9#32, _c10#33, _c11#34], [i_item_id#27, ca_country#23, null, null, 3, _c5#28, _c6#29, _c7#30, _c8#31, _c9#32, _c10#33, _c11#34], [i_item_id#27, null, null, null, 7, _c5#28, _c6#29, _c7#30, _c8#31, _c9#32, _c10#33, _c11#34], [null, null, null, null, 15, _c5#28, _c6#29, _c7#30, _c8#31, _c9#32, _c10#33, _c11#34]], [i_item_id#35, ca_country#36, ca_state#37, ca_county#38, spark_grouping_id#39, _c5#40, _c6#41, _c7#42, _c8#43, _c9#44, _c10#45, _c11#46]
 
 (99) NativeHashAggregate
-Input [12]: [i_item_id#28, ca_country#29, ca_state#30, ca_county#31, spark_grouping_id#32, _c5#33, _c6#34, _c7#35, _c8#36, _c9#37, _c10#38, _c11#39]
-Keys [5]: [i_item_id#28, ca_country#29, ca_state#30, ca_county#31, spark_grouping_id#32]
-Functions [7]: [partial_avg(_c5#33), partial_avg(_c6#34), partial_avg(_c7#35), partial_avg(_c8#36), partial_avg(_c9#37), partial_avg(_c10#38), partial_avg(_c11#39)]
-Aggregate Attributes [14]: [sum#40, count#41, sum#42, count#43, sum#44, count#45, sum#46, count#47, sum#48, count#49, sum#50, count#51, sum#52, count#53]
-Results [19]: [i_item_id#28, ca_country#29, ca_state#30, ca_county#31, spark_grouping_id#32, #54, #55, #54, #55, #54, #55, #54, #55, #54, #55, #54, #55, #54, #55]
+Input [12]: [i_item_id#35, ca_country#36, ca_state#37, ca_county#38, spark_grouping_id#39, _c5#40, _c6#41, _c7#42, _c8#43, _c9#44, _c10#45, _c11#46]
+Keys [5]: [i_item_id#35, ca_country#36, ca_state#37, ca_county#38, spark_grouping_id#39]
+Functions [7]: [partial_avg(_c5#40), partial_avg(_c6#41), partial_avg(_c7#42), partial_avg(_c8#43), partial_avg(_c9#44), partial_avg(_c10#45), partial_avg(_c11#46)]
+Aggregate Attributes [14]: [sum#47, count#48, sum#49, count#50, sum#51, count#52, sum#53, count#54, sum#55, count#56, sum#57, count#58, sum#59, count#60]
+Results [19]: [i_item_id#35, ca_country#36, ca_state#37, ca_county#38, spark_grouping_id#39, #61, #62, #61, #62, #61, #62, #61, #62, #61, #62, #61, #62, #61, #62]
 
 (100) NativeShuffleExchange
-Input [19]: [i_item_id#28, ca_country#29, ca_state#30, ca_county#31, spark_grouping_id#32, #54, #55, #54, #55, #54, #55, #54, #55, #54, #55, #54, #55, #54, #55]
-Arguments: hashpartitioning(i_item_id#28, ca_country#29, ca_state#30, ca_county#31, spark_grouping_id#32, 100), ENSURE_REQUIREMENTS, [plan_id=13]
+Input [19]: [i_item_id#35, ca_country#36, ca_state#37, ca_county#38, spark_grouping_id#39, #61, #62, #61, #62, #61, #62, #61, #62, #61, #62, #61, #62, #61, #62]
+Arguments: hashpartitioning(i_item_id#35, ca_country#36, ca_state#37, ca_county#38, spark_grouping_id#39, 100), ENSURE_REQUIREMENTS, [plan_id=13]
 
 (101) ShuffleQueryStage
-Output [19]: [i_item_id#28, ca_country#29, ca_state#30, ca_county#31, spark_grouping_id#32, #54, #55, #54, #55, #54, #55, #54, #55, #54, #55, #54, #55, #54, #55]
+Output [19]: [i_item_id#35, ca_country#36, ca_state#37, ca_county#38, spark_grouping_id#39, #61, #62, #61, #62, #61, #62, #61, #62, #61, #62, #61, #62, #61, #62]
 Arguments: X
 
 (102) AQEShuffleRead
-Input [19]: [i_item_id#28, ca_country#29, ca_state#30, ca_county#31, spark_grouping_id#32, #54, #55, #54, #55, #54, #55, #54, #55, #54, #55, #54, #55, #54, #55]
+Input [19]: [i_item_id#35, ca_country#36, ca_state#37, ca_county#38, spark_grouping_id#39, #61, #62, #61, #62, #61, #62, #61, #62, #61, #62, #61, #62, #61, #62]
 Arguments: coalesced
 
 (103) InputAdapter
-Input [19]: [i_item_id#28, ca_country#29, ca_state#30, ca_county#31, spark_grouping_id#32, #54, #55, #54, #55, #54, #55, #54, #55, #54, #55, #54, #55, #54, #55]
+Input [19]: [i_item_id#35, ca_country#36, ca_state#37, ca_county#38, spark_grouping_id#39, #61, #62, #61, #62, #61, #62, #61, #62, #61, #62, #61, #62, #61, #62]
 
 (104) NativeHashAggregate
-Input [19]: [i_item_id#28, ca_country#29, ca_state#30, ca_county#31, spark_grouping_id#32, #54, #55, #54, #55, #54, #55, #54, #55, #54, #55, #54, #55, #54, #55]
-Keys [5]: [i_item_id#28, ca_country#29, ca_state#30, ca_county#31, spark_grouping_id#32]
+Input [19]: [i_item_id#35, ca_country#36, ca_state#37, ca_county#38, spark_grouping_id#39, #61, #62, #61, #62, #61, #62, #61, #62, #61, #62, #61, #62, #61, #62]
+Keys [5]: [i_item_id#35, ca_country#36, ca_state#37, ca_county#38, spark_grouping_id#39]
 Functions [7]: [avg(cast(cs_quantity#5 as decimal(12,2))), avg(cast(cs_list_price#6 as decimal(12,2))), avg(cast(cs_coupon_amt#8 as decimal(12,2))), avg(cast(cs_sales_price#7 as decimal(12,2))), avg(cast(cs_net_profit#9 as decimal(12,2))), avg(cast(c_birth_year#18 as decimal(12,2))), avg(cast(cd_dep_count#13 as decimal(12,2)))]
-Aggregate Attributes [7]: [avg(cast(cs_quantity#5 as decimal(12,2)))#56, avg(cast(cs_list_price#6 as decimal(12,2)))#57, avg(cast(cs_coupon_amt#8 as decimal(12,2)))#58, avg(cast(cs_sales_price#7 as decimal(12,2)))#59, avg(cast(cs_net_profit#9 as decimal(12,2)))#60, avg(cast(c_birth_year#18 as decimal(12,2)))#61, avg(cast(cd_dep_count#13 as decimal(12,2)))#62]
-Results [12]: [i_item_id#28, ca_country#29, ca_state#30, ca_county#31, spark_grouping_id#32, avg(cast(cs_quantity#5 as decimal(12,2)))#56, avg(cast(cs_list_price#6 as decimal(12,2)))#57, avg(cast(cs_coupon_amt#8 as decimal(12,2)))#58, avg(cast(cs_sales_price#7 as decimal(12,2)))#59, avg(cast(cs_net_profit#9 as decimal(12,2)))#60, avg(cast(c_birth_year#18 as decimal(12,2)))#61, avg(cast(cd_dep_count#13 as decimal(12,2)))#62]
+Aggregate Attributes [7]: [avg(cast(cs_quantity#5 as decimal(12,2)))#63, avg(cast(cs_list_price#6 as decimal(12,2)))#64, avg(cast(cs_coupon_amt#8 as decimal(12,2)))#65, avg(cast(cs_sales_price#7 as decimal(12,2)))#66, avg(cast(cs_net_profit#9 as decimal(12,2)))#67, avg(cast(c_birth_year#18 as decimal(12,2)))#68, avg(cast(cd_dep_count#13 as decimal(12,2)))#69]
+Results [12]: [i_item_id#35, ca_country#36, ca_state#37, ca_county#38, spark_grouping_id#39, avg(cast(cs_quantity#5 as decimal(12,2)))#63, avg(cast(cs_list_price#6 as decimal(12,2)))#64, avg(cast(cs_coupon_amt#8 as decimal(12,2)))#65, avg(cast(cs_sales_price#7 as decimal(12,2)))#66, avg(cast(cs_net_profit#9 as decimal(12,2)))#67, avg(cast(c_birth_year#18 as decimal(12,2)))#68, avg(cast(cd_dep_count#13 as decimal(12,2)))#69]
 
 (105) NativeProject
-Output [11]: [i_item_id#28, ca_country#29, ca_state#30, ca_county#31, avg(cast(cs_quantity#5 as decimal(12,2)))#56 AS agg1#63, avg(cast(cs_list_price#6 as decimal(12,2)))#57 AS agg2#64, avg(cast(cs_coupon_amt#8 as decimal(12,2)))#58 AS agg3#65, avg(cast(cs_sales_price#7 as decimal(12,2)))#59 AS agg4#66, avg(cast(cs_net_profit#9 as decimal(12,2)))#60 AS agg5#67, avg(cast(c_birth_year#18 as decimal(12,2)))#61 AS agg6#68, avg(cast(cd_dep_count#13 as decimal(12,2)))#62 AS agg7#69]
-Input [12]: [i_item_id#28, ca_country#29, ca_state#30, ca_county#31, spark_grouping_id#32, avg(cast(cs_quantity#5 as decimal(12,2)))#56, avg(cast(cs_list_price#6 as decimal(12,2)))#57, avg(cast(cs_coupon_amt#8 as decimal(12,2)))#58, avg(cast(cs_sales_price#7 as decimal(12,2)))#59, avg(cast(cs_net_profit#9 as decimal(12,2)))#60, avg(cast(c_birth_year#18 as decimal(12,2)))#61, avg(cast(cd_dep_count#13 as decimal(12,2)))#62]
+Output [11]: [i_item_id#35, ca_country#36, ca_state#37, ca_county#38, avg(cast(cs_quantity#5 as decimal(12,2)))#63 AS agg1#70, avg(cast(cs_list_price#6 as decimal(12,2)))#64 AS agg2#71, avg(cast(cs_coupon_amt#8 as decimal(12,2)))#65 AS agg3#72, avg(cast(cs_sales_price#7 as decimal(12,2)))#66 AS agg4#73, avg(cast(cs_net_profit#9 as decimal(12,2)))#67 AS agg5#74, avg(cast(c_birth_year#18 as decimal(12,2)))#68 AS agg6#75, avg(cast(cd_dep_count#13 as decimal(12,2)))#69 AS agg7#76]
+Input [12]: [i_item_id#35, ca_country#36, ca_state#37, ca_county#38, spark_grouping_id#39, avg(cast(cs_quantity#5 as decimal(12,2)))#63, avg(cast(cs_list_price#6 as decimal(12,2)))#64, avg(cast(cs_coupon_amt#8 as decimal(12,2)))#65, avg(cast(cs_sales_price#7 as decimal(12,2)))#66, avg(cast(cs_net_profit#9 as decimal(12,2)))#67, avg(cast(c_birth_year#18 as decimal(12,2)))#68, avg(cast(cd_dep_count#13 as decimal(12,2)))#69]
 
 (106) NativeTakeOrdered
-Input [11]: [i_item_id#28, ca_country#29, ca_state#30, ca_county#31, agg1#63, agg2#64, agg3#65, agg4#66, agg5#67, agg6#68, agg7#69]
-Arguments: X, X, [ca_country#29 DESC NULLS LAST, ca_state#30 DESC NULLS LAST, ca_county#31 DESC NULLS LAST, i_item_id#28 ASC NULLS FIRST]
+Input [11]: [i_item_id#35, ca_country#36, ca_state#37, ca_county#38, agg1#70, agg2#71, agg3#72, agg4#73, agg5#74, agg6#75, agg7#76]
+Arguments: X, X, [ca_country#36 DESC NULLS LAST, ca_state#37 DESC NULLS LAST, ca_county#38 DESC NULLS LAST, i_item_id#35 ASC NULLS FIRST]
 
 (107) Scan parquet
 Output [9]: [cs_sold_date_sk#1, cs_bill_customer_sk#2, cs_bill_cdemo_sk#3, cs_item_sk#4, cs_quantity#5, cs_list_price#6, cs_sales_price#7, cs_coupon_amt#8, cs_net_profit#9]
@@ -865,31 +865,31 @@ Input [13]: [cs_item_sk#4, cs_quantity#5, cs_list_price#6, cs_sales_price#7, cs_
 
 (160) Expand
 Input [11]: [cs_quantity#5, cs_list_price#6, cs_sales_price#7, cs_coupon_amt#8, cs_net_profit#9, cd_dep_count#13, c_birth_year#18, i_item_id#27, ca_country#23, ca_state#22, ca_county#21]
-Arguments: [[cs_quantity#5, cs_list_price#6, cs_sales_price#7, cs_coupon_amt#8, cs_net_profit#9, cd_dep_count#13, c_birth_year#18, i_item_id#27, ca_country#23, ca_state#22, ca_county#21, 0], [cs_quantity#5, cs_list_price#6, cs_sales_price#7, cs_coupon_amt#8, cs_net_profit#9, cd_dep_count#13, c_birth_year#18, i_item_id#27, ca_country#23, ca_state#22, null, 1], [cs_quantity#5, cs_list_price#6, cs_sales_price#7, cs_coupon_amt#8, cs_net_profit#9, cd_dep_count#13, c_birth_year#18, i_item_id#27, ca_country#23, null, null, 3], [cs_quantity#5, cs_list_price#6, cs_sales_price#7, cs_coupon_amt#8, cs_net_profit#9, cd_dep_count#13, c_birth_year#18, i_item_id#27, null, null, null, 7], [cs_quantity#5, cs_list_price#6, cs_sales_price#7, cs_coupon_amt#8, cs_net_profit#9, cd_dep_count#13, c_birth_year#18, null, null, null, null, 15]], [cs_quantity#5, cs_list_price#6, cs_sales_price#7, cs_coupon_amt#8, cs_net_profit#9, cd_dep_count#13, c_birth_year#18, i_item_id#28, ca_country#29, ca_state#30, ca_county#31, spark_grouping_id#32]
+Arguments: [[cs_quantity#5, cs_list_price#6, cs_sales_price#7, cs_coupon_amt#8, cs_net_profit#9, cd_dep_count#13, c_birth_year#18, i_item_id#27, ca_country#23, ca_state#22, ca_county#21, 0], [cs_quantity#5, cs_list_price#6, cs_sales_price#7, cs_coupon_amt#8, cs_net_profit#9, cd_dep_count#13, c_birth_year#18, i_item_id#27, ca_country#23, ca_state#22, null, 1], [cs_quantity#5, cs_list_price#6, cs_sales_price#7, cs_coupon_amt#8, cs_net_profit#9, cd_dep_count#13, c_birth_year#18, i_item_id#27, ca_country#23, null, null, 3], [cs_quantity#5, cs_list_price#6, cs_sales_price#7, cs_coupon_amt#8, cs_net_profit#9, cd_dep_count#13, c_birth_year#18, i_item_id#27, null, null, null, 7], [cs_quantity#5, cs_list_price#6, cs_sales_price#7, cs_coupon_amt#8, cs_net_profit#9, cd_dep_count#13, c_birth_year#18, null, null, null, null, 15]], [cs_quantity#5, cs_list_price#6, cs_sales_price#7, cs_coupon_amt#8, cs_net_profit#9, cd_dep_count#13, c_birth_year#18, i_item_id#35, ca_country#36, ca_state#37, ca_county#38, spark_grouping_id#39]
 
 (161) HashAggregate
-Input [12]: [cs_quantity#5, cs_list_price#6, cs_sales_price#7, cs_coupon_amt#8, cs_net_profit#9, cd_dep_count#13, c_birth_year#18, i_item_id#28, ca_country#29, ca_state#30, ca_county#31, spark_grouping_id#32]
-Keys [5]: [i_item_id#28, ca_country#29, ca_state#30, ca_county#31, spark_grouping_id#32]
+Input [12]: [cs_quantity#5, cs_list_price#6, cs_sales_price#7, cs_coupon_amt#8, cs_net_profit#9, cd_dep_count#13, c_birth_year#18, i_item_id#35, ca_country#36, ca_state#37, ca_county#38, spark_grouping_id#39]
+Keys [5]: [i_item_id#35, ca_country#36, ca_state#37, ca_county#38, spark_grouping_id#39]
 Functions [7]: [partial_avg(cast(cs_quantity#5 as decimal(12,2))), partial_avg(cast(cs_list_price#6 as decimal(12,2))), partial_avg(cast(cs_coupon_amt#8 as decimal(12,2))), partial_avg(cast(cs_sales_price#7 as decimal(12,2))), partial_avg(cast(cs_net_profit#9 as decimal(12,2))), partial_avg(cast(c_birth_year#18 as decimal(12,2))), partial_avg(cast(cd_dep_count#13 as decimal(12,2)))]
-Aggregate Attributes [14]: [sum#40, count#41, sum#42, count#43, sum#44, count#45, sum#46, count#47, sum#48, count#49, sum#50, count#51, sum#52, count#53]
-Results [19]: [i_item_id#28, ca_country#29, ca_state#30, ca_county#31, spark_grouping_id#32, sum#70, count#71, sum#72, count#73, sum#74, count#75, sum#76, count#77, sum#78, count#79, sum#80, count#81, sum#82, count#83]
+Aggregate Attributes [14]: [sum#47, count#48, sum#49, count#50, sum#51, count#52, sum#53, count#54, sum#55, count#56, sum#57, count#58, sum#59, count#60]
+Results [19]: [i_item_id#35, ca_country#36, ca_state#37, ca_county#38, spark_grouping_id#39, sum#77, count#78, sum#79, count#80, sum#81, count#82, sum#83, count#84, sum#85, count#86, sum#87, count#88, sum#89, count#90]
 
 (162) Exchange
-Input [19]: [i_item_id#28, ca_country#29, ca_state#30, ca_county#31, spark_grouping_id#32, sum#70, count#71, sum#72, count#73, sum#74, count#75, sum#76, count#77, sum#78, count#79, sum#80, count#81, sum#82, count#83]
-Arguments: hashpartitioning(i_item_id#28, ca_country#29, ca_state#30, ca_county#31, spark_grouping_id#32, 100), ENSURE_REQUIREMENTS, [plan_id=26]
+Input [19]: [i_item_id#35, ca_country#36, ca_state#37, ca_county#38, spark_grouping_id#39, sum#77, count#78, sum#79, count#80, sum#81, count#82, sum#83, count#84, sum#85, count#86, sum#87, count#88, sum#89, count#90]
+Arguments: hashpartitioning(i_item_id#35, ca_country#36, ca_state#37, ca_county#38, spark_grouping_id#39, 100), ENSURE_REQUIREMENTS, [plan_id=26]
 
 (163) HashAggregate
-Input [19]: [i_item_id#28, ca_country#29, ca_state#30, ca_county#31, spark_grouping_id#32, sum#70, count#71, sum#72, count#73, sum#74, count#75, sum#76, count#77, sum#78, count#79, sum#80, count#81, sum#82, count#83]
-Keys [5]: [i_item_id#28, ca_country#29, ca_state#30, ca_county#31, spark_grouping_id#32]
+Input [19]: [i_item_id#35, ca_country#36, ca_state#37, ca_county#38, spark_grouping_id#39, sum#77, count#78, sum#79, count#80, sum#81, count#82, sum#83, count#84, sum#85, count#86, sum#87, count#88, sum#89, count#90]
+Keys [5]: [i_item_id#35, ca_country#36, ca_state#37, ca_county#38, spark_grouping_id#39]
 Functions [7]: [avg(cast(cs_quantity#5 as decimal(12,2))), avg(cast(cs_list_price#6 as decimal(12,2))), avg(cast(cs_coupon_amt#8 as decimal(12,2))), avg(cast(cs_sales_price#7 as decimal(12,2))), avg(cast(cs_net_profit#9 as decimal(12,2))), avg(cast(c_birth_year#18 as decimal(12,2))), avg(cast(cd_dep_count#13 as decimal(12,2)))]
-Aggregate Attributes [7]: [avg(cast(cs_quantity#5 as decimal(12,2)))#56, avg(cast(cs_list_price#6 as decimal(12,2)))#57, avg(cast(cs_coupon_amt#8 as decimal(12,2)))#58, avg(cast(cs_sales_price#7 as decimal(12,2)))#59, avg(cast(cs_net_profit#9 as decimal(12,2)))#60, avg(cast(c_birth_year#18 as decimal(12,2)))#61, avg(cast(cd_dep_count#13 as decimal(12,2)))#62]
-Results [11]: [i_item_id#28, ca_country#29, ca_state#30, ca_county#31, avg(cast(cs_quantity#5 as decimal(12,2)))#56 AS agg1#63, avg(cast(cs_list_price#6 as decimal(12,2)))#57 AS agg2#64, avg(cast(cs_coupon_amt#8 as decimal(12,2)))#58 AS agg3#65, avg(cast(cs_sales_price#7 as decimal(12,2)))#59 AS agg4#66, avg(cast(cs_net_profit#9 as decimal(12,2)))#60 AS agg5#67, avg(cast(c_birth_year#18 as decimal(12,2)))#61 AS agg6#68, avg(cast(cd_dep_count#13 as decimal(12,2)))#62 AS agg7#69]
+Aggregate Attributes [7]: [avg(cast(cs_quantity#5 as decimal(12,2)))#63, avg(cast(cs_list_price#6 as decimal(12,2)))#64, avg(cast(cs_coupon_amt#8 as decimal(12,2)))#65, avg(cast(cs_sales_price#7 as decimal(12,2)))#66, avg(cast(cs_net_profit#9 as decimal(12,2)))#67, avg(cast(c_birth_year#18 as decimal(12,2)))#68, avg(cast(cd_dep_count#13 as decimal(12,2)))#69]
+Results [11]: [i_item_id#35, ca_country#36, ca_state#37, ca_county#38, avg(cast(cs_quantity#5 as decimal(12,2)))#63 AS agg1#70, avg(cast(cs_list_price#6 as decimal(12,2)))#64 AS agg2#71, avg(cast(cs_coupon_amt#8 as decimal(12,2)))#65 AS agg3#72, avg(cast(cs_sales_price#7 as decimal(12,2)))#66 AS agg4#73, avg(cast(cs_net_profit#9 as decimal(12,2)))#67 AS agg5#74, avg(cast(c_birth_year#18 as decimal(12,2)))#68 AS agg6#75, avg(cast(cd_dep_count#13 as decimal(12,2)))#69 AS agg7#76]
 
 (164) TakeOrderedAndProject
-Input [11]: [i_item_id#28, ca_country#29, ca_state#30, ca_county#31, agg1#63, agg2#64, agg3#65, agg4#66, agg5#67, agg6#68, agg7#69]
-Arguments: X, [ca_country#29 DESC NULLS LAST, ca_state#30 DESC NULLS LAST, ca_county#31 DESC NULLS LAST, i_item_id#28 ASC NULLS FIRST], [i_item_id#28, ca_country#29, ca_state#30, ca_county#31, agg1#63, agg2#64, agg3#65, agg4#66, agg5#67, agg6#68, agg7#69]
+Input [11]: [i_item_id#35, ca_country#36, ca_state#37, ca_county#38, agg1#70, agg2#71, agg3#72, agg4#73, agg5#74, agg6#75, agg7#76]
+Arguments: X, [ca_country#36 DESC NULLS LAST, ca_state#37 DESC NULLS LAST, ca_county#38 DESC NULLS LAST, i_item_id#35 ASC NULLS FIRST], [i_item_id#35, ca_country#36, ca_state#37, ca_county#38, agg1#70, agg2#71, agg3#72, agg4#73, agg5#74, agg6#75, agg7#76]
 
 (165) AdaptiveSparkPlan
-Output [11]: [i_item_id#28, ca_country#29, ca_state#30, ca_county#31, agg1#63, agg2#64, agg3#65, agg4#66, agg5#67, agg6#68, agg7#69]
+Output [11]: [i_item_id#35, ca_country#36, ca_state#37, ca_county#38, agg1#70, agg2#71, agg3#72, agg4#73, agg5#74, agg6#75, agg7#76]
 Arguments: isFinalPlan=true
 
