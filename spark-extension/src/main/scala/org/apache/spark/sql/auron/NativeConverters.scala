@@ -107,10 +107,10 @@ object NativeConverters extends Logging {
       case NullType | BooleanType | ByteType | ShortType | IntegerType | LongType | FloatType |
           DoubleType | StringType | DateType | TimestampType =>
         true
-      case t: DecimalType if DecimalType.is64BitDecimalType(t) => true
-      case _: DecimalType =>
-        // auron only supports 64-bit decimal
-        false
+      // Native decimals are carried as Arrow Decimal128, so any Spark decimal precision
+      // up to DecimalType.MAX_PRECISION is representable. Decimal arithmetic is still
+      // gated by auron.decimal.arithOp.enabled.
+      case t: DecimalType => t.precision <= DecimalType.MAX_PRECISION
       case at: ArrayType => isTypeSupported(at.elementType)
       case m: MapType =>
         isTypeSupported(m.keyType) && isTypeSupported(m.valueType)
