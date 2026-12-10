@@ -19,7 +19,6 @@ package org.apache.auron
 import org.apache.spark.sql.{AuronQueryTest, Row}
 import org.apache.spark.sql.auron.NativeRDD
 import org.apache.spark.sql.auron.join.JoinBuildSides.{JoinBuildLeft, JoinBuildRight}
-import org.apache.spark.sql.execution.{FormattedMode, SparkPlan}
 import org.apache.spark.sql.execution.auron.plan.NativeAggBase
 import org.apache.spark.sql.execution.auron.plan.NativeFilterBase
 import org.apache.spark.sql.execution.auron.plan.NativeOrcScanBase
@@ -1429,64 +1428,6 @@ class AuronQuerySuite extends AuronQueryTest with BaseAuronSQLSuite with AuronSQ
       // OR drops the b-branch -> pushes only `id = 5` -> row groups without id=5 are skipped,
       // losing the row where b='900000'
       checkSparkAnswerAndOperator("select * from orc_or where id = 5 or b = 900000")
-    }
-  }
-
-  private def jvmExpressionsLine(plan: SparkPlan): Option[String] =
-    plan.verboseStringWithOperatorId().linesIterator.find(_.startsWith("JVM expressions"))
-
-  test("EXPLAIN FORMATTED lists expressions evaluated in the JVM") {
-    withSQLConf("spark.auron.udf.singleChildFallback.enabled" -> "true") {
-      withTable("t_jvm_expr") {
-        spark.udf.register("jvm_udf", (s: String) => s + "!")
-        sql("CREATE TABLE t_jvm_expr USING parquet AS SELECT 'x' AS a, 'y' AS b, 1 AS k")
-
-        def nativeProject(query: String): NativeProjectBase = {
-          val df = checkSparkAnswerAndOperator(query)
-          collectFirst(stripAQEPlan(df.queryExecution.executedPlan)) {
-            case p: NativeProjectBase => p
-          }.get
-        }
-
-        val single = nativeProject("SELECT upper(jvm_udf(a)) FROM t_jvm_expr")
-        assert(jvmExpressionsLine(single).exists(_.startsWith("JVM expressions [1]: [jvm_udf(")))
-
-        val two = nativeProject("SELECT jvm_udf(a), jvm_udf(b) FROM t_jvm_expr")
-        assert(jvmExpressionsLine(two).exists(_.startsWith("JVM expressions [2]: ")))
-
-        val nativeOnly = nativeProject("SELECT upper(a) FROM t_jvm_expr")
-        assert(jvmExpressionsLine(nativeOnly).isEmpty)
-
-        val df =
-          checkSparkAnswer("SELECT sum(k) FILTER (WHERE jvm_udf(a) = 'x!') FROM t_jvm_expr")
-        val aggLines = collect(stripAQEPlan(df.queryExecution.executedPlan)) {
-          case agg: NativeAggBase => jvmExpressionsLine(agg)
-        }.flatten
-        assert(aggLines.exists(_.startsWith("JVM expressions [1]: [jvm_udf(")), aggLines)
-        assert(
-          df.queryExecution
-            .explainString(FormattedMode)
-            .contains("JVM expressions [1]: [jvm_udf("))
-      }
-    }
-  }
-
-  test("EXPLAIN FORMATTED lists JVM expressions in a join key") {
-    withSQLConf(
-      "spark.auron.udf.singleChildFallback.enabled" -> "true",
-      "spark.sql.autoBroadcastJoinThreshold" -> "-1") {
-      withTable("t_jvm_left", "t_jvm_right") {
-        spark.udf.register("jvm_udf", (s: String) => s + "!")
-        sql("CREATE TABLE t_jvm_left USING parquet AS SELECT 1 AS k, 'x' AS a")
-        sql("CREATE TABLE t_jvm_right USING parquet AS SELECT 1 AS k, 'x!' AS b")
-        val df = checkSparkAnswerAndOperator("""
-            |SELECT l.k FROM t_jvm_left l JOIN t_jvm_right r
-            |ON jvm_udf(l.a) = r.b""".stripMargin)
-        val join = collectFirst(stripAQEPlan(df.queryExecution.executedPlan)) {
-          case j: NativeSortMergeJoinBase => j
-        }.get
-        assert(jvmExpressionsLine(join).exists(_.startsWith("JVM expressions [1]: [jvm_udf(")))
-      }
     }
   }
 }

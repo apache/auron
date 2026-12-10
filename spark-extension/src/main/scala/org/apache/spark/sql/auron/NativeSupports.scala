@@ -41,9 +41,10 @@ trait NativeSupports extends SparkPlan {
 
   /**
    * The native expressions this operator evaluates, such as projections, conditions, and keys.
-   * Each call converts them from the operator's Spark expressions. Operators that evaluate
-   * expressions override this and call it in their constructor to check that conversion succeeds.
-   * EXPLAIN FORMATTED lists the JVM fallback wrappers found in them.
+   * Each call converts them from the operator's Spark expressions.
+   *
+   * @throws NotImplementedError
+   *   if an expression can't be converted, either natively or as a JVM fallback wrapper
    */
   protected def nativeExprs: Seq[PhysicalExprNode] = Nil
 

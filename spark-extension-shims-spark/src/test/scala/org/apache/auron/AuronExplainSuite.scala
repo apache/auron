@@ -1,0 +1,158 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one or more
+ * contributor license agreements.  See the NOTICE file distributed with
+ * this work for additional information regarding copyright ownership.
+ * The ASF licenses this file to You under the Apache License, Version 2.0
+ * (the "License"); you may not use this file except in compliance with
+ * the License.  You may obtain a copy of the License at
+ *
+ *    http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+package org.apache.auron
+
+import org.apache.spark.sql.{AuronQueryTest, DataFrame}
+import org.apache.spark.sql.auron.NativeSupports
+import org.apache.spark.sql.execution.{FormattedMode, SparkPlan}
+import org.apache.spark.sql.execution.auron.plan._
+
+class AuronExplainSuite extends AuronQueryTest with BaseAuronSQLSuite with AuronSQLTestHelper {
+
+  override def beforeAll(): Unit = {
+    super.beforeAll()
+    spark.udf.register("jvm_udf", (s: String) => s + "!")
+    sql("CREATE TABLE t_explain USING parquet AS SELECT 'x' AS a, 'y' AS b, 1 AS k")
+  }
+
+  override def afterAll(): Unit = {
+    sql("DROP TABLE IF EXISTS t_explain")
+    super.afterAll()
+  }
+
+  /** Returns the JVM expressions lines of the native operators matching `isOperator`. */
+  private def jvmExpressionsLines(
+      df: DataFrame)(isOperator: SparkPlan => Boolean): Seq[String] = {
+    val plan = df.queryExecution.executedPlan
+    val operators = collect(plan) { case op: NativeSupports if isOperator(op) => op }
+    assert(operators.nonEmpty, s"operator not found in:\n$plan")
+    operators.flatMap(
+      _.verboseStringWithOperatorId().linesIterator.filter(_.startsWith("JVM expressions")))
+  }
+
+  private def withJvmFallback(f: => Unit): Unit =
+    withSQLConf("spark.auron.udf.singleChildFallback.enabled" -> "true")(f)
+
+  test("lists JVM expressions in a project") {
+    withJvmFallback {
+      val single = checkSparkAnswerAndOperator("SELECT upper(jvm_udf(a)) FROM t_explain")
+      assert(
+        jvmExpressionsLines(single)(_.isInstanceOf[NativeProjectBase])
+          .exists(_.startsWith("JVM expressions [1]: [jvm_udf(a#")))
+      assert(
+        single.queryExecution
+          .explainString(FormattedMode)
+          .contains("JVM expressions [1]: [jvm_udf(a#"))
+
+      val two = checkSparkAnswerAndOperator("SELECT jvm_udf(a), jvm_udf(b) FROM t_explain")
+      assert(
+        jvmExpressionsLines(two)(_.isInstanceOf[NativeProjectBase])
+          .exists(_.startsWith("JVM expressions [2]: ")))
+    }
+  }
+
+  test("omits the line when all expressions are native") {
+    withJvmFallback {
+      val df = checkSparkAnswerAndOperator("SELECT upper(a) FROM t_explain")
+      assert(jvmExpressionsLines(df)(_.isInstanceOf[NativeProjectBase]).isEmpty)
+      assert(!df.queryExecution.explainString(FormattedMode).contains("JVM expressions"))
+    }
+  }
+
+  test("lists JVM expressions in a filter") {
+    withJvmFallback {
+      val df = checkSparkAnswerAndOperator("SELECT a FROM t_explain WHERE jvm_udf(a) = 'x!'")
+      assert(
+        jvmExpressionsLines(df)(_.isInstanceOf[NativeFilterBase])
+          .exists(_.startsWith("JVM expressions [1]: [jvm_udf(")))
+    }
+  }
+
+  test("lists JVM expressions in a sort and a shuffle exchange") {
+    withJvmFallback {
+      withSQLConf("spark.sql.adaptive.enabled" -> "false") {
+        val df = checkSparkAnswerAndOperator("SELECT a FROM t_explain ORDER BY jvm_udf(a)")
+        assert(
+          jvmExpressionsLines(df)(_.isInstanceOf[NativeSortBase])
+            .exists(_.startsWith("JVM expressions [1]: [jvm_udf(")))
+        assert(
+          jvmExpressionsLines(df)(_.isInstanceOf[NativeShuffleExchangeBase])
+            .exists(_.startsWith("JVM expressions [1]: [jvm_udf(")))
+      }
+    }
+  }
+
+  test("lists JVM expressions in a generate") {
+    withJvmFallback {
+      val df = checkSparkAnswer("SELECT explode(array(jvm_udf(a), b)) FROM t_explain")
+      assert(
+        jvmExpressionsLines(df)(_.isInstanceOf[NativeGenerateBase])
+          .exists(_.startsWith("JVM expressions [1]: [")))
+    }
+  }
+
+  // NativeAggExec mixes in BaseAggregateExec, which overrides the EXPLAIN details.
+  test("lists JVM expressions in an aggregate") {
+    withJvmFallback {
+      val df = checkSparkAnswer("SELECT sum(k) FILTER (WHERE jvm_udf(a) = 'x!') FROM t_explain")
+      assert(
+        jvmExpressionsLines(df)(_.isInstanceOf[NativeAggBase])
+          .exists(_.startsWith("JVM expressions [1]: [jvm_udf(")))
+    }
+  }
+
+  // The native join operators mix in Spark join traits that override the EXPLAIN details.
+  private val joinQuery =
+    """SELECT l.k FROM t_explain l JOIN t_explain r
+      |ON jvm_udf(l.a) = concat(r.a, '!')""".stripMargin
+
+  private def assertJoinLine(df: DataFrame)(isJoin: SparkPlan => Boolean): Unit = {
+    val lines = jvmExpressionsLines(df)(isJoin)
+    assert(lines.exists(_.startsWith("JVM expressions [1]: [jvm_udf(")), lines)
+  }
+
+  test("lists JVM expressions in a sort merge join") {
+    withJvmFallback {
+      withSparkConf("spark.auron.forceShuffledHashJoin" -> "false") {
+        withSQLConf("spark.sql.autoBroadcastJoinThreshold" -> "-1") {
+          assertJoinLine(checkSparkAnswerAndOperator(joinQuery))(
+            _.isInstanceOf[NativeSortMergeJoinBase])
+        }
+      }
+    }
+  }
+
+  test("lists JVM expressions in a shuffled hash join") {
+    withJvmFallback {
+      withSparkConf("spark.auron.forceShuffledHashJoin" -> "true") {
+        withSQLConf("spark.sql.autoBroadcastJoinThreshold" -> "-1") {
+          assertJoinLine(checkSparkAnswerAndOperator(joinQuery))(
+            _.isInstanceOf[NativeShuffledHashJoinBase])
+        }
+      }
+    }
+  }
+
+  test("lists JVM expressions in a broadcast hash join") {
+    withJvmFallback {
+      val df =
+        checkSparkAnswer("""SELECT /*+ BROADCAST(r) */ l.k FROM t_explain l JOIN t_explain r
+          |ON jvm_udf(l.a) = concat(r.a, '!')""".stripMargin)
+      assertJoinLine(df)(_.isInstanceOf[NativeBroadcastJoinBase])
+    }
+  }
+}
