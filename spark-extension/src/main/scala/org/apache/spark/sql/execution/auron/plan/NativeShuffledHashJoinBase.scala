@@ -112,7 +112,8 @@ abstract class NativeShuffledHashJoinBase(
     }
   }
 
-  override protected def nativeExprs = nativeJoinOn
+  // The residual condition is converted only at execution, so it is not listed here.
+  override protected def nativeExprs = nativeJoinOn.flatMap(on => Seq(on.getLeft, on.getRight))
 
   // check whether native converting is supported
   nativeSchema

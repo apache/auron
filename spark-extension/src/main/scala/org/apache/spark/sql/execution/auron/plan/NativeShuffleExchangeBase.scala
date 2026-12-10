@@ -117,7 +117,8 @@ abstract class NativeShuffleExchangeBase(
   }
 
   override protected def nativeExprs =
-    Option(nativePartitionIdExpr).toSeq ++ Option(nativeSortExecNode).toSeq
+    Option(nativePartitionIdExpr).toSeq ++
+      Option(nativeSortExecNode).toSeq.flatMap(_.getExprList.asScala)
 
   // check whether native converting is supported
   nativeSchema

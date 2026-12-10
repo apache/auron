@@ -29,7 +29,6 @@ import scala.math.min
 import scala.util.control.NonFatal
 
 import com.google.protobuf.ByteString
-import com.google.protobuf.MessageOrBuilder
 import org.apache.arrow.c.CDataDictionaryProvider
 import org.apache.arrow.vector.VectorSchemaRoot
 import org.apache.arrow.vector.ipc.ArrowStreamWriter
@@ -1707,26 +1706,6 @@ object NativeConverters extends Logging {
 
   def nullIfNegative(expr: Expression): Expression = {
     If(LessThanOrEqual(expr, Literal.default(expr.dataType)), Literal(null, expr.dataType), expr)
-  }
-
-  /**
-   * Returns the Spark expression string of every JVM fallback wrapper in the given native plan
-   * nodes, counting each occurrence, including wrappers nested in another wrapper's parameters.
-   */
-  def jvmExpressions(nodes: Seq[MessageOrBuilder]): Seq[String] = {
-    val exprStrings = mutable.ArrayBuffer[String]()
-    def visit(value: Any): Unit = value match {
-      case wrapper: pb.PhysicalSparkUDFWrapperExprNodeOrBuilder =>
-        exprStrings += wrapper.getExprString
-        wrapper.getParamsList.asScala.foreach(visit)
-      case message: MessageOrBuilder =>
-        message.getAllFields.values.asScala.foreach(visit)
-      case values: java.util.List[_] =>
-        values.asScala.foreach(visit)
-      case _ =>
-    }
-    nodes.foreach(visit)
-    exprStrings.toSeq
   }
 
   def serializeExpression[E <: Expression](

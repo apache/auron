@@ -263,7 +263,8 @@ abstract class NativeWindowBase(
   }
 
   override protected def nativeExprs =
-    nativeWindowExprs ++ nativeOrderSpecExprs ++ nativePartitionSpecExprs
+    nativeWindowExprs.flatMap(_.getChildrenList.asScala) ++ nativeOrderSpecExprs ++
+      nativePartitionSpecExprs
 
   // check whether native converting is supported
   nativeExprs

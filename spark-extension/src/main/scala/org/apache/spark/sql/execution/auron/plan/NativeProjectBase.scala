@@ -66,7 +66,7 @@ abstract class NativeProjectBase(projectList: Seq[NamedExpression], override val
 
   private def nativeProject = getNativeProjectBuilder(projectList).buildPartial()
 
-  override protected def nativeExprs = Seq(nativeProject)
+  override protected def nativeExprs = nativeProject.getExprList.asScala.toSeq
 
   // check whether native converting is supported
   nativeExprs
