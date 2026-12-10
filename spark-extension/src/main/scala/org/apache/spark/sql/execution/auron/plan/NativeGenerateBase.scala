@@ -127,6 +127,9 @@ abstract class NativeGenerateBase(
 
   override protected def nativeExprs = nativeGenerator.getChildList.asScala.toSeq
 
+  override protected def jvmFallbacks: Seq[String] =
+    if (nativeGenerator.getFunc == pb.GenerateFunction.Udtf) Seq(generator.toString) else Nil
+
   // check whether native converting is supported
   nativeExprs
   nativeGeneratorOutput

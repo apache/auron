@@ -167,6 +167,8 @@ message PhysicalAggExprNode {
 message AggUdaf {
   bytes serialized = 1;
   Schema input_schema = 2;
+  // Display only, for EXPLAIN.
+  string expr_string = 3;
 }
 
 message PhysicalIsNull {

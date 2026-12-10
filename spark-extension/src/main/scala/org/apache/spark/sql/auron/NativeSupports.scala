@@ -49,6 +49,9 @@ trait NativeSupports extends SparkPlan {
    */
   protected def nativeExprs: Seq[PhysicalExprNode] = Nil
 
+  /** Parts of this operator evaluated in the JVM that aren't expressions in `nativeExprs`. */
+  protected def jvmFallbacks: Seq[String] = Nil
+
   override def verboseStringWithOperatorId(): String =
     withJvmExpressions(super.verboseStringWithOperatorId())
 
@@ -56,7 +59,7 @@ trait NativeSupports extends SparkPlan {
     // Conversion uses the current settings, which may no longer match the ones used to plan.
     val field =
       try {
-        val exprs = jvmExpressions(nativeExprs)
+        val exprs = jvmFallbacks ++ jvmExpressions(nativeExprs)
         if (exprs.isEmpty) None
         else Some(ExplainUtils.generateFieldString("JVM expressions", exprs))
       } catch {
@@ -67,13 +70,19 @@ trait NativeSupports extends SparkPlan {
     field.fold(details)(f => s"${details.stripSuffix("\n")}\n$f\n")
   }
 
-  /** Returns the Spark expression string of every JVM fallback wrapper, including nested ones. */
+  /**
+   * Returns the Spark expression string of every JVM fallback wrapper and aggregate fallback,
+   * including nested ones.
+   */
   private def jvmExpressions(exprs: Seq[PhysicalExprNode]): Seq[String] = {
     val exprStrings = mutable.ArrayBuffer[String]()
     def visit(value: Any): Unit = value match {
       case wrapper: pb.PhysicalSparkUDFWrapperExprNodeOrBuilder =>
         exprStrings += wrapper.getExprString
         wrapper.getParamsList.asScala.foreach(visit)
+      case agg: pb.PhysicalAggExprNodeOrBuilder if agg.getAggFunction == pb.AggFunction.UDAF =>
+        exprStrings += agg.getUdaf.getExprString
+        agg.getAllFields.values.asScala.foreach(visit)
       case message: MessageOrBuilder =>
         message.getAllFields.values.asScala.foreach(visit)
       case values: java.util.List[_] =>

@@ -127,6 +127,20 @@ class AuronExplainSuite extends AuronQueryTest with BaseAuronSQLSuite with Auron
     }
   }
 
+  test("lists an aggregate function evaluated in the JVM") {
+    val df = checkSparkAnswer("SELECT stddev_pop(k) FROM t_explain")
+    assert(
+      jvmExpressionsLines(df)(_.isInstanceOf[NativeAggBase])
+        .exists(_.startsWith("JVM expressions [1]: [stddev_pop(")))
+  }
+
+  test("lists a generator evaluated in the JVM") {
+    val df = checkSparkAnswer("SELECT stack(2, a, b) FROM t_explain")
+    assert(
+      jvmExpressionsLines(df)(_.isInstanceOf[NativeGenerateBase])
+        .exists(_.startsWith("JVM expressions [1]: [stack(")))
+  }
+
   // NativeAggExec mixes in BaseAggregateExec, which overrides the EXPLAIN details.
   test("lists JVM expressions in an aggregate") {
     withJvmFallback {
