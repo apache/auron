@@ -433,6 +433,7 @@ Input [8]: [i_brand#2, i_category#3, cs_call_center_sk#5, cs_sales_price#7, d_ye
 (49) NativeProject
 Output [6]: [i_category#3 AS i_category#3, i_brand#2 AS i_brand#2, cc_name#12 AS cc_name#12, d_year#9 AS d_year#9, d_moy#10 AS d_moy#10, UnscaledValue(cs_sales_price#7) AS _c5#13]
 Input [6]: [i_brand#2, i_category#3, cs_sales_price#7, d_year#9, d_moy#10, cc_name#12]
+JVM expressions [1]: [UnscaledValue(cs_sales_price#7)]
 
 (50) NativeHashAggregate
 Input [6]: [i_category#3, i_brand#2, cc_name#12, d_year#9, d_moy#10, _c5#13]
@@ -466,6 +467,7 @@ Results [6]: [i_category#3, i_brand#2, cc_name#12, d_year#9, d_moy#10, sum(Unsca
 (56) NativeProject
 Output [7]: [i_category#3, i_brand#2, cc_name#12, d_year#9, d_moy#10, MakeDecimal(sum(UnscaledValue(cs_sales_price#7))#16,17,2) AS sum_sales#17, MakeDecimal(sum(UnscaledValue(cs_sales_price#7))#16,17,2) AS _w0#18]
 Input [6]: [i_category#3, i_brand#2, cc_name#12, d_year#9, d_moy#10, sum(UnscaledValue(cs_sales_price#7))#16]
+JVM expressions [2]: [MakeDecimal(sum(UnscaledValue(cs_sales_price#7))#16,17,2), MakeDecimal(sum(UnscaledValue(cs_sales_price#7))#16,17,2)]
 
 (57) NativeShuffleExchange
 Input [7]: [i_category#3, i_brand#2, cc_name#12, d_year#9, d_moy#10, sum_sales#17, _w0#18]
@@ -556,6 +558,7 @@ Results [6]: [i_category#21, i_brand#22, cc_name#23, d_year#24, d_moy#25, sum(Un
 (79) NativeProject
 Output [6]: [i_category#21, i_brand#22, cc_name#23, d_year#24, d_moy#25, MakeDecimal(sum(UnscaledValue(cs_sales_price#28))#16,17,2) AS sum_sales#17]
 Input [6]: [i_category#21, i_brand#22, cc_name#23, d_year#24, d_moy#25, sum(UnscaledValue(cs_sales_price#28))#16]
+JVM expressions [1]: [MakeDecimal(sum(UnscaledValue(cs_sales_price#28))#16,17,2)]
 
 (80) NativeShuffleExchange
 Input [6]: [i_category#21, i_brand#22, cc_name#23, d_year#24, d_moy#25, sum_sales#17]
@@ -675,6 +678,7 @@ Input [14]: [i_category#3, i_brand#2, cc_name#12, d_year#9, d_moy#10, sum_sales#
 (109) NativeTakeOrdered
 Input [9]: [i_category#3, i_brand#2, cc_name#12, d_year#9, d_moy#10, avg_monthly_sales#20, sum_sales#17, psum#38, nsum#39]
 Arguments: X, X, [(sum_sales#17 - avg_monthly_sales#20) ASC NULLS FIRST, cc_name#12 ASC NULLS FIRST]
+JVM expressions [1]: [(sum_sales#17 - avg_monthly_sales#20)]
 
 (110) Scan parquet
 Output [3]: [i_item_sk#1, i_brand#2, i_category#3]

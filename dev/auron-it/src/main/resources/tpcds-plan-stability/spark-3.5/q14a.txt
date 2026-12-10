@@ -1637,6 +1637,7 @@ Input [7]: [ss_sold_date_sk#1, ss_quantity#3, ss_list_price#4, i_brand_id#36, i_
 (183) NativeProject
 Output [4]: [i_brand_id#36 AS i_brand_id#36, i_class_id#37 AS i_class_id#37, i_category_id#38 AS i_category_id#38, (cast(ss_quantity#3 as decimal(10,0)) * ss_list_price#4) AS _c3#42]
 Input [5]: [ss_quantity#3, ss_list_price#4, i_brand_id#36, i_class_id#37, i_category_id#38]
+JVM expressions [1]: [(cast(ss_quantity#3 as decimal(10,0)) * ss_list_price#4)]
 
 (184) NativeHashAggregate
 Input [4]: [i_brand_id#36, i_class_id#37, i_category_id#38, _c3#42]
@@ -1855,6 +1856,7 @@ Input [7]: [cs_sold_date_sk#58, cs_quantity#60, cs_list_price#61, i_brand_id#64,
 (236) NativeProject
 Output [4]: [i_brand_id#64 AS i_brand_id#64, i_class_id#65 AS i_class_id#65, i_category_id#66 AS i_category_id#66, (cast(cs_quantity#60 as decimal(10,0)) * cs_list_price#61) AS _c3#68]
 Input [5]: [cs_quantity#60, cs_list_price#61, i_brand_id#64, i_class_id#65, i_category_id#66]
+JVM expressions [1]: [(cast(cs_quantity#60 as decimal(10,0)) * cs_list_price#61)]
 
 (237) NativeHashAggregate
 Input [4]: [i_brand_id#64, i_class_id#65, i_category_id#66, _c3#68]
@@ -2073,6 +2075,7 @@ Input [7]: [ws_sold_date_sk#77, ws_quantity#79, ws_list_price#80, i_brand_id#83,
 (289) NativeProject
 Output [4]: [i_brand_id#83 AS i_brand_id#83, i_class_id#84 AS i_class_id#84, i_category_id#85 AS i_category_id#85, (cast(ws_quantity#79 as decimal(10,0)) * ws_list_price#80) AS _c3#87]
 Input [5]: [ws_quantity#79, ws_list_price#80, i_brand_id#83, i_class_id#84, i_category_id#85]
+JVM expressions [1]: [(cast(ws_quantity#79 as decimal(10,0)) * ws_list_price#80)]
 
 (290) NativeHashAggregate
 Input [4]: [i_brand_id#83, i_class_id#84, i_category_id#85, _c3#87]
@@ -5129,6 +5132,7 @@ Arguments: [#191, #192]
 (925) NativeProject
 Output [1]: [(cast(quantity#191 as decimal(10,0)) * list_price#192) AS _c0#205]
 Input [2]: [#191#191, #192#192]
+JVM expressions [1]: [(cast(quantity#191 as decimal(10,0)) * list_price#192)]
 
 (926) NativeHashAggregate
 Input [1]: [_c0#205]

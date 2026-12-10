@@ -277,6 +277,7 @@ Input [5]: [#3#3, #4#4, #5#5, #6#6, d_date_sk#7]
 (28) NativeProject
 Output [3]: [ss_store_sk#5 AS ss_store_sk#5, ss_item_sk#4 AS ss_item_sk#4, UnscaledValue(ss_sales_price#6) AS _c2#9]
 Input [3]: [ss_item_sk#4, ss_store_sk#5, ss_sales_price#6]
+JVM expressions [1]: [UnscaledValue(ss_sales_price#6)]
 
 (29) NativeHashAggregate
 Input [3]: [ss_store_sk#5, ss_item_sk#4, _c2#9]
@@ -310,6 +311,7 @@ Results [3]: [ss_store_sk#5, ss_item_sk#4, sum(UnscaledValue(ss_sales_price#6))#
 (35) NativeProject
 Output [3]: [ss_store_sk#5, ss_item_sk#4, MakeDecimal(sum(UnscaledValue(ss_sales_price#6))#12,17,2) AS revenue#13]
 Input [3]: [ss_store_sk#5, ss_item_sk#4, sum(UnscaledValue(ss_sales_price#6))#12]
+JVM expressions [1]: [MakeDecimal(sum(UnscaledValue(ss_sales_price#6))#12,17,2)]
 
 (36) NativeFilter
 Input [3]: [ss_store_sk#5, ss_item_sk#4, revenue#13]
@@ -495,6 +497,7 @@ Input [5]: [#19#19, #20#20, #21#21, #22#22, #23#23]
 (80) NativeProject
 Output [3]: [ss_store_sk#21 AS ss_store_sk#21, ss_item_sk#20 AS ss_item_sk#20, UnscaledValue(ss_sales_price#22) AS _c2#24]
 Input [3]: [ss_item_sk#20, ss_store_sk#21, ss_sales_price#22]
+JVM expressions [1]: [UnscaledValue(ss_sales_price#22)]
 
 (81) NativeHashAggregate
 Input [3]: [ss_store_sk#21, ss_item_sk#20, _c2#24]
@@ -528,6 +531,7 @@ Results [3]: [ss_store_sk#21, ss_item_sk#20, sum(UnscaledValue(ss_sales_price#22
 (87) NativeProject
 Output [2]: [ss_store_sk#21, MakeDecimal(sum(UnscaledValue(ss_sales_price#22))#26,17,2) AS revenue#27]
 Input [3]: [ss_store_sk#21, ss_item_sk#20, sum(UnscaledValue(ss_sales_price#22))#26]
+JVM expressions [1]: [MakeDecimal(sum(UnscaledValue(ss_sales_price#22))#26,17,2)]
 
 (88) NativeHashAggregate
 Input [2]: [ss_store_sk#21, revenue#27]

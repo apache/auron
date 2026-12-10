@@ -430,6 +430,7 @@ Input [4]: [ss_sold_date_sk#9, ss_net_profit#11, s_state#13, #14#14]
 (64) NativeProject
 Output [2]: [s_state#13 AS s_state#13, UnscaledValue(ss_net_profit#11) AS _c1#15]
 Input [2]: [ss_net_profit#11, s_state#13]
+JVM expressions [1]: [UnscaledValue(ss_net_profit#11)]
 
 (65) NativeHashAggregate
 Input [2]: [s_state#13, _c1#15]
@@ -463,6 +464,7 @@ Results [2]: [s_state#13, sum(UnscaledValue(ss_net_profit#11))#18]
 (71) NativeProject
 Output [3]: [s_state#13, s_state#13, MakeDecimal(sum(UnscaledValue(ss_net_profit#11))#18,17,2) AS _w1#19]
 Input [2]: [s_state#13, sum(UnscaledValue(ss_net_profit#11))#18]
+JVM expressions [1]: [MakeDecimal(sum(UnscaledValue(ss_net_profit#11))#18,17,2)]
 
 (72) NativeSort
 Input [3]: [s_state#13, s_state#13, _w1#19]
@@ -526,6 +528,7 @@ Arguments: [[ss_net_profit#3, s_state#8, s_county#7, 0], [ss_net_profit#3, s_sta
 (86) NativeProject
 Output [4]: [s_state#22 AS s_state#22, s_county#23 AS s_county#23, spark_grouping_id#24 AS spark_grouping_id#24, UnscaledValue(ss_net_profit#3) AS _c3#25]
 Input [4]: [ss_net_profit#3, s_state#22, s_county#23, spark_grouping_id#24]
+JVM expressions [1]: [UnscaledValue(ss_net_profit#3)]
 
 (87) NativeHashAggregate
 Input [4]: [s_state#22, s_county#23, spark_grouping_id#24, _c3#25]
@@ -559,6 +562,7 @@ Results [4]: [s_state#22, s_county#23, spark_grouping_id#24, sum(UnscaledValue(s
 (93) NativeProject
 Output [7]: [MakeDecimal(sum(UnscaledValue(ss_net_profit#3))#27,17,2) AS total_sum#28, s_state#22, s_county#23, (cast((shiftright(spark_grouping_id#24, 1) & 1) as tinyint) + cast((shiftright(spark_grouping_id#24, 0) & 1) as tinyint)) AS lochierarchy#29, MakeDecimal(sum(UnscaledValue(ss_net_profit#3))#27,17,2) AS _w0#30, (cast((shiftright(spark_grouping_id#24, 1) & 1) as tinyint) + cast((shiftright(spark_grouping_id#24, 0) & 1) as tinyint)) AS _w1#31, CASE WHEN (cast((shiftright(spark_grouping_id#24, 0) & 1) as tinyint) = 0) THEN s_state#22 END AS _w2#32]
 Input [4]: [s_state#22, s_county#23, spark_grouping_id#24, sum(UnscaledValue(ss_net_profit#3))#27]
+JVM expressions [2]: [MakeDecimal(sum(UnscaledValue(ss_net_profit#3))#27,17,2), MakeDecimal(sum(UnscaledValue(ss_net_profit#3))#27,17,2)]
 
 (94) NativeShuffleExchange
 Input [7]: [total_sum#28, s_state#22, s_county#23, lochierarchy#29, _w0#30, _w1#31, _w2#32]

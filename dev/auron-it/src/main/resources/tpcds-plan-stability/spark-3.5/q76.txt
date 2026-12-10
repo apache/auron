@@ -550,6 +550,7 @@ Arguments: [#10, #11, #8, #9, #6, #12]
 (94) NativeProject
 Output [6]: [channel#10 AS channel#10, col_name#11 AS col_name#11, d_year#8 AS d_year#8, d_qoy#9 AS d_qoy#9, i_category#6 AS i_category#6, UnscaledValue(ext_sales_price#12) AS _c5#37]
 Input [6]: [#10#10, #11#11, #8#8, #9#9, #6#6, #12#12]
+JVM expressions [1]: [UnscaledValue(ext_sales_price#12)]
 
 (95) NativeHashAggregate
 Input [6]: [channel#10, col_name#11, d_year#8, d_qoy#9, i_category#6, _c5#37]
@@ -583,6 +584,7 @@ Results [7]: [channel#10, col_name#11, d_year#8, d_qoy#9, i_category#6, count(1)
 (101) NativeProject
 Output [7]: [channel#10, col_name#11, d_year#8, d_qoy#9, i_category#6, count(1)#41 AS sales_cnt#43, MakeDecimal(sum(UnscaledValue(ext_sales_price#12))#42,17,2) AS sales_amt#44]
 Input [7]: [channel#10, col_name#11, d_year#8, d_qoy#9, i_category#6, count(1)#41, sum(UnscaledValue(ext_sales_price#12))#42]
+JVM expressions [1]: [MakeDecimal(sum(UnscaledValue(ext_sales_price#12))#42,17,2)]
 
 (102) NativeTakeOrdered
 Input [7]: [channel#10, col_name#11, d_year#8, d_qoy#9, i_category#6, sales_cnt#43, sales_amt#44]

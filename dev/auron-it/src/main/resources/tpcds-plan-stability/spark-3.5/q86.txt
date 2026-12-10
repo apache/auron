@@ -235,6 +235,7 @@ Arguments: [[ws_net_paid#3, i_category#8, i_class#7, 0], [ws_net_paid#3, i_categ
 (36) NativeProject
 Output [4]: [i_category#9 AS i_category#9, i_class#10 AS i_class#10, spark_grouping_id#11 AS spark_grouping_id#11, UnscaledValue(ws_net_paid#3) AS _c3#12]
 Input [4]: [ws_net_paid#3, i_category#9, i_class#10, spark_grouping_id#11]
+JVM expressions [1]: [UnscaledValue(ws_net_paid#3)]
 
 (37) NativeHashAggregate
 Input [4]: [i_category#9, i_class#10, spark_grouping_id#11, _c3#12]
@@ -268,6 +269,7 @@ Results [4]: [i_category#9, i_class#10, spark_grouping_id#11, sum(UnscaledValue(
 (43) NativeProject
 Output [7]: [MakeDecimal(sum(UnscaledValue(ws_net_paid#3))#15,17,2) AS total_sum#16, i_category#9, i_class#10, (cast((shiftright(spark_grouping_id#11, 1) & 1) as tinyint) + cast((shiftright(spark_grouping_id#11, 0) & 1) as tinyint)) AS lochierarchy#17, MakeDecimal(sum(UnscaledValue(ws_net_paid#3))#15,17,2) AS _w0#18, (cast((shiftright(spark_grouping_id#11, 1) & 1) as tinyint) + cast((shiftright(spark_grouping_id#11, 0) & 1) as tinyint)) AS _w1#19, CASE WHEN (cast((shiftright(spark_grouping_id#11, 0) & 1) as tinyint) = 0) THEN i_category#9 END AS _w2#20]
 Input [4]: [i_category#9, i_class#10, spark_grouping_id#11, sum(UnscaledValue(ws_net_paid#3))#15]
+JVM expressions [2]: [MakeDecimal(sum(UnscaledValue(ws_net_paid#3))#15,17,2), MakeDecimal(sum(UnscaledValue(ws_net_paid#3))#15,17,2)]
 
 (44) NativeShuffleExchange
 Input [7]: [total_sum#16, i_category#9, i_class#10, lochierarchy#17, _w0#18, _w1#19, _w2#20]

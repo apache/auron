@@ -458,6 +458,7 @@ Input [4]: [ss_sold_date_sk#1, ss_ext_sales_price#3, i_item_id#5, d_date_sk#6]
 (50) NativeProject
 Output [2]: [i_item_id#5 AS i_item_id#5, UnscaledValue(ss_ext_sales_price#3) AS _c1#12]
 Input [2]: [ss_ext_sales_price#3, i_item_id#5]
+JVM expressions [1]: [UnscaledValue(ss_ext_sales_price#3)]
 
 (51) NativeHashAggregate
 Input [2]: [i_item_id#5, _c1#12]
@@ -491,6 +492,7 @@ Results [2]: [i_item_id#5, sum(UnscaledValue(ss_ext_sales_price#3))#15]
 (57) NativeProject
 Output [2]: [i_item_id#5 AS item_id#16, MakeDecimal(sum(UnscaledValue(ss_ext_sales_price#3))#15,17,2) AS ss_item_rev#17]
 Input [2]: [i_item_id#5, sum(UnscaledValue(ss_ext_sales_price#3))#15]
+JVM expressions [1]: [MakeDecimal(sum(UnscaledValue(ss_ext_sales_price#3))#15,17,2)]
 
 (58) NativeFilter
 Input [2]: [item_id#16, ss_item_rev#17]
@@ -620,6 +622,7 @@ Input [4]: [cs_sold_date_sk#18, cs_ext_sales_price#20, i_item_id#22, #23#23]
 (89) NativeProject
 Output [2]: [i_item_id#22 AS i_item_id#22, UnscaledValue(cs_ext_sales_price#20) AS _c1#24]
 Input [2]: [cs_ext_sales_price#20, i_item_id#22]
+JVM expressions [1]: [UnscaledValue(cs_ext_sales_price#20)]
 
 (90) NativeHashAggregate
 Input [2]: [i_item_id#22, _c1#24]
@@ -653,6 +656,7 @@ Results [2]: [i_item_id#22, sum(UnscaledValue(cs_ext_sales_price#20))#26]
 (96) NativeProject
 Output [2]: [i_item_id#22 AS item_id#27, MakeDecimal(sum(UnscaledValue(cs_ext_sales_price#20))#26,17,2) AS cs_item_rev#28]
 Input [2]: [i_item_id#22, sum(UnscaledValue(cs_ext_sales_price#20))#26]
+JVM expressions [1]: [MakeDecimal(sum(UnscaledValue(cs_ext_sales_price#20))#26,17,2)]
 
 (97) NativeFilter
 Input [2]: [item_id#27, cs_item_rev#28]
@@ -792,6 +796,7 @@ Input [4]: [ws_sold_date_sk#29, ws_ext_sales_price#31, i_item_id#33, #34#34]
 (130) NativeProject
 Output [2]: [i_item_id#33 AS i_item_id#33, UnscaledValue(ws_ext_sales_price#31) AS _c1#35]
 Input [2]: [ws_ext_sales_price#31, i_item_id#33]
+JVM expressions [1]: [UnscaledValue(ws_ext_sales_price#31)]
 
 (131) NativeHashAggregate
 Input [2]: [i_item_id#33, _c1#35]
@@ -825,6 +830,7 @@ Results [2]: [i_item_id#33, sum(UnscaledValue(ws_ext_sales_price#31))#37]
 (137) NativeProject
 Output [2]: [i_item_id#33 AS item_id#38, MakeDecimal(sum(UnscaledValue(ws_ext_sales_price#31))#37,17,2) AS ws_item_rev#39]
 Input [2]: [i_item_id#33, sum(UnscaledValue(ws_ext_sales_price#31))#37]
+JVM expressions [1]: [MakeDecimal(sum(UnscaledValue(ws_ext_sales_price#31))#37,17,2)]
 
 (138) NativeFilter
 Input [2]: [item_id#38, ws_item_rev#39]
@@ -843,6 +849,7 @@ Join condition: ((((((((cast(ss_item_rev#17 as decimal(19,3)) >= (0.9 * ws_item_
 (141) NativeProject
 Output [8]: [item_id#16, ss_item_rev#17, (((ss_item_rev#17 / ((ss_item_rev#17 + cs_item_rev#28) + ws_item_rev#39)) / 3) * 100) AS ss_dev#40, cs_item_rev#28, (((cs_item_rev#28 / ((ss_item_rev#17 + cs_item_rev#28) + ws_item_rev#39)) / 3) * 100) AS cs_dev#41, ws_item_rev#39, (((ws_item_rev#39 / ((ss_item_rev#17 + cs_item_rev#28) + ws_item_rev#39)) / 3) * 100) AS ws_dev#42, (((ss_item_rev#17 + cs_item_rev#28) + ws_item_rev#39) / 3) AS average#43]
 Input [5]: [item_id#16, ss_item_rev#17, cs_item_rev#28, item_id#38, ws_item_rev#39]
+JVM expressions [4]: [(((ss_item_rev#17 / ((ss_item_rev#17 + cs_item_rev#28) + ws_item_rev#39)) / 3) * 100), (((cs_item_rev#28 / ((ss_item_rev#17 + cs_item_rev#28) + ws_item_rev#39)) / 3) * 100), (((ws_item_rev#39 / ((ss_item_rev#17 + cs_item_rev#28) + ws_item_rev#39)) / 3) * 100), (((ss_item_rev#17 + cs_item_rev#28) + ws_item_rev#39) / 3)]
 
 (142) NativeTakeOrdered
 Input [8]: [item_id#16, ss_item_rev#17, ss_dev#40, cs_item_rev#28, cs_dev#41, ws_item_rev#39, ws_dev#42, average#43]

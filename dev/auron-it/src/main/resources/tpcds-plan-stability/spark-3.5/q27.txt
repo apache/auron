@@ -402,6 +402,7 @@ Arguments: [[ss_quantity#5, ss_list_price#6, ss_sales_price#7, ss_coupon_amt#8, 
 (67) NativeProject
 Output [7]: [i_item_id#19 AS i_item_id#19, s_state#20 AS s_state#20, spark_grouping_id#21 AS spark_grouping_id#21, ss_quantity#5 AS _c3#22, UnscaledValue(ss_list_price#6) AS _c4#23, UnscaledValue(ss_coupon_amt#8) AS _c5#24, UnscaledValue(ss_sales_price#7) AS _c6#25]
 Input [7]: [ss_quantity#5, ss_list_price#6, ss_sales_price#7, ss_coupon_amt#8, i_item_id#19, s_state#20, spark_grouping_id#21]
+JVM expressions [3]: [UnscaledValue(ss_list_price#6), UnscaledValue(ss_coupon_amt#8), UnscaledValue(ss_sales_price#7)]
 
 (68) NativeHashAggregate
 Input [7]: [i_item_id#19, s_state#20, spark_grouping_id#21, _c3#22, _c4#23, _c5#24, _c6#25]

@@ -487,6 +487,7 @@ Input [4]: [ss_store_sk#2, ss_ext_sales_price#3, ss_net_profit#4, #7#7]
 (35) NativeProject
 Output [3]: [s_store_sk#7 AS s_store_sk#7, UnscaledValue(ss_ext_sales_price#3) AS _c1#8, UnscaledValue(ss_net_profit#4) AS _c2#9]
 Input [3]: [ss_ext_sales_price#3, ss_net_profit#4, s_store_sk#7]
+JVM expressions [2]: [UnscaledValue(ss_ext_sales_price#3), UnscaledValue(ss_net_profit#4)]
 
 (36) NativeHashAggregate
 Input [3]: [s_store_sk#7, _c1#8, _c2#9]
@@ -505,6 +506,7 @@ Results [3]: [s_store_sk#7, sum(UnscaledValue(ss_ext_sales_price#3))#13, sum(Uns
 (38) NativeProject
 Output [3]: [s_store_sk#7, MakeDecimal(sum(UnscaledValue(ss_ext_sales_price#3))#13,17,2) AS sales#15, MakeDecimal(sum(UnscaledValue(ss_net_profit#4))#14,17,2) AS profit#16]
 Input [3]: [s_store_sk#7, sum(UnscaledValue(ss_ext_sales_price#3))#13, sum(UnscaledValue(ss_net_profit#4))#14]
+JVM expressions [2]: [MakeDecimal(sum(UnscaledValue(ss_ext_sales_price#3))#13,17,2), MakeDecimal(sum(UnscaledValue(ss_net_profit#4))#14,17,2)]
 
 (39) NativeSort
 Input [3]: [s_store_sk#7, sales#15, profit#16]
@@ -630,6 +632,7 @@ Input [4]: [sr_store_sk#18, sr_return_amt#19, sr_net_loss#20, #22#22]
 (69) NativeProject
 Output [3]: [s_store_sk#22 AS s_store_sk#22, UnscaledValue(sr_return_amt#19) AS _c1#23, UnscaledValue(sr_net_loss#20) AS _c2#24]
 Input [3]: [sr_return_amt#19, sr_net_loss#20, s_store_sk#22]
+JVM expressions [2]: [UnscaledValue(sr_return_amt#19), UnscaledValue(sr_net_loss#20)]
 
 (70) NativeHashAggregate
 Input [3]: [s_store_sk#22, _c1#23, _c2#24]
@@ -648,6 +651,7 @@ Results [3]: [s_store_sk#22, sum(UnscaledValue(sr_return_amt#19))#27, sum(Unscal
 (72) NativeProject
 Output [3]: [s_store_sk#22, MakeDecimal(sum(UnscaledValue(sr_return_amt#19))#27,17,2) AS returns#29, MakeDecimal(sum(UnscaledValue(sr_net_loss#20))#28,17,2) AS profit_loss#30]
 Input [3]: [s_store_sk#22, sum(UnscaledValue(sr_return_amt#19))#27, sum(UnscaledValue(sr_net_loss#20))#28]
+JVM expressions [2]: [MakeDecimal(sum(UnscaledValue(sr_return_amt#19))#27,17,2), MakeDecimal(sum(UnscaledValue(sr_net_loss#20))#28,17,2)]
 
 (73) NativeSort
 Input [3]: [s_store_sk#22, returns#29, profit_loss#30]
@@ -662,6 +666,7 @@ Join condition: None
 (75) NativeProject
 Output [5]: [sales#15, coalesce(returns#29, 0.00) AS returns#31, (profit#16 - coalesce(profit_loss#30, 0.00)) AS profit#32, store channel AS channel#33, s_store_sk#7 AS id#34]
 Input [6]: [s_store_sk#7, sales#15, profit#16, s_store_sk#22, returns#29, profit_loss#30]
+JVM expressions [1]: [(profit#16 - coalesce(profit_loss#30, 0.00))]
 
 (254) Scan parquet
 Output [4]: [cs_sold_date_sk#35, cs_call_center_sk#36, cs_ext_sales_price#37, cs_net_profit#38]
@@ -732,6 +737,7 @@ Input [5]: [#35#35, #36#36, #37#37, #38#38, #39#39]
 (92) NativeProject
 Output [3]: [cs_call_center_sk#36 AS cs_call_center_sk#36, UnscaledValue(cs_ext_sales_price#37) AS _c1#40, UnscaledValue(cs_net_profit#38) AS _c2#41]
 Input [3]: [cs_call_center_sk#36, cs_ext_sales_price#37, cs_net_profit#38]
+JVM expressions [2]: [UnscaledValue(cs_ext_sales_price#37), UnscaledValue(cs_net_profit#38)]
 
 (93) NativeHashAggregate
 Input [3]: [cs_call_center_sk#36, _c1#40, _c2#41]
@@ -765,6 +771,7 @@ Results [3]: [cs_call_center_sk#36, sum(UnscaledValue(cs_ext_sales_price#37))#44
 (99) NativeProject
 Output [3]: [cs_call_center_sk#36, MakeDecimal(sum(UnscaledValue(cs_ext_sales_price#37))#44,17,2) AS sales#46, MakeDecimal(sum(UnscaledValue(cs_net_profit#38))#45,17,2) AS profit#47]
 Input [3]: [cs_call_center_sk#36, sum(UnscaledValue(cs_ext_sales_price#37))#44, sum(UnscaledValue(cs_net_profit#38))#45]
+JVM expressions [2]: [MakeDecimal(sum(UnscaledValue(cs_ext_sales_price#37))#44,17,2), MakeDecimal(sum(UnscaledValue(cs_net_profit#38))#45,17,2)]
 
 (268) Scan parquet
 Output [3]: [cr_returned_date_sk#48, cr_return_amount#49, cr_net_loss#50]
@@ -835,6 +842,7 @@ Input [4]: [#48#48, #49#49, #50#50, #51#51]
 (116) NativeProject
 Output [2]: [UnscaledValue(cr_return_amount#49) AS _c0#52, UnscaledValue(cr_net_loss#50) AS _c1#53]
 Input [2]: [cr_return_amount#49, cr_net_loss#50]
+JVM expressions [2]: [UnscaledValue(cr_return_amount#49), UnscaledValue(cr_net_loss#50)]
 
 (117) NativeHashAggregate
 Input [2]: [_c0#52, _c1#53]
@@ -861,6 +869,7 @@ Results [2]: [sum(UnscaledValue(cr_return_amount#49))#56, sum(UnscaledValue(cr_n
 (121) NativeProject
 Output [2]: [MakeDecimal(sum(UnscaledValue(cr_return_amount#49))#56,17,2) AS returns#58, MakeDecimal(sum(UnscaledValue(cr_net_loss#50))#57,17,2) AS profit_loss#59]
 Input [2]: [sum(UnscaledValue(cr_return_amount#49))#56, sum(UnscaledValue(cr_net_loss#50))#57]
+JVM expressions [2]: [MakeDecimal(sum(UnscaledValue(cr_return_amount#49))#56,17,2), MakeDecimal(sum(UnscaledValue(cr_net_loss#50))#57,17,2)]
 
 (122) CartesianProduct
 Join type: Inner
@@ -1005,6 +1014,7 @@ Input [4]: [ws_web_page_sk#64, ws_ext_sales_price#65, ws_net_profit#66, #68#68]
 (156) NativeProject
 Output [3]: [wp_web_page_sk#68 AS wp_web_page_sk#68, UnscaledValue(ws_ext_sales_price#65) AS _c1#69, UnscaledValue(ws_net_profit#66) AS _c2#70]
 Input [3]: [ws_ext_sales_price#65, ws_net_profit#66, wp_web_page_sk#68]
+JVM expressions [2]: [UnscaledValue(ws_ext_sales_price#65), UnscaledValue(ws_net_profit#66)]
 
 (157) NativeHashAggregate
 Input [3]: [wp_web_page_sk#68, _c1#69, _c2#70]
@@ -1023,6 +1033,7 @@ Results [3]: [wp_web_page_sk#68, sum(UnscaledValue(ws_ext_sales_price#65))#73, s
 (159) NativeProject
 Output [3]: [wp_web_page_sk#68, MakeDecimal(sum(UnscaledValue(ws_ext_sales_price#65))#73,17,2) AS sales#75, MakeDecimal(sum(UnscaledValue(ws_net_profit#66))#74,17,2) AS profit#76]
 Input [3]: [wp_web_page_sk#68, sum(UnscaledValue(ws_ext_sales_price#65))#73, sum(UnscaledValue(ws_net_profit#66))#74]
+JVM expressions [2]: [MakeDecimal(sum(UnscaledValue(ws_ext_sales_price#65))#73,17,2), MakeDecimal(sum(UnscaledValue(ws_net_profit#66))#74,17,2)]
 
 (160) NativeSort
 Input [3]: [wp_web_page_sk#68, sales#75, profit#76]
@@ -1148,6 +1159,7 @@ Input [4]: [wr_web_page_sk#78, wr_return_amt#79, wr_net_loss#80, #82#82]
 (190) NativeProject
 Output [3]: [wp_web_page_sk#82 AS wp_web_page_sk#82, UnscaledValue(wr_return_amt#79) AS _c1#83, UnscaledValue(wr_net_loss#80) AS _c2#84]
 Input [3]: [wr_return_amt#79, wr_net_loss#80, wp_web_page_sk#82]
+JVM expressions [2]: [UnscaledValue(wr_return_amt#79), UnscaledValue(wr_net_loss#80)]
 
 (191) NativeHashAggregate
 Input [3]: [wp_web_page_sk#82, _c1#83, _c2#84]
@@ -1166,6 +1178,7 @@ Results [3]: [wp_web_page_sk#82, sum(UnscaledValue(wr_return_amt#79))#87, sum(Un
 (193) NativeProject
 Output [3]: [wp_web_page_sk#82, MakeDecimal(sum(UnscaledValue(wr_return_amt#79))#87,17,2) AS returns#89, MakeDecimal(sum(UnscaledValue(wr_net_loss#80))#88,17,2) AS profit_loss#90]
 Input [3]: [wp_web_page_sk#82, sum(UnscaledValue(wr_return_amt#79))#87, sum(UnscaledValue(wr_net_loss#80))#88]
+JVM expressions [2]: [MakeDecimal(sum(UnscaledValue(wr_return_amt#79))#87,17,2), MakeDecimal(sum(UnscaledValue(wr_net_loss#80))#88,17,2)]
 
 (194) NativeSort
 Input [3]: [wp_web_page_sk#82, returns#89, profit_loss#90]
@@ -1180,6 +1193,7 @@ Join condition: None
 (196) NativeProject
 Output [5]: [sales#75, coalesce(returns#89, 0.00) AS returns#91, (profit#76 - coalesce(profit_loss#90, 0.00)) AS profit#92, web channel AS channel#93, wp_web_page_sk#68 AS id#94]
 Input [6]: [wp_web_page_sk#68, sales#75, profit#76, wp_web_page_sk#82, returns#89, profit_loss#90]
+JVM expressions [1]: [(profit#76 - coalesce(profit_loss#90, 0.00))]
 
 (197) NativeUnion
 Arguments: [sales#15, returns#31, profit#32, channel#33, id#34]

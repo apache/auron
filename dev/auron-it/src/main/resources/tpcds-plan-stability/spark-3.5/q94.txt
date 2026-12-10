@@ -447,6 +447,7 @@ Input [5]: [ws_web_site_sk#3, ws_order_number#5, ws_ext_ship_cost#6, ws_net_prof
 (74) NativeProject
 Output [3]: [ws_order_number#5 AS ws_order_number#5, UnscaledValue(ws_ext_ship_cost#6) AS _c1#17, UnscaledValue(ws_net_profit#7) AS _c2#18]
 Input [3]: [ws_order_number#5, ws_ext_ship_cost#6, ws_net_profit#7]
+JVM expressions [2]: [UnscaledValue(ws_ext_ship_cost#6), UnscaledValue(ws_net_profit#7)]
 
 (75) NativeHashAggregate
 Input [3]: [ws_order_number#5, _c1#17, _c2#18]
@@ -502,6 +503,7 @@ Results [3]: [sum(UnscaledValue(ws_ext_ship_cost#6))#19, sum(UnscaledValue(ws_ne
 (85) NativeProject
 Output [3]: [count(ws_order_number#5)#22 AS order count #23, MakeDecimal(sum(UnscaledValue(ws_ext_ship_cost#6))#19,17,2) AS total shipping cost #24, MakeDecimal(sum(UnscaledValue(ws_net_profit#7))#20,17,2) AS total net profit #25]
 Input [3]: [sum(UnscaledValue(ws_ext_ship_cost#6))#19, sum(UnscaledValue(ws_net_profit#7))#20, count(ws_order_number#5)#22]
+JVM expressions [2]: [MakeDecimal(sum(UnscaledValue(ws_ext_ship_cost#6))#19,17,2), MakeDecimal(sum(UnscaledValue(ws_net_profit#7))#20,17,2)]
 
 (86) Scan parquet
 Output [7]: [ws_ship_date_sk#1, ws_ship_addr_sk#2, ws_web_site_sk#3, ws_warehouse_sk#4, ws_order_number#5, ws_ext_ship_cost#6, ws_net_profit#7]

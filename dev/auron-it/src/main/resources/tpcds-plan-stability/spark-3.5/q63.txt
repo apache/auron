@@ -323,6 +323,7 @@ Input [5]: [i_manager_id#5, ss_store_sk#12, ss_sales_price#13, d_moy#16, #17#17]
 (51) NativeProject
 Output [3]: [i_manager_id#5 AS i_manager_id#5, d_moy#16 AS d_moy#16, UnscaledValue(ss_sales_price#13) AS _c2#18]
 Input [3]: [i_manager_id#5, ss_sales_price#13, d_moy#16]
+JVM expressions [1]: [UnscaledValue(ss_sales_price#13)]
 
 (52) NativeHashAggregate
 Input [3]: [i_manager_id#5, d_moy#16, _c2#18]
@@ -356,6 +357,7 @@ Results [3]: [i_manager_id#5, d_moy#16, sum(UnscaledValue(ss_sales_price#13))#21
 (58) NativeProject
 Output [3]: [i_manager_id#5, MakeDecimal(sum(UnscaledValue(ss_sales_price#13))#21,17,2) AS sum_sales#22, MakeDecimal(sum(UnscaledValue(ss_sales_price#13))#21,17,2) AS _w0#23]
 Input [3]: [i_manager_id#5, d_moy#16, sum(UnscaledValue(ss_sales_price#13))#21]
+JVM expressions [2]: [MakeDecimal(sum(UnscaledValue(ss_sales_price#13))#21,17,2), MakeDecimal(sum(UnscaledValue(ss_sales_price#13))#21,17,2)]
 
 (59) NativeShuffleExchange
 Input [3]: [i_manager_id#5, sum_sales#22, _w0#23]

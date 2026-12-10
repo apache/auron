@@ -402,6 +402,7 @@ Input [12]: [c_customer_id#2, c_first_name#3, c_last_name#4, c_preferred_cust_fl
 (34) NativeProject
 Output [9]: [c_customer_id#2 AS c_customer_id#2, c_first_name#3 AS c_first_name#3, c_last_name#4 AS c_last_name#4, d_year#14 AS d_year#14, c_preferred_cust_flag#5 AS c_preferred_cust_flag#5, c_birth_country#6 AS c_birth_country#6, c_login#7 AS c_login#7, c_email_address#8 AS c_email_address#8, UnscaledValue((ss_ext_list_price#12 - ss_ext_discount_amt#11)) AS _c8#15]
 Input [10]: [c_customer_id#2, c_first_name#3, c_last_name#4, c_preferred_cust_flag#5, c_birth_country#6, c_login#7, c_email_address#8, ss_ext_discount_amt#11, ss_ext_list_price#12, d_year#14]
+JVM expressions [1]: [UnscaledValue((ss_ext_list_price#12 - ss_ext_discount_amt#11))]
 
 (35) NativeHashAggregate
 Input [9]: [c_customer_id#2, c_first_name#3, c_last_name#4, d_year#14, c_preferred_cust_flag#5, c_birth_country#6, c_login#7, c_email_address#8, _c8#15]
@@ -435,6 +436,7 @@ Results [9]: [c_customer_id#2, c_first_name#3, c_last_name#4, d_year#14, c_prefe
 (41) NativeProject
 Output [2]: [c_customer_id#2 AS customer_id#19, MakeDecimal(sum(UnscaledValue((ss_ext_list_price#12 - ss_ext_discount_amt#11)))#18,18,2) AS year_total#20]
 Input [9]: [c_customer_id#2, c_first_name#3, c_last_name#4, d_year#14, c_preferred_cust_flag#5, c_birth_country#6, c_login#7, c_email_address#8, sum(UnscaledValue((ss_ext_list_price#12 - ss_ext_discount_amt#11)))#18]
+JVM expressions [1]: [MakeDecimal(sum(UnscaledValue((ss_ext_list_price#12 - ss_ext_discount_amt#11)))#18,18,2)]
 
 (42) NativeFilter
 Input [2]: [customer_id#19, year_total#20]
@@ -528,6 +530,7 @@ Input [12]: [#21#21, #22#22, #23#23, #24#24, #25#25, #26#26, #27#27, #28#28, #29
 (64) NativeProject
 Output [9]: [c_customer_id#21 AS c_customer_id#21, c_first_name#22 AS c_first_name#22, c_last_name#23 AS c_last_name#23, d_year#32 AS d_year#32, c_preferred_cust_flag#24 AS c_preferred_cust_flag#24, c_birth_country#25 AS c_birth_country#25, c_login#26 AS c_login#26, c_email_address#27 AS c_email_address#27, UnscaledValue((ss_ext_list_price#30 - ss_ext_discount_amt#29)) AS _c8#33]
 Input [10]: [c_customer_id#21, c_first_name#22, c_last_name#23, c_preferred_cust_flag#24, c_birth_country#25, c_login#26, c_email_address#27, ss_ext_discount_amt#29, ss_ext_list_price#30, d_year#32]
+JVM expressions [1]: [UnscaledValue((ss_ext_list_price#30 - ss_ext_discount_amt#29))]
 
 (65) NativeHashAggregate
 Input [9]: [c_customer_id#21, c_first_name#22, c_last_name#23, d_year#32, c_preferred_cust_flag#24, c_birth_country#25, c_login#26, c_email_address#27, _c8#33]
@@ -561,6 +564,7 @@ Results [9]: [c_customer_id#21, c_first_name#22, c_last_name#23, d_year#32, c_pr
 (71) NativeProject
 Output [3]: [c_customer_id#21 AS customer_id#35, c_preferred_cust_flag#24 AS customer_preferred_cust_flag#36, MakeDecimal(sum(UnscaledValue((ss_ext_list_price#30 - ss_ext_discount_amt#29)))#18,18,2) AS year_total#37]
 Input [9]: [c_customer_id#21, c_first_name#22, c_last_name#23, d_year#32, c_preferred_cust_flag#24, c_birth_country#25, c_login#26, c_email_address#27, sum(UnscaledValue((ss_ext_list_price#30 - ss_ext_discount_amt#29)))#18]
+JVM expressions [1]: [MakeDecimal(sum(UnscaledValue((ss_ext_list_price#30 - ss_ext_discount_amt#29)))#18,18,2)]
 
 (72) NativeShuffleExchange
 Input [3]: [customer_id#35, customer_preferred_cust_flag#36, year_total#37]
@@ -711,6 +715,7 @@ Input [12]: [c_customer_id#39, c_first_name#40, c_last_name#41, c_preferred_cust
 (108) NativeProject
 Output [9]: [c_customer_id#39 AS c_customer_id#39, c_first_name#40 AS c_first_name#40, c_last_name#41 AS c_last_name#41, c_preferred_cust_flag#42 AS c_preferred_cust_flag#42, c_birth_country#43 AS c_birth_country#43, c_login#44 AS c_login#44, c_email_address#45 AS c_email_address#45, d_year#51 AS d_year#51, UnscaledValue((ws_ext_list_price#49 - ws_ext_discount_amt#48)) AS _c8#52]
 Input [10]: [c_customer_id#39, c_first_name#40, c_last_name#41, c_preferred_cust_flag#42, c_birth_country#43, c_login#44, c_email_address#45, ws_ext_discount_amt#48, ws_ext_list_price#49, d_year#51]
+JVM expressions [1]: [UnscaledValue((ws_ext_list_price#49 - ws_ext_discount_amt#48))]
 
 (109) NativeHashAggregate
 Input [9]: [c_customer_id#39, c_first_name#40, c_last_name#41, c_preferred_cust_flag#42, c_birth_country#43, c_login#44, c_email_address#45, d_year#51, _c8#52]
@@ -744,6 +749,7 @@ Results [9]: [c_customer_id#39, c_first_name#40, c_last_name#41, c_preferred_cus
 (115) NativeProject
 Output [2]: [c_customer_id#39 AS customer_id#55, MakeDecimal(sum(UnscaledValue((ws_ext_list_price#49 - ws_ext_discount_amt#48)))#54,18,2) AS year_total#56]
 Input [9]: [c_customer_id#39, c_first_name#40, c_last_name#41, c_preferred_cust_flag#42, c_birth_country#43, c_login#44, c_email_address#45, d_year#51, sum(UnscaledValue((ws_ext_list_price#49 - ws_ext_discount_amt#48)))#54]
+JVM expressions [1]: [MakeDecimal(sum(UnscaledValue((ws_ext_list_price#49 - ws_ext_discount_amt#48)))#54,18,2)]
 
 (116) NativeFilter
 Input [2]: [customer_id#55, year_total#56]
@@ -835,6 +841,7 @@ Input [12]: [#57#57, #58#58, #59#59, #60#60, #61#61, #62#62, #63#63, #64#64, #65
 (138) NativeProject
 Output [9]: [c_customer_id#57 AS c_customer_id#57, c_first_name#58 AS c_first_name#58, c_last_name#59 AS c_last_name#59, c_preferred_cust_flag#60 AS c_preferred_cust_flag#60, c_birth_country#61 AS c_birth_country#61, c_login#62 AS c_login#62, c_email_address#63 AS c_email_address#63, d_year#68 AS d_year#68, UnscaledValue((ws_ext_list_price#66 - ws_ext_discount_amt#65)) AS _c8#69]
 Input [10]: [c_customer_id#57, c_first_name#58, c_last_name#59, c_preferred_cust_flag#60, c_birth_country#61, c_login#62, c_email_address#63, ws_ext_discount_amt#65, ws_ext_list_price#66, d_year#68]
+JVM expressions [1]: [UnscaledValue((ws_ext_list_price#66 - ws_ext_discount_amt#65))]
 
 (139) NativeHashAggregate
 Input [9]: [c_customer_id#57, c_first_name#58, c_last_name#59, c_preferred_cust_flag#60, c_birth_country#61, c_login#62, c_email_address#63, d_year#68, _c8#69]
@@ -868,6 +875,7 @@ Results [9]: [c_customer_id#57, c_first_name#58, c_last_name#59, c_preferred_cus
 (145) NativeProject
 Output [2]: [c_customer_id#57 AS customer_id#71, MakeDecimal(sum(UnscaledValue((ws_ext_list_price#66 - ws_ext_discount_amt#65)))#54,18,2) AS year_total#72]
 Input [9]: [c_customer_id#57, c_first_name#58, c_last_name#59, c_preferred_cust_flag#60, c_birth_country#61, c_login#62, c_email_address#63, d_year#68, sum(UnscaledValue((ws_ext_list_price#66 - ws_ext_discount_amt#65)))#54]
+JVM expressions [1]: [MakeDecimal(sum(UnscaledValue((ws_ext_list_price#66 - ws_ext_discount_amt#65)))#54,18,2)]
 
 (146) NativeShuffleExchange
 Input [2]: [customer_id#71, year_total#72]

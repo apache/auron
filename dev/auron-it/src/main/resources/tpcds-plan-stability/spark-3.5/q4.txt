@@ -525,6 +525,7 @@ Input [14]: [c_customer_id#2, c_first_name#3, c_last_name#4, c_preferred_cust_fl
 (34) NativeProject
 Output [9]: [c_customer_id#2 AS c_customer_id#2, c_first_name#3 AS c_first_name#3, c_last_name#4 AS c_last_name#4, c_preferred_cust_flag#5 AS c_preferred_cust_flag#5, c_birth_country#6 AS c_birth_country#6, c_login#7 AS c_login#7, c_email_address#8 AS c_email_address#8, d_year#16 AS d_year#16, ((((ss_ext_list_price#14 - ss_ext_wholesale_cost#13) - ss_ext_discount_amt#11) + ss_ext_sales_price#12) / 2) AS _c8#17]
 Input [12]: [c_customer_id#2, c_first_name#3, c_last_name#4, c_preferred_cust_flag#5, c_birth_country#6, c_login#7, c_email_address#8, ss_ext_discount_amt#11, ss_ext_sales_price#12, ss_ext_wholesale_cost#13, ss_ext_list_price#14, d_year#16]
+JVM expressions [1]: [((((ss_ext_list_price#14 - ss_ext_wholesale_cost#13) - ss_ext_discount_amt#11) + ss_ext_sales_price#12) / 2)]
 
 (35) NativeHashAggregate
 Input [9]: [c_customer_id#2, c_first_name#3, c_last_name#4, c_preferred_cust_flag#5, c_birth_country#6, c_login#7, c_email_address#8, d_year#16, _c8#17]
@@ -651,6 +652,7 @@ Input [14]: [#24#24, #25#25, #26#26, #27#27, #28#28, #29#29, #30#30, #31#31, #32
 (64) NativeProject
 Output [9]: [c_customer_id#24 AS c_customer_id#24, c_first_name#25 AS c_first_name#25, c_last_name#26 AS c_last_name#26, c_preferred_cust_flag#27 AS c_preferred_cust_flag#27, c_birth_country#28 AS c_birth_country#28, c_login#29 AS c_login#29, c_email_address#30 AS c_email_address#30, d_year#37 AS d_year#37, ((((ss_ext_list_price#35 - ss_ext_wholesale_cost#34) - ss_ext_discount_amt#32) + ss_ext_sales_price#33) / 2) AS _c8#38]
 Input [12]: [c_customer_id#24, c_first_name#25, c_last_name#26, c_preferred_cust_flag#27, c_birth_country#28, c_login#29, c_email_address#30, ss_ext_discount_amt#32, ss_ext_sales_price#33, ss_ext_wholesale_cost#34, ss_ext_list_price#35, d_year#37]
+JVM expressions [1]: [((((ss_ext_list_price#35 - ss_ext_wholesale_cost#34) - ss_ext_discount_amt#32) + ss_ext_sales_price#33) / 2)]
 
 (65) NativeHashAggregate
 Input [9]: [c_customer_id#24, c_first_name#25, c_last_name#26, c_preferred_cust_flag#27, c_birth_country#28, c_login#29, c_email_address#30, d_year#37, _c8#38]
@@ -830,6 +832,7 @@ Input [14]: [c_customer_id#50, c_first_name#51, c_last_name#52, c_preferred_cust
 (107) NativeProject
 Output [9]: [c_customer_id#50 AS c_customer_id#50, c_first_name#51 AS c_first_name#51, c_last_name#52 AS c_last_name#52, c_preferred_cust_flag#53 AS c_preferred_cust_flag#53, c_birth_country#54 AS c_birth_country#54, c_login#55 AS c_login#55, c_email_address#56 AS c_email_address#56, d_year#64 AS d_year#64, ((((cs_ext_list_price#62 - cs_ext_wholesale_cost#61) - cs_ext_discount_amt#59) + cs_ext_sales_price#60) / 2) AS _c8#65]
 Input [12]: [c_customer_id#50, c_first_name#51, c_last_name#52, c_preferred_cust_flag#53, c_birth_country#54, c_login#55, c_email_address#56, cs_ext_discount_amt#59, cs_ext_sales_price#60, cs_ext_wholesale_cost#61, cs_ext_list_price#62, d_year#64]
+JVM expressions [1]: [((((cs_ext_list_price#62 - cs_ext_wholesale_cost#61) - cs_ext_discount_amt#59) + cs_ext_sales_price#60) / 2)]
 
 (108) NativeHashAggregate
 Input [9]: [c_customer_id#50, c_first_name#51, c_last_name#52, c_preferred_cust_flag#53, c_birth_country#54, c_login#55, c_email_address#56, d_year#64, _c8#65]
@@ -954,6 +957,7 @@ Input [14]: [#71#71, #72#72, #73#73, #74#74, #75#75, #76#76, #77#77, #78#78, #79
 (137) NativeProject
 Output [9]: [c_customer_id#71 AS c_customer_id#71, c_first_name#72 AS c_first_name#72, c_last_name#73 AS c_last_name#73, c_preferred_cust_flag#74 AS c_preferred_cust_flag#74, c_birth_country#75 AS c_birth_country#75, c_login#76 AS c_login#76, c_email_address#77 AS c_email_address#77, d_year#84 AS d_year#84, ((((cs_ext_list_price#82 - cs_ext_wholesale_cost#81) - cs_ext_discount_amt#79) + cs_ext_sales_price#80) / 2) AS _c8#85]
 Input [12]: [c_customer_id#71, c_first_name#72, c_last_name#73, c_preferred_cust_flag#74, c_birth_country#75, c_login#76, c_email_address#77, cs_ext_discount_amt#79, cs_ext_sales_price#80, cs_ext_wholesale_cost#81, cs_ext_list_price#82, d_year#84]
+JVM expressions [1]: [((((cs_ext_list_price#82 - cs_ext_wholesale_cost#81) - cs_ext_discount_amt#79) + cs_ext_sales_price#80) / 2)]
 
 (138) NativeHashAggregate
 Input [9]: [c_customer_id#71, c_first_name#72, c_last_name#73, c_preferred_cust_flag#74, c_birth_country#75, c_login#76, c_email_address#77, d_year#84, _c8#85]
@@ -1137,6 +1141,7 @@ Input [14]: [c_customer_id#91, c_first_name#92, c_last_name#93, c_preferred_cust
 (181) NativeProject
 Output [9]: [c_customer_id#91 AS c_customer_id#91, c_first_name#92 AS c_first_name#92, c_last_name#93 AS c_last_name#93, c_preferred_cust_flag#94 AS c_preferred_cust_flag#94, c_birth_country#95 AS c_birth_country#95, c_login#96 AS c_login#96, c_email_address#97 AS c_email_address#97, d_year#105 AS d_year#105, ((((ws_ext_list_price#103 - ws_ext_wholesale_cost#102) - ws_ext_discount_amt#100) + ws_ext_sales_price#101) / 2) AS _c8#106]
 Input [12]: [c_customer_id#91, c_first_name#92, c_last_name#93, c_preferred_cust_flag#94, c_birth_country#95, c_login#96, c_email_address#97, ws_ext_discount_amt#100, ws_ext_sales_price#101, ws_ext_wholesale_cost#102, ws_ext_list_price#103, d_year#105]
+JVM expressions [1]: [((((ws_ext_list_price#103 - ws_ext_wholesale_cost#102) - ws_ext_discount_amt#100) + ws_ext_sales_price#101) / 2)]
 
 (182) NativeHashAggregate
 Input [9]: [c_customer_id#91, c_first_name#92, c_last_name#93, c_preferred_cust_flag#94, c_birth_country#95, c_login#96, c_email_address#97, d_year#105, _c8#106]
@@ -1261,6 +1266,7 @@ Input [14]: [#112#112, #113#113, #114#114, #115#115, #116#116, #117#117, #118#11
 (211) NativeProject
 Output [9]: [c_customer_id#112 AS c_customer_id#112, c_first_name#113 AS c_first_name#113, c_last_name#114 AS c_last_name#114, c_preferred_cust_flag#115 AS c_preferred_cust_flag#115, c_birth_country#116 AS c_birth_country#116, c_login#117 AS c_login#117, c_email_address#118 AS c_email_address#118, d_year#125 AS d_year#125, ((((ws_ext_list_price#123 - ws_ext_wholesale_cost#122) - ws_ext_discount_amt#120) + ws_ext_sales_price#121) / 2) AS _c8#126]
 Input [12]: [c_customer_id#112, c_first_name#113, c_last_name#114, c_preferred_cust_flag#115, c_birth_country#116, c_login#117, c_email_address#118, ws_ext_discount_amt#120, ws_ext_sales_price#121, ws_ext_wholesale_cost#122, ws_ext_list_price#123, d_year#125]
+JVM expressions [1]: [((((ws_ext_list_price#123 - ws_ext_wholesale_cost#122) - ws_ext_discount_amt#120) + ws_ext_sales_price#121) / 2)]
 
 (212) NativeHashAggregate
 Input [9]: [c_customer_id#112, c_first_name#113, c_last_name#114, c_preferred_cust_flag#115, c_birth_country#116, c_login#117, c_email_address#118, d_year#125, _c8#126]
