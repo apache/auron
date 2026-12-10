@@ -639,6 +639,8 @@ enum GenerateFunction {
 message GenerateUdtf {
   bytes serialized = 1;
   Schema return_schema = 2;
+  // Display only, for EXPLAIN.
+  string expr_string = 3;
 }
 
 message ParquetSinkExecNode {

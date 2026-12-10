@@ -263,11 +263,12 @@ abstract class NativeWindowBase(
   }
 
   override protected def nativeExprs =
-    nativeWindowExprs.flatMap(_.getChildrenList.asScala) ++ nativeOrderSpecExprs ++
-      nativePartitionSpecExprs
+    nativeWindowExprs ++ nativeOrderSpecExprs ++ nativePartitionSpecExprs
 
   // check whether native converting is supported
-  nativeExprs
+  nativeWindowExprs
+  nativeOrderSpecExprs
+  nativePartitionSpecExprs
 
   override def doExecuteNative(): NativeRDD = {
     val inputRDD = NativeHelper.executeNative(child)

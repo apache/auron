@@ -117,12 +117,12 @@ abstract class NativeShuffleExchangeBase(
   }
 
   override protected def nativeExprs =
-    Option(nativePartitionIdExpr).toSeq ++
-      Option(nativeSortExecNode).toSeq.flatMap(_.getExprList.asScala)
+    Option(nativePartitionIdExpr).toSeq ++ Option(nativeSortExecNode).toSeq
 
   // check whether native converting is supported
   nativeSchema
-  nativeExprs
+  nativePartitionIdExpr
+  nativeSortExecNode
 
   protected def doExecuteNonNative(): RDD[InternalRow]
 

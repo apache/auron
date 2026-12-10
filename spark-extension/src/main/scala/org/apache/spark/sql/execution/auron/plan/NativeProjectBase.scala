@@ -66,10 +66,10 @@ abstract class NativeProjectBase(projectList: Seq[NamedExpression], override val
 
   private def nativeProject = getNativeProjectBuilder(projectList).buildPartial()
 
-  override protected def nativeExprs = nativeProject.getExprList.asScala.toSeq
+  override protected def nativeExprs = Seq(nativeProject)
 
   // check whether native converting is supported
-  nativeExprs
+  nativeProject
 
   override def doExecuteNative(): NativeRDD = {
     val inputRDD = NativeHelper.executeNative(child)

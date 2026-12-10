@@ -102,12 +102,12 @@ abstract class NativeSortMergeJoinBase(
     condition.map(NativeConverters.convertJoinFilter(_, left.output, right.output))
 
   // The residual condition is converted only at execution, so it is not listed here.
-  override protected def nativeExprs = nativeJoinOn.flatMap(on => Seq(on.getLeft, on.getRight))
+  override protected def nativeExprs = nativeJoinOn
 
   // check whether native converting is supported
   nativeSchema
   nativeSortOptions
-  nativeExprs
+  nativeJoinOn
   nativeJoinType
 
   override def doExecuteNative(): NativeRDD = {

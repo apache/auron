@@ -121,12 +121,12 @@ abstract class NativeBroadcastJoinBase(
   protected def rewriteKeyExprToLong(exprs: Seq[Expression]): Seq[Expression]
 
   // The residual condition is converted only at execution, so it is not listed here.
-  override protected def nativeExprs = nativeJoinOn.flatMap(on => Seq(on.getLeft, on.getRight))
+  override protected def nativeExprs = nativeJoinOn
 
   // check whether native converting is supported
   nativeSchema
   nativeJoinType
-  nativeExprs
+  nativeJoinOn
   nativeBroadcastSide
 
   override def doExecuteNative(): NativeRDD = {

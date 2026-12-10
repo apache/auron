@@ -27,7 +27,6 @@ import org.apache.spark.sql.execution.ExplainUtils
 import org.apache.spark.sql.execution.SparkPlan
 
 import org.apache.auron.{protobuf => pb}
-import org.apache.auron.protobuf.PhysicalExprNode
 
 trait NativeSupports extends SparkPlan {
   protected def doExecuteNative(): NativeRDD
@@ -41,16 +40,14 @@ trait NativeSupports extends SparkPlan {
   def shuffleReadFull: Boolean = Shims.get.getRDDShuffleReadFull(this.doExecuteNative())
 
   /**
-   * The native expressions this operator evaluates, such as projections, conditions, and keys.
-   * Each call converts them from the operator's Spark expressions.
+   * Native protobufs for the expressions this operator evaluates, such as projections,
+   * conditions, keys, and generators. Used only for EXPLAIN. Each call converts them from the
+   * operator's Spark expressions.
    *
    * @throws NotImplementedError
    *   if an expression can't be converted, either natively or as a JVM fallback wrapper
    */
-  protected def nativeExprs: Seq[PhysicalExprNode] = Nil
-
-  /** Parts of this operator evaluated in the JVM that aren't expressions in `nativeExprs`. */
-  protected def jvmFallbacks: Seq[String] = Nil
+  protected def nativeExprs: Seq[MessageOrBuilder] = Nil
 
   override def verboseStringWithOperatorId(): String =
     withJvmExpressions(super.verboseStringWithOperatorId())
@@ -59,7 +56,7 @@ trait NativeSupports extends SparkPlan {
     // Conversion uses the current settings, which may no longer match the ones used to plan.
     val field =
       try {
-        val exprs = jvmFallbacks ++ jvmExpressions(nativeExprs)
+        val exprs = jvmExpressions(nativeExprs)
         if (exprs.isEmpty) None
         else Some(ExplainUtils.generateFieldString("JVM expressions", exprs))
       } catch {
@@ -71,10 +68,10 @@ trait NativeSupports extends SparkPlan {
   }
 
   /**
-   * Returns the Spark expression string of every JVM fallback wrapper and aggregate fallback,
-   * including nested ones.
+   * Returns the Spark expression string of every JVM fallback: scalar wrappers, aggregate
+   * functions, and generators, including nested ones.
    */
-  private def jvmExpressions(exprs: Seq[PhysicalExprNode]): Seq[String] = {
+  private def jvmExpressions(exprs: Seq[MessageOrBuilder]): Seq[String] = {
     val exprStrings = mutable.ArrayBuffer[String]()
     def visit(value: Any): Unit = value match {
       case wrapper: pb.PhysicalSparkUDFWrapperExprNodeOrBuilder =>
@@ -83,6 +80,9 @@ trait NativeSupports extends SparkPlan {
       case agg: pb.PhysicalAggExprNodeOrBuilder if agg.getAggFunction == pb.AggFunction.UDAF =>
         exprStrings += agg.getUdaf.getExprString
         agg.getAllFields.values.asScala.foreach(visit)
+      case generator: pb.GeneratorOrBuilder if generator.getFunc == pb.GenerateFunction.Udtf =>
+        exprStrings += generator.getUdtf.getExprString
+        generator.getAllFields.values.asScala.foreach(visit)
       case message: MessageOrBuilder =>
         message.getAllFields.values.asScala.foreach(visit)
       case values: java.util.List[_] =>

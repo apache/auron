@@ -89,7 +89,7 @@ abstract class NativeFilterBase(condition: Expression, override val child: Spark
   override protected def nativeExprs = nativeFilterExprs.toSeq
 
   // check whether native converting is supported
-  nativeExprs
+  nativeFilterExprs
 
   override def doExecuteNative(): NativeRDD = {
     val inputRDD = NativeHelper.executeNative(child)

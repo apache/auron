@@ -143,7 +143,8 @@ abstract class NativeAggBase(
   override protected def nativeExprs = nativeAggrs ++ nativeGroupingExprs
 
   // check whether native converting is supported
-  nativeExprs
+  nativeAggrs
+  nativeGroupingExprs
   nativeGroupingNames
   nativeAggrs
   nativeAggrModes

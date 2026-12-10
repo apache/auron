@@ -72,7 +72,7 @@ abstract class NativeExpandBase(
 
   // check whether native converting is supported
   nativeSchema
-  nativeExprs
+  nativeProjections
 
   override def doExecuteNative(): NativeRDD = {
     val inputRDD = NativeHelper.executeNative(child)

@@ -119,7 +119,7 @@ abstract class NativeTakeOrderedBase(
   override protected def nativeExprs = nativeSortExprs
 
   // check whether native converting is supported
-  nativeExprs
+  nativeSortExprs
 
   override def doExecuteNative(): NativeRDD = {
     val singlePartitionInput =
@@ -185,7 +185,7 @@ abstract class NativePartialTakeOrderedBase(
   override protected def nativeExprs = nativeSortExprs
 
   // check whether native converting is supported
-  nativeExprs
+  nativeSortExprs
 
   override def doExecuteNative(): NativeRDD = {
     val inputRDD = NativeHelper.executeNative(child)

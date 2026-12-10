@@ -136,7 +136,7 @@ abstract class NativeFileSourceScanBase(basedFileScan: FileSourceScanExec)
   override protected def nativeExprs = nativePruningPredicateFilters
 
   // check whether native converting is supported
-  nativeExprs
+  nativePruningPredicateFilters
   nativeFileSchema
   nativePartitionSchema
   nativeFileGroups
