@@ -93,8 +93,10 @@ abstract class NativeSortBase(
       .build()
   }
 
+  override protected def nativeExprs = nativeSortExprs
+
   // check whether native converting is supported
-  nativeSortExprs
+  nativeExprs
 
   override def doExecuteNative(): NativeRDD = {
     val inputRDD = NativeHelper.executeNative(child)

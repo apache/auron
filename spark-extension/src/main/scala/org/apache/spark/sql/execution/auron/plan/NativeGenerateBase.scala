@@ -125,8 +125,10 @@ abstract class NativeGenerateBase(
   private def nativeRequiredChildOutput =
     Util.getSchema(requiredChildOutput).map(_.name)
 
+  override protected def nativeExprs = Seq(nativeGenerator)
+
   // check whether native converting is supported
-  nativeGenerator
+  nativeExprs
   nativeGeneratorOutput
   nativeRequiredChildOutput
 

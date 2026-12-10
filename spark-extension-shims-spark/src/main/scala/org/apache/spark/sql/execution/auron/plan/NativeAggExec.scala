@@ -59,6 +59,10 @@ case class NativeAggExec(
 
   override def resultExpressions: Seq[NamedExpression] = outputAttributes
 
+  // BaseAggregateExec overrides this method without calling NativeSupports.
+  override def verboseStringWithOperatorId(): String =
+    withJvmExpressions(super.verboseStringWithOperatorId())
+
   @sparkver("3.2 / 3.3 / 3.4 / 3.5 / 4.0 / 4.1 / 4.2")
   override protected def withNewChildInternal(newChild: SparkPlan): SparkPlan =
     copy(child = newChild)

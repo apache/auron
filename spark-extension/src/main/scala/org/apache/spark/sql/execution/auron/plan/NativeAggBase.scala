@@ -140,9 +140,10 @@ abstract class NativeAggBase(
       throw new NotImplementedError("aggrMode = Complete not yet supported")
   })
 
+  override protected def nativeExprs = nativeAggrs ++ nativeGroupingExprs
+
   // check whether native converting is supported
-  nativeAggrs
-  nativeGroupingExprs
+  nativeExprs
   nativeGroupingNames
   nativeAggrs
   nativeAggrModes

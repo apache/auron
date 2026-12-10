@@ -112,9 +112,11 @@ abstract class NativeShuffledHashJoinBase(
     }
   }
 
+  override protected def nativeExprs = nativeJoinOn
+
   // check whether native converting is supported
   nativeSchema
-  nativeJoinOn
+  nativeExprs
   nativeJoinType
   nativeBuildSide
 

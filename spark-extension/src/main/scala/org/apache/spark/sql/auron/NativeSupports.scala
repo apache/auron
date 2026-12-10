@@ -16,8 +16,10 @@
  */
 package org.apache.spark.sql.auron
 
+import com.google.protobuf.MessageOrBuilder
 import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.catalyst.InternalRow
+import org.apache.spark.sql.execution.ExplainUtils
 import org.apache.spark.sql.execution.SparkPlan
 
 trait NativeSupports extends SparkPlan {
@@ -30,4 +32,20 @@ trait NativeSupports extends SparkPlan {
   }
 
   def shuffleReadFull: Boolean = Shims.get.getRDDShuffleReadFull(this.doExecuteNative())
+
+  /** Native protobufs for the expressions this operator evaluates. */
+  protected def nativeExprs: Seq[MessageOrBuilder] = Nil
+
+  override def verboseStringWithOperatorId(): String =
+    withJvmExpressions(super.verboseStringWithOperatorId())
+
+  protected def withJvmExpressions(details: String): String = {
+    val exprs = NativeConverters.jvmExpressions(nativeExprs)
+    if (exprs.isEmpty) {
+      details
+    } else {
+      val field = ExplainUtils.generateFieldString("JVM expressions", exprs)
+      s"${details.stripSuffix("\n")}\n$field\n"
+    }
+  }
 }

@@ -133,8 +133,10 @@ abstract class NativeFileSourceScanBase(basedFileScan: FileSourceScanExec)
       .build()
   }
 
+  override protected def nativeExprs = nativePruningPredicateFilters
+
   // check whether native converting is supported
-  nativePruningPredicateFilters
+  nativeExprs
   nativeFileSchema
   nativePartitionSchema
   nativeFileGroups
@@ -167,7 +169,6 @@ abstract class NativeFileSourceScanBase(basedFileScan: FileSourceScanExec)
 
   override protected def doCanonicalize(): SparkPlan = basedFileScan.canonicalized
 
-  override def verboseStringWithOperatorId(): String = {
-    basedFileScan.verboseStringWithOperatorId()
-  }
+  override def verboseStringWithOperatorId(): String =
+    withJvmExpressions(basedFileScan.verboseStringWithOperatorId())
 }

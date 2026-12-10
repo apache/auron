@@ -120,10 +120,12 @@ abstract class NativeBroadcastJoinBase(
 
   protected def rewriteKeyExprToLong(exprs: Seq[Expression]): Seq[Expression]
 
+  override protected def nativeExprs = nativeJoinOn
+
   // check whether native converting is supported
   nativeSchema
   nativeJoinType
-  nativeJoinOn
+  nativeExprs
   nativeBroadcastSide
 
   override def doExecuteNative(): NativeRDD = {

@@ -68,9 +68,11 @@ abstract class NativeExpandBase(
       .map(e => NativeConverters.convertExpr(Cast(e._1, e._2)))
   }
 
+  override protected def nativeExprs = nativeProjections.flatten
+
   // check whether native converting is supported
   nativeSchema
-  nativeProjections
+  nativeExprs
 
   override def doExecuteNative(): NativeRDD = {
     val inputRDD = NativeHelper.executeNative(child)

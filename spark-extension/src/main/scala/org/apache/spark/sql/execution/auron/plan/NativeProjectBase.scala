@@ -66,8 +66,10 @@ abstract class NativeProjectBase(projectList: Seq[NamedExpression], override val
 
   private def nativeProject = getNativeProjectBuilder(projectList).buildPartial()
 
+  override protected def nativeExprs = Seq(nativeProject)
+
   // check whether native converting is supported
-  nativeProject
+  nativeExprs
 
   override def doExecuteNative(): NativeRDD = {
     val inputRDD = NativeHelper.executeNative(child)
@@ -94,7 +96,7 @@ abstract class NativeProjectBase(projectList: Seq[NamedExpression], override val
       friendlyName = "NativeRDD.Project")
   }
 
-  override def verboseStringWithOperatorId(): String = {
+  override def verboseStringWithOperatorId(): String = withJvmExpressions {
     s"""
        |$formattedNodeName
        |${ExplainUtils.generateFieldString("Output", projectList)}
