@@ -670,7 +670,7 @@ object AuronConverters extends Logging {
         case literal: Literal =>
           projectedColumns += Seq.fill(branchCount)(literal)
         case computation =>
-          if (!computation.deterministic || computation.exists {
+          if (!computation.deterministic || computation.find {
               case cast: Cast if !named.nullable && !cast.nullable =>
                 // Native numeric casts can return NULL on overflow in a non-nullable slot.
                 cast.child.dataType.isInstanceOf[NumericType] &&
@@ -680,7 +680,7 @@ object AuronConverters extends Logging {
                   _: NativeConverters.NativeExprWrapperBase =>
                 true
               case _ => false
-            }) {
+            }.isDefined) {
             return None
           }
           val references = computation.references
