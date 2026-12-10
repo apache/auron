@@ -96,6 +96,15 @@ class AuronExplainSuite extends AuronQueryTest with BaseAuronSQLSuite with Auron
     }
   }
 
+  test("lists JVM expressions in a take ordered") {
+    withJvmFallback {
+      val df = checkSparkAnswerAndOperator("SELECT a FROM t_explain ORDER BY jvm_udf(a) LIMIT 1")
+      assert(
+        jvmExpressionsLines(df)(_.isInstanceOf[NativeTakeOrderedBase])
+          .exists(_.startsWith("JVM expressions [1]: [jvm_udf(")))
+    }
+  }
+
   test("lists JVM expressions in a generate") {
     withJvmFallback {
       val df = checkSparkAnswer("SELECT explode(array(jvm_udf(a), b)) FROM t_explain")
@@ -117,20 +126,26 @@ class AuronExplainSuite extends AuronQueryTest with BaseAuronSQLSuite with Auron
 
   // The native join operators mix in Spark join traits that override the EXPLAIN details.
   private val joinQuery =
-    """SELECT l.k FROM t_explain l JOIN t_explain r
-      |ON jvm_udf(l.a) = concat(r.a, '!')""".stripMargin
+    "SELECT l.k FROM t_explain l JOIN t_explain r ON jvm_udf(l.a) = jvm_udf(r.a)"
 
+  // One JVM expression from each side's join key.
   private def assertJoinLine(df: DataFrame)(isJoin: SparkPlan => Boolean): Unit = {
     val lines = jvmExpressionsLines(df)(isJoin)
-    assert(lines.exists(_.startsWith("JVM expressions [1]: [jvm_udf(")), lines)
+    assert(lines.exists(_.startsWith("JVM expressions [2]: [jvm_udf(")), lines)
   }
 
   test("lists JVM expressions in a sort merge join") {
     withJvmFallback {
       withSparkConf("spark.auron.forceShuffledHashJoin" -> "false") {
         withSQLConf("spark.sql.autoBroadcastJoinThreshold" -> "-1") {
-          assertJoinLine(checkSparkAnswerAndOperator(joinQuery))(
-            _.isInstanceOf[NativeSortMergeJoinBase])
+          val df = checkSparkAnswerAndOperator(joinQuery)
+          assertJoinLine(df)(_.isInstanceOf[NativeSortMergeJoinBase])
+          // Each side's hash-partitioned exchange evaluates its join key.
+          val exchangeLines = jvmExpressionsLines(df)(_.isInstanceOf[NativeShuffleExchangeBase])
+          assert(
+            exchangeLines.size == 2 &&
+              exchangeLines.forall(_.startsWith("JVM expressions [1]: [jvm_udf(")),
+            exchangeLines)
         }
       }
     }
@@ -151,7 +166,7 @@ class AuronExplainSuite extends AuronQueryTest with BaseAuronSQLSuite with Auron
     withJvmFallback {
       val df =
         checkSparkAnswer("""SELECT /*+ BROADCAST(r) */ l.k FROM t_explain l JOIN t_explain r
-          |ON jvm_udf(l.a) = concat(r.a, '!')""".stripMargin)
+          |ON jvm_udf(l.a) = jvm_udf(r.a)""".stripMargin)
       assertJoinLine(df)(_.isInstanceOf[NativeBroadcastJoinBase])
     }
   }
