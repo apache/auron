@@ -438,7 +438,6 @@ Output [2]: [d_date#10, d_week_seq#11]
 Batched: true
 Location: InMemoryFileIndex [file:/<warehouse_dir>]
 ReadSchema: struct<d_date:date,d_week_seq:int>
-JVM expressions [1]: [cast(d_date#10 as string)]
 
 (40) InputAdapter
 Input [2]: [d_date#10, d_week_seq#11]

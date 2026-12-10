@@ -579,6 +579,7 @@ Left keys [1]: [ss_store_sk#5]
 Right keys [1]: [ss_store_sk#21]
 Join type: Inner
 Join condition: (cast(revenue#13 as decimal(23,7)) <= (0.1 * ave#32))
+JVM expressions [1]: [(0.1 * ave#32)]
 
 (98) NativeProject
 Output [6]: [s_store_name#2, i_item_desc#15, revenue#13, i_current_price#16, i_wholesale_cost#17, i_brand#18]

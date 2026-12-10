@@ -32,6 +32,7 @@ import org.apache.spark.sql.catalyst.expressions.SortOrder
 import org.apache.spark.sql.catalyst.plans.JoinType
 import org.apache.spark.sql.catalyst.plans.RightOuter
 import org.apache.spark.sql.execution.BinaryExecNode
+import org.apache.spark.sql.execution.ExecSubqueryExpression
 import org.apache.spark.sql.execution.SparkPlan
 import org.apache.spark.sql.execution.metric.SQLMetric
 
@@ -112,8 +113,10 @@ abstract class NativeShuffledHashJoinBase(
     }
   }
 
-  // The residual condition is converted only at execution, so it is not listed here.
-  override protected def nativeExprs = nativeJoinOn
+  // Skip residual conditions with subqueries, which haven't run yet when EXPLAIN converts them.
+  override protected def nativeExprs = nativeJoinOn ++ condition
+    .filterNot(_.find(_.isInstanceOf[ExecSubqueryExpression]).isDefined)
+    .map(NativeConverters.convertJoinFilter(_, left.output, right.output))
 
   // check whether native converting is supported
   nativeSchema

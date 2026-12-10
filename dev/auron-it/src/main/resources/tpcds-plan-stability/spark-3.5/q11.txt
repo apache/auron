@@ -901,6 +901,7 @@ Left keys [1]: [customer_id#19]
 Right keys [1]: [customer_id#71]
 Join type: Inner
 Join condition: (CASE WHEN (year_total#56 > 0.00) THEN (year_total#72 / year_total#56) END > CASE WHEN (year_total#20 > 0.00) THEN (year_total#37 / year_total#20) END)
+JVM expressions [1]: [(CASE WHEN (year_total#56 > 0.00) THEN (year_total#72 / year_total#56) END > CASE WHEN (year_total#20 > 0.00) THEN (year_total#37 / year_total#20) END)]
 
 (152) NativeProject
 Output [1]: [customer_preferred_cust_flag#36]

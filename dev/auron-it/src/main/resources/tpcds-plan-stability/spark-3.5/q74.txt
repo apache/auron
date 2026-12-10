@@ -895,6 +895,7 @@ Left keys [1]: [customer_id#14]
 Right keys [1]: [customer_id#52]
 Join type: Inner
 Join condition: (CASE WHEN (year_total#42 > 0.00) THEN (year_total#53 / year_total#42) END > CASE WHEN (year_total#15 > 0.00) THEN (year_total#28 / year_total#15) END)
+JVM expressions [1]: [(CASE WHEN (year_total#42 > 0.00) THEN (year_total#53 / year_total#42) END > CASE WHEN (year_total#15 > 0.00) THEN (year_total#28 / year_total#15) END)]
 
 (151) NativeProject
 Output [3]: [customer_id#25, customer_first_name#26, customer_last_name#27]

@@ -21,6 +21,8 @@ import org.apache.spark.sql.auron.NativeSupports
 import org.apache.spark.sql.execution.{FormattedMode, SparkPlan}
 import org.apache.spark.sql.execution.auron.plan._
 
+import org.apache.auron.util.SparkVersionUtil
+
 class AuronExplainSuite extends AuronQueryTest with BaseAuronSQLSuite with AuronSQLTestHelper {
 
   override def beforeAll(): Unit = {
@@ -155,10 +157,12 @@ class AuronExplainSuite extends AuronQueryTest with BaseAuronSQLSuite with Auron
   private val joinQuery =
     "SELECT l.k FROM t_explain l JOIN t_explain r ON jvm_udf(l.a) = jvm_udf(r.a)"
 
-  // One JVM expression from each side's join key.
-  private def assertJoinLine(df: DataFrame)(isJoin: SparkPlan => Boolean): Unit = {
+  // By default, one JVM expression from each side's join key.
+  private def assertJoinLine(
+      df: DataFrame,
+      count: Int = 2)(isJoin: SparkPlan => Boolean): Unit = {
     val lines = jvmExpressionsLines(df)(isJoin)
-    assert(lines.exists(_.startsWith("JVM expressions [2]: [jvm_udf(")), lines)
+    assert(lines.exists(_.startsWith(s"JVM expressions [$count]: [jvm_udf(")), lines)
   }
 
   test("lists JVM expressions in a sort merge join") {
@@ -173,6 +177,20 @@ class AuronExplainSuite extends AuronQueryTest with BaseAuronSQLSuite with Auron
             exchangeLines.size == 2 &&
               exchangeLines.forall(_.startsWith("JVM expressions [1]: [jvm_udf(")),
             exchangeLines)
+        }
+      }
+    }
+  }
+
+  test("lists JVM expressions in a join condition") {
+    // Spark 3.0/3.1 keep joins with a JVM condition in Spark.
+    assume(SparkVersionUtil.SPARK_RUNTIME_VERSION >= "3.2")
+    withJvmFallback {
+      withSparkConf("spark.auron.forceShuffledHashJoin" -> "false") {
+        withSQLConf("spark.sql.autoBroadcastJoinThreshold" -> "-1") {
+          val df = checkSparkAnswerAndOperator(
+            "SELECT l.k FROM t_explain l JOIN t_explain r ON l.k = r.k AND jvm_udf(l.a) <> r.b")
+          assertJoinLine(df, count = 1)(_.isInstanceOf[NativeSortMergeJoinBase])
         }
       }
     }

@@ -647,6 +647,7 @@ Keys [3]: [i_item_id#24, i_item_desc#25, s_state#22]
 Functions [9]: [partial_count(_c3#26), partial_avg(_c3#26), partial_stddev_samp(_c4#27), partial_count(_c5#28), partial_avg(_c5#28), partial_stddev_samp(_c6#29), partial_count(_c7#30), partial_avg(_c7#30), partial_stddev_samp(_c8#31)]
 Aggregate Attributes [18]: [count#32, sum#33, count#34, n#35, avg#36, m2#37, count#38, sum#39, count#40, n#41, avg#42, m2#43, count#44, sum#45, count#46, n#47, avg#48, m2#49]
 Results [15]: [i_item_id#24, i_item_desc#25, s_state#22, #50, #51, #50, #51, #50, #51, #50, #51, #50, #51, #50, #51]
+JVM expressions [3]: [stddev_samp(_c4#27), stddev_samp(_c6#29), stddev_samp(_c8#31)]
 
 (111) NativeShuffleExchange
 Input [15]: [i_item_id#24, i_item_desc#25, s_state#22, #50, #51, #50, #51, #50, #51, #50, #51, #50, #51, #50, #51]
@@ -669,6 +670,7 @@ Keys [3]: [i_item_id#24, i_item_desc#25, s_state#22]
 Functions [9]: [count(ss_quantity#6), avg(ss_quantity#6), stddev_samp(cast(ss_quantity#6 as double)), count(sr_return_quantity#11), avg(sr_return_quantity#11), stddev_samp(cast(sr_return_quantity#11 as double)), count(cs_quantity#15), avg(cs_quantity#15), stddev_samp(cast(cs_quantity#15 as double))]
 Aggregate Attributes [9]: [count(ss_quantity#6)#52, avg(ss_quantity#6)#53, stddev_samp(cast(ss_quantity#6 as double))#54, count(sr_return_quantity#11)#55, avg(sr_return_quantity#11)#56, stddev_samp(cast(sr_return_quantity#11 as double))#57, count(cs_quantity#15)#58, avg(cs_quantity#15)#59, stddev_samp(cast(cs_quantity#15 as double))#60]
 Results [12]: [i_item_id#24, i_item_desc#25, s_state#22, count(ss_quantity#6)#52, avg(ss_quantity#6)#53, stddev_samp(cast(ss_quantity#6 as double))#54, count(sr_return_quantity#11)#55, avg(sr_return_quantity#11)#56, stddev_samp(cast(sr_return_quantity#11 as double))#57, count(cs_quantity#15)#58, avg(cs_quantity#15)#59, stddev_samp(cast(cs_quantity#15 as double))#60]
+JVM expressions [3]: [stddev_samp, stddev_samp, stddev_samp]
 
 (116) NativeProject
 Output [15]: [i_item_id#24, i_item_desc#25, s_state#22, count(ss_quantity#6)#52 AS store_sales_quantitycount#61, avg(ss_quantity#6)#53 AS store_sales_quantityave#62, stddev_samp(cast(ss_quantity#6 as double))#54 AS store_sales_quantitystdev#63, (stddev_samp(cast(ss_quantity#6 as double))#54 / avg(ss_quantity#6)#53) AS store_sales_quantitycov#64, count(sr_return_quantity#11)#55 AS as_store_returns_quantitycount#65, avg(sr_return_quantity#11)#56 AS as_store_returns_quantityave#66, stddev_samp(cast(sr_return_quantity#11 as double))#57 AS as_store_returns_quantitystdev#67, (stddev_samp(cast(sr_return_quantity#11 as double))#57 / avg(sr_return_quantity#11)#56) AS store_returns_quantitycov#68, count(cs_quantity#15)#58 AS catalog_sales_quantitycount#69, avg(cs_quantity#15)#59 AS catalog_sales_quantityave#70, (stddev_samp(cast(cs_quantity#15 as double))#60 / avg(cs_quantity#15)#59) AS catalog_sales_quantitystdev#71, (stddev_samp(cast(cs_quantity#15 as double))#60 / avg(cs_quantity#15)#59) AS catalog_sales_quantitycov#72]
