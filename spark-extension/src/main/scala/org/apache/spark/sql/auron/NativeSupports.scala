@@ -18,6 +18,7 @@ package org.apache.spark.sql.auron
 
 import scala.collection.mutable
 import scala.jdk.CollectionConverters._
+import scala.util.control.NonFatal
 
 import com.google.protobuf.MessageOrBuilder
 import org.apache.spark.rdd.RDD
@@ -52,13 +53,18 @@ trait NativeSupports extends SparkPlan {
     withJvmExpressions(super.verboseStringWithOperatorId())
 
   protected def withJvmExpressions(details: String): String = {
-    val exprs = jvmExpressions(nativeExprs)
-    if (exprs.isEmpty) {
-      details
-    } else {
-      val field = ExplainUtils.generateFieldString("JVM expressions", exprs)
-      s"${details.stripSuffix("\n")}\n$field\n"
-    }
+    // Conversion uses the current settings, which may no longer match the ones used to plan.
+    val field =
+      try {
+        val exprs = jvmExpressions(nativeExprs)
+        if (exprs.isEmpty) None
+        else Some(ExplainUtils.generateFieldString("JVM expressions", exprs))
+      } catch {
+        case e @ (NonFatal(_) | _: NotImplementedError) =>
+          logWarning(s"Could not render JVM expressions for $nodeName", e)
+          Some("JVM expressions: could not render")
+      }
+    field.fold(details)(f => s"${details.stripSuffix("\n")}\n$f\n")
   }
 
   /** Returns the Spark expression string of every JVM fallback wrapper, including nested ones. */

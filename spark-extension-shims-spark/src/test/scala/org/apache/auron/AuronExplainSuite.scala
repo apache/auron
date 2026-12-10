@@ -73,6 +73,19 @@ class AuronExplainSuite extends AuronQueryTest with BaseAuronSQLSuite with Auron
     }
   }
 
+  test("reports when JVM expressions can't be rendered") {
+    var df: DataFrame = null
+    withJvmFallback {
+      df = checkSparkAnswerAndOperator("SELECT jvm_udf(a) FROM t_explain")
+    }
+    // Converting again without fallback fails, which EXPLAIN reports instead of throwing.
+    withSQLConf("spark.auron.udf.singleChildFallback.enabled" -> "false") {
+      assert(
+        jvmExpressionsLines(df)(_.isInstanceOf[NativeProjectBase])
+          .contains("JVM expressions: could not render"))
+    }
+  }
+
   test("lists JVM expressions in a filter") {
     withJvmFallback {
       val df = checkSparkAnswerAndOperator("SELECT a FROM t_explain WHERE jvm_udf(a) = 'x!'")
