@@ -17,9 +17,14 @@
 package org.apache.auron
 
 import org.apache.spark.sql.{AuronQueryTest, Row}
+import org.apache.spark.sql.auron.AuronConverters
 import org.apache.spark.sql.auron.NativeRDD
+import org.apache.spark.sql.auron.Shims
 import org.apache.spark.sql.auron.join.JoinBuildSides.{JoinBuildLeft, JoinBuildRight}
+import org.apache.spark.sql.catalyst.expressions.{Alias, Coalesce, Literal}
+import org.apache.spark.sql.execution.ProjectExec
 import org.apache.spark.sql.execution.auron.plan.NativeAggBase
+import org.apache.spark.sql.execution.auron.plan.NativeExpandBase
 import org.apache.spark.sql.execution.auron.plan.NativeFilterBase
 import org.apache.spark.sql.execution.auron.plan.NativeOrcScanBase
 import org.apache.spark.sql.execution.auron.plan.NativeParquetScanBase
@@ -1254,6 +1259,53 @@ class AuronQuerySuite extends AuronQueryTest with BaseAuronSQLSuite with AuronSQ
           }
         }
       }
+    }
+  }
+
+  test("compute branch-independent rollup projections before expand") {
+    withTempView("rollup_inputs") {
+      Seq(("a", Some(2)), ("a", None), (null, Some(3)))
+        .toDF("k", "v")
+        .createOrReplaceTempView("rollup_inputs")
+
+      val df = checkSparkAnswerAndOperator(
+        "SELECT k, grouping_id(), sum(v * v) FROM rollup_inputs GROUP BY ROLLUP(k)")
+      val plan = stripAQEPlan(df.queryExecution.executedPlan)
+      val expand = collectFirst(plan) {
+        case agg: NativeAggBase if agg.child.isInstanceOf[NativeExpandBase] =>
+          agg.child.asInstanceOf[NativeExpandBase]
+      }.get
+      assert(expand.child.isInstanceOf[NativeProjectBase])
+    }
+  }
+
+  test("keep projections above expand when a computed input changes by branch") {
+    val input = spark.range(3).queryExecution.executedPlan
+    val id = input.output.head
+    val key = id.newInstance().withNullability(true)
+    val expand = Shims.get.createNativeExpandExec(
+      Seq(Seq(id), Seq(Literal.create(null, id.dataType))),
+      Seq(key),
+      AuronConverters.convertToNative(input))
+    val expr = Alias(Coalesce(Seq(key, Literal(0L))), "key")()
+    val project = AuronConverters.convertProjectExec(ProjectExec(Seq(expr), expand))
+    assert(project.isInstanceOf[NativeProjectBase])
+    assert(project.children.head eq expand)
+  }
+
+  test("keep non-nullable narrowing casts above expand") {
+    withSQLConf("spark.sql.ansi.enabled" -> "false") {
+      val df = sql("""
+        |SELECT k, min(CAST(v AS TINYINT))
+        |FROM VALUES ('a', 128), ('a', 42) AS t(k, v)
+        |GROUP BY ROLLUP(k)
+        |""".stripMargin)
+      // Native narrowing casts return NULL on overflow, so MIN ignores the value 128.
+      checkAnswer(df, Seq(Row("a", 42.toByte), Row(null, 42.toByte)))
+      assert(collectFirst(stripAQEPlan(df.queryExecution.executedPlan)) {
+        case project: NativeProjectBase if project.child.isInstanceOf[NativeExpandBase] =>
+          project
+      }.isDefined)
     }
   }
 

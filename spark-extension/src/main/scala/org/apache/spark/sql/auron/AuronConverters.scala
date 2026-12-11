@@ -39,10 +39,15 @@ import org.apache.spark.sql.catalyst.expressions.Alias
 import org.apache.spark.sql.catalyst.expressions.Ascending
 import org.apache.spark.sql.catalyst.expressions.Attribute
 import org.apache.spark.sql.catalyst.expressions.AttributeReference
+import org.apache.spark.sql.catalyst.expressions.BoundReference
+import org.apache.spark.sql.catalyst.expressions.Cast
 import org.apache.spark.sql.catalyst.expressions.Expression
+import org.apache.spark.sql.catalyst.expressions.ExprId
 import org.apache.spark.sql.catalyst.expressions.Literal
 import org.apache.spark.sql.catalyst.expressions.NamedExpression
+import org.apache.spark.sql.catalyst.expressions.PlanExpression
 import org.apache.spark.sql.catalyst.expressions.SortOrder
+import org.apache.spark.sql.catalyst.expressions.UserDefinedExpression
 import org.apache.spark.sql.catalyst.expressions.WindowExpression
 import org.apache.spark.sql.catalyst.expressions.WindowSpecDefinition
 import org.apache.spark.sql.catalyst.expressions.aggregate.AggregateExpression
@@ -61,6 +66,7 @@ import org.apache.spark.sql.execution.aggregate.SortAggregateExec
 import org.apache.spark.sql.execution.auron.plan.ConvertToNativeBase
 import org.apache.spark.sql.execution.auron.plan.NativeAggBase
 import org.apache.spark.sql.execution.auron.plan.NativeBroadcastExchangeBase
+import org.apache.spark.sql.execution.auron.plan.NativeExpandBase
 import org.apache.spark.sql.execution.auron.plan.NativeOrcInsertIntoHiveTableBase
 import org.apache.spark.sql.execution.auron.plan.NativeOrcScanBase
 import org.apache.spark.sql.execution.auron.plan.NativeParquetScanBase
@@ -85,6 +91,7 @@ import org.apache.spark.sql.types.DoubleType
 import org.apache.spark.sql.types.FloatType
 import org.apache.spark.sql.types.IntegerType
 import org.apache.spark.sql.types.LongType
+import org.apache.spark.sql.types.NumericType
 import org.apache.spark.sql.types.ShortType
 import org.apache.spark.sql.types.StringType
 import org.apache.spark.sql.types.StructType
@@ -582,7 +589,134 @@ object AuronConverters extends Logging {
   def convertProjectExec(exec: ProjectExec): SparkPlan = {
     val (projectList, child) = (exec.projectList, exec.child)
     logDebugPlanConversion(exec, Seq("projectExprs" -> projectList.mkString("[", ", ", "]")))
+    child match {
+      case expand: NativeExpandBase =>
+        pushProjectThroughExpand(exec, expand) match {
+          case Some(rewritten) => return rewritten
+          case None =>
+        }
+      case _ =>
+    }
     Shims.get.createNativeProjectExec(projectList, addRenameColumnsExec(convertToNative(child)))
+  }
+
+  private def pushProjectThroughExpand(
+      project: ProjectExec,
+      expand: NativeExpandBase): Option[NativeExpandBase] = {
+    val branches = expand.branchProjections
+    val branchCount = branches.size
+    val output = expand.output
+    if (branchCount < 2 || branches.exists(_.size != output.size)) {
+      return None
+    }
+
+    val input = expand.child.output
+    val inputsById = input.map(attr => attr.exprId -> attr).toMap
+    if (inputsById.size != input.size) {
+      return None
+    }
+
+    val branchValuesById = mutable.Map.empty[ExprId, Seq[Expression]]
+    val sharedInputs = mutable.Map.empty[ExprId, Attribute]
+    val outputColumns = output.iterator.zip(branches.transpose.iterator)
+    while (outputColumns.hasNext) {
+      val (attr, branchValues) = outputColumns.next()
+      if (branchValuesById.contains(attr.exprId)) {
+        return None
+      }
+      branchValuesById(attr.exprId) = branchValues
+
+      var sharedInput = branchValues.head match {
+        case source: AttributeReference => inputsById.get(source.exprId)
+        case _ => None
+      }
+      val values = branchValues.iterator
+      while (values.hasNext) {
+        values.next() match {
+          case source: AttributeReference
+              if source.dataType == attr.dataType &&
+                inputsById.get(source.exprId).exists(_.dataType == source.dataType) =>
+            sharedInput = sharedInput.filter(_.exprId == source.exprId)
+          case literal: Literal if literal.dataType == attr.dataType =>
+            sharedInput = None
+          case _ => return None
+        }
+      }
+      sharedInput.foreach(source => sharedInputs(attr.exprId) = source)
+    }
+
+    val computations = Vector.newBuilder[Alias]
+    val projectedColumns = Vector.newBuilder[Seq[Expression]]
+    val branchInputs = mutable.HashSet.empty[ExprId]
+    val projects = project.projectList.iterator
+    while (projects.hasNext) {
+      val named = projects.next()
+      val expr = named match {
+        case alias: Alias => alias.child
+        case attr: AttributeReference => attr
+        case _ => return None
+      }
+      expr match {
+        case attr: AttributeReference =>
+          // A plain reference can forward each branch's value, including NULL or grouping ID.
+          branchValuesById.get(attr.exprId) match {
+            case Some(values) if values.head.dataType == attr.dataType =>
+              branchInputs ++= values.iterator.collect { case source: AttributeReference =>
+                source.exprId
+              }
+              projectedColumns += values
+            case _ => return None
+          }
+        case literal: Literal =>
+          projectedColumns += Seq.fill(branchCount)(literal)
+        case computation =>
+          if (!computation.deterministic || computation.find {
+              case cast: Cast if !named.nullable && !cast.nullable =>
+                // Native numeric casts can return NULL on overflow in a non-nullable slot.
+                cast.child.dataType.isInstanceOf[NumericType] &&
+                cast.dataType.isInstanceOf[NumericType] &&
+                !Cast.canUpCast(cast.child.dataType, cast.dataType)
+              case _: BoundReference | _: PlanExpression[_] | _: UserDefinedExpression |
+                  _: NativeConverters.NativeExprWrapperBase =>
+                true
+              case _ => false
+            }.isDefined) {
+            return None
+          }
+          val references = computation.references
+          if (!references.forall { ref =>
+              sharedInputs.get(ref.exprId).exists { source =>
+                source.dataType == ref.dataType && source.nullable == ref.nullable
+              }
+            }) {
+            return None
+          }
+          val rebound = computation.transform {
+            case attr: AttributeReference if references.contains(attr) =>
+              sharedInputs(attr.exprId)
+          }
+          val result = Alias(rebound, named.name)()
+          computations += result
+          val resultAttr = result.toAttribute
+          projectedColumns += Seq.fill(branchCount)(resultAttr)
+      }
+    }
+
+    val aliases = computations.result()
+    if (aliases.isEmpty) {
+      return None
+    }
+
+    val inputProject =
+      input.filter(attr => branchInputs.contains(attr.exprId)) ++ aliases
+    try {
+      val projected = Shims.get.createNativeProjectExec(inputProject, expand.child)
+      Some(
+        Shims.get
+          .createNativeExpandExec(projectedColumns.result().transpose, project.output, projected))
+    } catch {
+      case _: NotImplementedError | _: AssertionError | NonFatal(_) => None
+    }
   }
 
   def convertFilterExec(exec: FilterExec): SparkPlan = {
