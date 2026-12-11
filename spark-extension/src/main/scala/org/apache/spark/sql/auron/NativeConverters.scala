@@ -18,7 +18,6 @@ package org.apache.spark.sql.auron
 
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
-import java.io.ObjectInputStream
 import java.io.ObjectOutputStream
 import java.time.ZoneOffset
 
@@ -36,6 +35,7 @@ import org.apache.commons.lang3.reflect.FieldUtils
 import org.apache.commons.lang3.reflect.MethodUtils
 import org.apache.spark.TaskContext
 import org.apache.spark.internal.Logging
+import org.apache.spark.serializer.JavaDeserializationStream
 import org.apache.spark.sql.auron.codegen.{DirectArrowEvaluator, FallbackExpressionPayload}
 import org.apache.spark.sql.auron.util.Using
 import org.apache.spark.sql.catalyst.InternalRow
@@ -1724,10 +1724,12 @@ object NativeConverters extends Logging {
   def deserializeExpression[E <: Expression, S <: Serializable](
       serialized: Array[Byte]): (E with Serializable, S) = {
     Utils.tryWithResource(new ByteArrayInputStream(serialized)) { bis =>
-      Utils.tryWithResource(new ObjectInputStream(bis)) { ois =>
+      // Resolve classes with the task's classloader so UDFs from user jars can be loaded.
+      Utils.tryWithResource(
+        new JavaDeserializationStream(bis, Utils.getContextOrSparkClassLoader)) { ois =>
         def read(): (E with Serializable, S) = {
-          val expr = ois.readObject().asInstanceOf[E with Serializable]
-          val payload = ois.readObject().asInstanceOf[S with Serializable]
+          val expr = ois.readObject[AnyRef]().asInstanceOf[E with Serializable]
+          val payload = ois.readObject[AnyRef]().asInstanceOf[S with Serializable]
           (expr, payload)
         }
         // Spark TaskMetrics#externalAccums is not thread-safe
