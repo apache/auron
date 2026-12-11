@@ -400,6 +400,7 @@ Input [7]: [c_customer_id#2, c_first_name#3, c_last_name#4, ss_sold_date_sk#5, s
 (34) NativeProject
 Output [5]: [c_customer_id#2 AS c_customer_id#2, c_first_name#3 AS c_first_name#3, c_last_name#4 AS c_last_name#4, d_year#9 AS d_year#9, UnscaledValue(ss_net_paid#7) AS _c4#10]
 Input [5]: [c_customer_id#2, c_first_name#3, c_last_name#4, ss_net_paid#7, d_year#9]
+JVM expressions [1]: [UnscaledValue(ss_net_paid#7)]
 
 (35) NativeHashAggregate
 Input [5]: [c_customer_id#2, c_first_name#3, c_last_name#4, d_year#9, _c4#10]
@@ -433,6 +434,7 @@ Results [5]: [c_customer_id#2, c_first_name#3, c_last_name#4, d_year#9, sum(Unsc
 (41) NativeProject
 Output [2]: [c_customer_id#2 AS customer_id#14, MakeDecimal(sum(UnscaledValue(ss_net_paid#7))#13,17,2) AS year_total#15]
 Input [5]: [c_customer_id#2, c_first_name#3, c_last_name#4, d_year#9, sum(UnscaledValue(ss_net_paid#7))#13]
+JVM expressions [1]: [MakeDecimal(sum(UnscaledValue(ss_net_paid#7))#13,17,2)]
 
 (42) NativeFilter
 Input [2]: [customer_id#14, year_total#15]
@@ -526,6 +528,7 @@ Input [7]: [#16#16, #17#17, #18#18, #19#19, #20#20, #21#21, #22#22]
 (64) NativeProject
 Output [5]: [c_customer_id#16 AS c_customer_id#16, c_first_name#17 AS c_first_name#17, c_last_name#18 AS c_last_name#18, d_year#22 AS d_year#22, UnscaledValue(ss_net_paid#20) AS _c4#23]
 Input [5]: [c_customer_id#16, c_first_name#17, c_last_name#18, ss_net_paid#20, d_year#22]
+JVM expressions [1]: [UnscaledValue(ss_net_paid#20)]
 
 (65) NativeHashAggregate
 Input [5]: [c_customer_id#16, c_first_name#17, c_last_name#18, d_year#22, _c4#23]
@@ -559,6 +562,7 @@ Results [5]: [c_customer_id#16, c_first_name#17, c_last_name#18, d_year#22, sum(
 (71) NativeProject
 Output [4]: [c_customer_id#16 AS customer_id#25, c_first_name#17 AS customer_first_name#26, c_last_name#18 AS customer_last_name#27, MakeDecimal(sum(UnscaledValue(ss_net_paid#20))#13,17,2) AS year_total#28]
 Input [5]: [c_customer_id#16, c_first_name#17, c_last_name#18, d_year#22, sum(UnscaledValue(ss_net_paid#20))#13]
+JVM expressions [1]: [MakeDecimal(sum(UnscaledValue(ss_net_paid#20))#13,17,2)]
 
 (72) NativeShuffleExchange
 Input [4]: [customer_id#25, customer_first_name#26, customer_last_name#27, year_total#28]
@@ -705,6 +709,7 @@ Input [7]: [c_customer_id#30, c_first_name#31, c_last_name#32, ws_sold_date_sk#3
 (107) NativeProject
 Output [5]: [c_customer_id#30 AS c_customer_id#30, c_first_name#31 AS c_first_name#31, c_last_name#32 AS c_last_name#32, d_year#37 AS d_year#37, UnscaledValue(ws_net_paid#35) AS _c4#38]
 Input [5]: [c_customer_id#30, c_first_name#31, c_last_name#32, ws_net_paid#35, d_year#37]
+JVM expressions [1]: [UnscaledValue(ws_net_paid#35)]
 
 (108) NativeHashAggregate
 Input [5]: [c_customer_id#30, c_first_name#31, c_last_name#32, d_year#37, _c4#38]
@@ -738,6 +743,7 @@ Results [5]: [c_customer_id#30, c_first_name#31, c_last_name#32, d_year#37, sum(
 (114) NativeProject
 Output [2]: [c_customer_id#30 AS customer_id#41, MakeDecimal(sum(UnscaledValue(ws_net_paid#35))#40,17,2) AS year_total#42]
 Input [5]: [c_customer_id#30, c_first_name#31, c_last_name#32, d_year#37, sum(UnscaledValue(ws_net_paid#35))#40]
+JVM expressions [1]: [MakeDecimal(sum(UnscaledValue(ws_net_paid#35))#40,17,2)]
 
 (115) NativeFilter
 Input [2]: [customer_id#41, year_total#42]
@@ -829,6 +835,7 @@ Input [7]: [#43#43, #44#44, #45#45, #46#46, #47#47, #48#48, #49#49]
 (137) NativeProject
 Output [5]: [c_customer_id#43 AS c_customer_id#43, c_first_name#44 AS c_first_name#44, c_last_name#45 AS c_last_name#45, d_year#49 AS d_year#49, UnscaledValue(ws_net_paid#47) AS _c4#50]
 Input [5]: [c_customer_id#43, c_first_name#44, c_last_name#45, ws_net_paid#47, d_year#49]
+JVM expressions [1]: [UnscaledValue(ws_net_paid#47)]
 
 (138) NativeHashAggregate
 Input [5]: [c_customer_id#43, c_first_name#44, c_last_name#45, d_year#49, _c4#50]
@@ -862,6 +869,7 @@ Results [5]: [c_customer_id#43, c_first_name#44, c_last_name#45, d_year#49, sum(
 (144) NativeProject
 Output [2]: [c_customer_id#43 AS customer_id#52, MakeDecimal(sum(UnscaledValue(ws_net_paid#47))#40,17,2) AS year_total#53]
 Input [5]: [c_customer_id#43, c_first_name#44, c_last_name#45, d_year#49, sum(UnscaledValue(ws_net_paid#47))#40]
+JVM expressions [1]: [MakeDecimal(sum(UnscaledValue(ws_net_paid#47))#40,17,2)]
 
 (145) NativeShuffleExchange
 Input [2]: [customer_id#52, year_total#53]
@@ -887,6 +895,7 @@ Left keys [1]: [customer_id#14]
 Right keys [1]: [customer_id#52]
 Join type: Inner
 Join condition: (CASE WHEN (year_total#42 > 0.00) THEN (year_total#53 / year_total#42) END > CASE WHEN (year_total#15 > 0.00) THEN (year_total#28 / year_total#15) END)
+JVM expressions [1]: [(CASE WHEN (year_total#42 > 0.00) THEN (year_total#53 / year_total#42) END > CASE WHEN (year_total#15 > 0.00) THEN (year_total#28 / year_total#15) END)]
 
 (151) NativeProject
 Output [3]: [customer_id#25, customer_first_name#26, customer_last_name#27]

@@ -574,6 +574,7 @@ Input [8]: [cc_call_center_id#2, cc_name#3, cc_manager#4, cr_net_loss#8, c_curre
 (97) NativeProject
 Output [6]: [cc_call_center_id#2 AS cc_call_center_id#2, cc_name#3 AS cc_name#3, cc_manager#4 AS cc_manager#4, cd_marital_status#19 AS cd_marital_status#19, cd_education_status#20 AS cd_education_status#20, UnscaledValue(cr_net_loss#8) AS _c5#23]
 Input [6]: [cc_call_center_id#2, cc_name#3, cc_manager#4, cr_net_loss#8, cd_marital_status#19, cd_education_status#20]
+JVM expressions [1]: [UnscaledValue(cr_net_loss#8)]
 
 (98) NativeHashAggregate
 Input [6]: [cc_call_center_id#2, cc_name#3, cc_manager#4, cd_marital_status#19, cd_education_status#20, _c5#23]
@@ -607,6 +608,7 @@ Results [6]: [cc_call_center_id#2, cc_name#3, cc_manager#4, cd_marital_status#19
 (104) NativeProject
 Output [4]: [cc_call_center_id#2 AS Call_Center#27, cc_name#3 AS Call_Center_Name#28, cc_manager#4 AS Manager#29, MakeDecimal(sum(UnscaledValue(cr_net_loss#8))#26,17,2) AS Returns_Loss#30]
 Input [6]: [cc_call_center_id#2, cc_name#3, cc_manager#4, cd_marital_status#19, cd_education_status#20, sum(UnscaledValue(cr_net_loss#8))#26]
+JVM expressions [1]: [MakeDecimal(sum(UnscaledValue(cr_net_loss#8))#26,17,2)]
 
 (105) Scan parquet
 Output [4]: [cc_call_center_sk#1, cc_call_center_id#2, cc_name#3, cc_manager#4]

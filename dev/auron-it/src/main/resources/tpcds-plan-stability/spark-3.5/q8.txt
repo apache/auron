@@ -579,6 +579,7 @@ Input [4]: [ss_net_profit#3, s_store_name#8, s_zip#9, ca_zip#11]
 (97) NativeProject
 Output [2]: [s_store_name#8 AS s_store_name#8, UnscaledValue(ss_net_profit#3) AS _c1#21]
 Input [2]: [ss_net_profit#3, s_store_name#8]
+JVM expressions [1]: [UnscaledValue(ss_net_profit#3)]
 
 (98) NativeHashAggregate
 Input [2]: [s_store_name#8, _c1#21]
@@ -612,6 +613,7 @@ Results [2]: [s_store_name#8, sum(UnscaledValue(ss_net_profit#3))#23]
 (104) NativeProject
 Output [2]: [s_store_name#8, MakeDecimal(sum(UnscaledValue(ss_net_profit#3))#23,17,2) AS sum(ss_net_profit)#24]
 Input [2]: [s_store_name#8, sum(UnscaledValue(ss_net_profit#3))#23]
+JVM expressions [1]: [MakeDecimal(sum(UnscaledValue(ss_net_profit#3))#23,17,2)]
 
 (105) NativeTakeOrdered
 Input [2]: [s_store_name#8, sum(ss_net_profit)#24]

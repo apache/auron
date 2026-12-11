@@ -714,6 +714,7 @@ Input [4]: [c_customer_sk#19, ss_sold_date_sk#21, ss_ext_sales_price#23, d_date_
 (118) NativeProject
 Output [2]: [c_customer_sk#19 AS c_customer_sk#19, UnscaledValue(ss_ext_sales_price#23) AS _c1#35]
 Input [2]: [c_customer_sk#19, ss_ext_sales_price#23]
+JVM expressions [1]: [UnscaledValue(ss_ext_sales_price#23)]
 
 (119) NativeHashAggregate
 Input [2]: [c_customer_sk#19, _c1#35]
@@ -747,6 +748,7 @@ Results [2]: [c_customer_sk#19, sum(UnscaledValue(ss_ext_sales_price#23))#38]
 (125) NativeProject
 Output [1]: [cast((MakeDecimal(sum(UnscaledValue(ss_ext_sales_price#23))#38,17,2) / 50) as int) AS segment#39]
 Input [2]: [c_customer_sk#19, sum(UnscaledValue(ss_ext_sales_price#23))#38]
+JVM expressions [1]: [(MakeDecimal(sum(UnscaledValue(ss_ext_sales_price#23))#38,17,2) / 50)]
 
 (126) NativeHashAggregate
 Input [1]: [segment#39]

@@ -561,6 +561,7 @@ Input [6]: [ss_addr_sk#2, ss_ext_sales_price#3, d_year#5, d_qoy#6, #7#7, #8#8]
 (34) NativeProject
 Output [4]: [ca_county#8 AS ca_county#8, d_qoy#6 AS d_qoy#6, d_year#5 AS d_year#5, UnscaledValue(ss_ext_sales_price#3) AS _c3#9]
 Input [4]: [ss_ext_sales_price#3, d_year#5, d_qoy#6, ca_county#8]
+JVM expressions [1]: [UnscaledValue(ss_ext_sales_price#3)]
 
 (35) NativeHashAggregate
 Input [4]: [ca_county#8, d_qoy#6, d_year#5, _c3#9]
@@ -594,6 +595,7 @@ Results [4]: [ca_county#8, d_qoy#6, d_year#5, sum(UnscaledValue(ss_ext_sales_pri
 (41) NativeProject
 Output [3]: [ca_county#8, d_year#5, MakeDecimal(sum(UnscaledValue(ss_ext_sales_price#3))#12,17,2) AS store_sales#13]
 Input [4]: [ca_county#8, d_qoy#6, d_year#5, sum(UnscaledValue(ss_ext_sales_price#3))#12]
+JVM expressions [1]: [MakeDecimal(sum(UnscaledValue(ss_ext_sales_price#3))#12,17,2)]
 
 (42) NativeShuffleExchange
 Input [3]: [ca_county#8, d_year#5, store_sales#13]
@@ -734,6 +736,7 @@ Input [6]: [ss_addr_sk#15, ss_ext_sales_price#16, d_year#18, d_qoy#19, #20#20, #
 (76) NativeProject
 Output [4]: [ca_county#21 AS ca_county#21, d_qoy#19 AS d_qoy#19, d_year#18 AS d_year#18, UnscaledValue(ss_ext_sales_price#16) AS _c3#22]
 Input [4]: [ss_ext_sales_price#16, d_year#18, d_qoy#19, ca_county#21]
+JVM expressions [1]: [UnscaledValue(ss_ext_sales_price#16)]
 
 (77) NativeHashAggregate
 Input [4]: [ca_county#21, d_qoy#19, d_year#18, _c3#22]
@@ -767,6 +770,7 @@ Results [4]: [ca_county#21, d_qoy#19, d_year#18, sum(UnscaledValue(ss_ext_sales_
 (83) NativeProject
 Output [2]: [ca_county#21, MakeDecimal(sum(UnscaledValue(ss_ext_sales_price#16))#12,17,2) AS store_sales#24]
 Input [4]: [ca_county#21, d_qoy#19, d_year#18, sum(UnscaledValue(ss_ext_sales_price#16))#12]
+JVM expressions [1]: [MakeDecimal(sum(UnscaledValue(ss_ext_sales_price#16))#12,17,2)]
 
 (84) NativeShuffleExchange
 Input [2]: [ca_county#21, store_sales#24]
@@ -913,6 +917,7 @@ Input [6]: [ss_addr_sk#26, ss_ext_sales_price#27, d_year#29, d_qoy#30, #31#31, #
 (119) NativeProject
 Output [4]: [ca_county#32 AS ca_county#32, d_qoy#30 AS d_qoy#30, d_year#29 AS d_year#29, UnscaledValue(ss_ext_sales_price#27) AS _c3#33]
 Input [4]: [ss_ext_sales_price#27, d_year#29, d_qoy#30, ca_county#32]
+JVM expressions [1]: [UnscaledValue(ss_ext_sales_price#27)]
 
 (120) NativeHashAggregate
 Input [4]: [ca_county#32, d_qoy#30, d_year#29, _c3#33]
@@ -946,6 +951,7 @@ Results [4]: [ca_county#32, d_qoy#30, d_year#29, sum(UnscaledValue(ss_ext_sales_
 (126) NativeProject
 Output [2]: [ca_county#32, MakeDecimal(sum(UnscaledValue(ss_ext_sales_price#27))#12,17,2) AS store_sales#35]
 Input [4]: [ca_county#32, d_qoy#30, d_year#29, sum(UnscaledValue(ss_ext_sales_price#27))#12]
+JVM expressions [1]: [MakeDecimal(sum(UnscaledValue(ss_ext_sales_price#27))#12,17,2)]
 
 (127) NativeShuffleExchange
 Input [2]: [ca_county#32, store_sales#35]
@@ -1096,6 +1102,7 @@ Input [6]: [ws_bill_addr_sk#37, ws_ext_sales_price#38, d_year#40, d_qoy#41, #42#
 (163) NativeProject
 Output [4]: [ca_county#43 AS ca_county#43, d_qoy#41 AS d_qoy#41, d_year#40 AS d_year#40, UnscaledValue(ws_ext_sales_price#38) AS _c3#44]
 Input [4]: [ws_ext_sales_price#38, d_year#40, d_qoy#41, ca_county#43]
+JVM expressions [1]: [UnscaledValue(ws_ext_sales_price#38)]
 
 (164) NativeHashAggregate
 Input [4]: [ca_county#43, d_qoy#41, d_year#40, _c3#44]
@@ -1129,6 +1136,7 @@ Results [4]: [ca_county#43, d_qoy#41, d_year#40, sum(UnscaledValue(ws_ext_sales_
 (170) NativeProject
 Output [2]: [ca_county#43, MakeDecimal(sum(UnscaledValue(ws_ext_sales_price#38))#46,17,2) AS web_sales#47]
 Input [4]: [ca_county#43, d_qoy#41, d_year#40, sum(UnscaledValue(ws_ext_sales_price#38))#46]
+JVM expressions [1]: [MakeDecimal(sum(UnscaledValue(ws_ext_sales_price#38))#46,17,2)]
 
 (171) NativeShuffleExchange
 Input [2]: [ca_county#43, web_sales#47]
@@ -1263,6 +1271,7 @@ Input [6]: [ws_bill_addr_sk#49, ws_ext_sales_price#50, d_year#52, d_qoy#53, #54#
 (204) NativeProject
 Output [4]: [ca_county#55 AS ca_county#55, d_qoy#53 AS d_qoy#53, d_year#52 AS d_year#52, UnscaledValue(ws_ext_sales_price#50) AS _c3#56]
 Input [4]: [ws_ext_sales_price#50, d_year#52, d_qoy#53, ca_county#55]
+JVM expressions [1]: [UnscaledValue(ws_ext_sales_price#50)]
 
 (205) NativeHashAggregate
 Input [4]: [ca_county#55, d_qoy#53, d_year#52, _c3#56]
@@ -1296,6 +1305,7 @@ Results [4]: [ca_county#55, d_qoy#53, d_year#52, sum(UnscaledValue(ws_ext_sales_
 (211) NativeProject
 Output [2]: [ca_county#55, MakeDecimal(sum(UnscaledValue(ws_ext_sales_price#50))#46,17,2) AS web_sales#58]
 Input [4]: [ca_county#55, d_qoy#53, d_year#52, sum(UnscaledValue(ws_ext_sales_price#50))#46]
+JVM expressions [1]: [MakeDecimal(sum(UnscaledValue(ws_ext_sales_price#50))#46,17,2)]
 
 (212) NativeShuffleExchange
 Input [2]: [ca_county#55, web_sales#58]
@@ -1321,6 +1331,7 @@ Left keys [1]: [ca_county#43]
 Right keys [1]: [ca_county#55]
 Join type: Inner
 Join condition: (CASE WHEN (web_sales#47 > 0.00) THEN (web_sales#58 / web_sales#47) END > CASE WHEN (store_sales#13 > 0.00) THEN (store_sales#24 / store_sales#13) END)
+JVM expressions [1]: [(CASE WHEN (web_sales#47 > 0.00) THEN (web_sales#58 / web_sales#47) END > CASE WHEN (store_sales#13 > 0.00) THEN (store_sales#24 / store_sales#13) END)]
 
 (218) NativeProject
 Output [8]: [ca_county#8, d_year#5, store_sales#13, store_sales#24, store_sales#35, ca_county#43, web_sales#47, web_sales#58]
@@ -1434,6 +1445,7 @@ Input [6]: [ws_bill_addr_sk#60, ws_ext_sales_price#61, d_year#63, d_qoy#64, #65#
 (246) NativeProject
 Output [4]: [ca_county#66 AS ca_county#66, d_qoy#64 AS d_qoy#64, d_year#63 AS d_year#63, UnscaledValue(ws_ext_sales_price#61) AS _c3#67]
 Input [4]: [ws_ext_sales_price#61, d_year#63, d_qoy#64, ca_county#66]
+JVM expressions [1]: [UnscaledValue(ws_ext_sales_price#61)]
 
 (247) NativeHashAggregate
 Input [4]: [ca_county#66, d_qoy#64, d_year#63, _c3#67]
@@ -1467,6 +1479,7 @@ Results [4]: [ca_county#66, d_qoy#64, d_year#63, sum(UnscaledValue(ws_ext_sales_
 (253) NativeProject
 Output [2]: [ca_county#66, MakeDecimal(sum(UnscaledValue(ws_ext_sales_price#61))#46,17,2) AS web_sales#69]
 Input [4]: [ca_county#66, d_qoy#64, d_year#63, sum(UnscaledValue(ws_ext_sales_price#61))#46]
+JVM expressions [1]: [MakeDecimal(sum(UnscaledValue(ws_ext_sales_price#61))#46,17,2)]
 
 (254) NativeShuffleExchange
 Input [2]: [ca_county#66, web_sales#69]
@@ -1492,10 +1505,12 @@ Left keys [1]: [ca_county#43]
 Right keys [1]: [ca_county#66]
 Join type: Inner
 Join condition: (CASE WHEN (web_sales#58 > 0.00) THEN (web_sales#69 / web_sales#58) END > CASE WHEN (store_sales#24 > 0.00) THEN (store_sales#35 / store_sales#24) END)
+JVM expressions [1]: [(CASE WHEN (web_sales#58 > 0.00) THEN (web_sales#69 / web_sales#58) END > CASE WHEN (store_sales#24 > 0.00) THEN (store_sales#35 / store_sales#24) END)]
 
 (260) NativeProject
 Output [6]: [ca_county#8, d_year#5, (web_sales#58 / web_sales#47) AS web_q1_q2_increase#70, (store_sales#24 / store_sales#13) AS store_q1_q2_increase#71, (web_sales#69 / web_sales#58) AS web_q2_q3_increase#72, (store_sales#35 / store_sales#24) AS store_q2_q3_increase#73]
 Input [10]: [ca_county#8, d_year#5, store_sales#13, store_sales#24, store_sales#35, ca_county#43, web_sales#47, web_sales#58, ca_county#66, web_sales#69]
+JVM expressions [4]: [(web_sales#58 / web_sales#47), (store_sales#24 / store_sales#13), (web_sales#69 / web_sales#58), (store_sales#35 / store_sales#24)]
 
 (261) NativeShuffleExchange
 Input [6]: [ca_county#8, d_year#5, web_q1_q2_increase#70, store_q1_q2_increase#71, web_q2_q3_increase#72, store_q2_q3_increase#73]

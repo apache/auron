@@ -327,6 +327,7 @@ Arguments: [[ss_ext_sales_price#4, ss_net_profit#5, i_category#10, i_class#9, 0]
 (52) NativeProject
 Output [5]: [i_category#13 AS i_category#13, i_class#14 AS i_class#14, spark_grouping_id#15 AS spark_grouping_id#15, UnscaledValue(ss_net_profit#5) AS _c3#16, UnscaledValue(ss_ext_sales_price#4) AS _c4#17]
 Input [5]: [ss_ext_sales_price#4, ss_net_profit#5, i_category#13, i_class#14, spark_grouping_id#15]
+JVM expressions [2]: [UnscaledValue(ss_net_profit#5), UnscaledValue(ss_ext_sales_price#4)]
 
 (53) NativeHashAggregate
 Input [5]: [i_category#13, i_class#14, spark_grouping_id#15, _c3#16, _c4#17]
@@ -360,6 +361,7 @@ Results [5]: [i_category#13, i_class#14, spark_grouping_id#15, sum(UnscaledValue
 (59) NativeProject
 Output [7]: [(MakeDecimal(sum(UnscaledValue(ss_net_profit#5))#21,17,2) / MakeDecimal(sum(UnscaledValue(ss_ext_sales_price#4))#22,17,2)) AS gross_margin#23, i_category#13, i_class#14, (cast((shiftright(spark_grouping_id#15, 1) & 1) as tinyint) + cast((shiftright(spark_grouping_id#15, 0) & 1) as tinyint)) AS lochierarchy#24, (MakeDecimal(sum(UnscaledValue(ss_net_profit#5))#21,17,2) / MakeDecimal(sum(UnscaledValue(ss_ext_sales_price#4))#22,17,2)) AS _w0#25, (cast((shiftright(spark_grouping_id#15, 1) & 1) as tinyint) + cast((shiftright(spark_grouping_id#15, 0) & 1) as tinyint)) AS _w1#26, CASE WHEN (cast((shiftright(spark_grouping_id#15, 0) & 1) as tinyint) = 0) THEN i_category#13 END AS _w2#27]
 Input [5]: [i_category#13, i_class#14, spark_grouping_id#15, sum(UnscaledValue(ss_net_profit#5))#21, sum(UnscaledValue(ss_ext_sales_price#4))#22]
+JVM expressions [2]: [(MakeDecimal(sum(UnscaledValue(ss_net_profit#5))#21,17,2) / MakeDecimal(sum(UnscaledValue(ss_ext_sales_price#4))#22,17,2)), (MakeDecimal(sum(UnscaledValue(ss_net_profit#5))#21,17,2) / MakeDecimal(sum(UnscaledValue(ss_ext_sales_price#4))#22,17,2))]
 
 (60) NativeShuffleExchange
 Input [7]: [gross_margin#23, i_category#13, i_class#14, lochierarchy#24, _w0#25, _w1#26, _w2#27]

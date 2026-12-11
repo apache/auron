@@ -517,6 +517,7 @@ Input [7]: [i_brand_id#2, i_brand#3, ext_price#12, time_sk#14, t_time_sk#31, t_h
 (86) NativeProject
 Output [5]: [i_brand#3 AS i_brand#3, i_brand_id#2 AS i_brand_id#2, t_hour#32 AS t_hour#32, t_minute#33 AS t_minute#33, UnscaledValue(ext_price#12) AS _c4#35]
 Input [5]: [i_brand_id#2, i_brand#3, ext_price#12, t_hour#32, t_minute#33]
+JVM expressions [1]: [UnscaledValue(ext_price#12)]
 
 (87) NativeHashAggregate
 Input [5]: [i_brand#3, i_brand_id#2, t_hour#32, t_minute#33, _c4#35]
@@ -550,6 +551,7 @@ Results [5]: [i_brand#3, i_brand_id#2, t_hour#32, t_minute#33, sum(UnscaledValue
 (93) NativeProject
 Output [5]: [i_brand_id#2 AS brand_id#39, i_brand#3 AS brand#40, t_hour#32, t_minute#33, MakeDecimal(sum(UnscaledValue(ext_price#12))#38,17,2) AS ext_price#41]
 Input [5]: [i_brand#3, i_brand_id#2, t_hour#32, t_minute#33, sum(UnscaledValue(ext_price#12))#38]
+JVM expressions [1]: [MakeDecimal(sum(UnscaledValue(ext_price#12))#38,17,2)]
 
 (94) NativeShuffleExchange
 Input [5]: [brand_id#39, brand#40, t_hour#32, t_minute#33, ext_price#41]

@@ -36,6 +36,7 @@ import org.apache.spark.sql.catalyst.plans.LeftAnti
 import org.apache.spark.sql.catalyst.plans.LeftSemi
 import org.apache.spark.sql.catalyst.plans.RightOuter
 import org.apache.spark.sql.execution.BinaryExecNode
+import org.apache.spark.sql.execution.ExecSubqueryExpression
 import org.apache.spark.sql.execution.SparkPlan
 import org.apache.spark.sql.execution.metric.SQLMetric
 
@@ -100,6 +101,11 @@ abstract class NativeSortMergeJoinBase(
 
   private def nativeJoinFilter =
     condition.map(NativeConverters.convertJoinFilter(_, left.output, right.output))
+
+  // Skip residual conditions with subqueries, which haven't run yet when EXPLAIN converts them.
+  override protected def nativeExprs = nativeJoinOn ++ condition
+    .filterNot(_.find(_.isInstanceOf[ExecSubqueryExpression]).isDefined)
+    .map(NativeConverters.convertJoinFilter(_, left.output, right.output))
 
   // check whether native converting is supported
   nativeSchema

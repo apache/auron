@@ -93,6 +93,8 @@ abstract class NativeSortBase(
       .build()
   }
 
+  override protected def nativeExprs = nativeSortExprs
+
   // check whether native converting is supported
   nativeSortExprs
 

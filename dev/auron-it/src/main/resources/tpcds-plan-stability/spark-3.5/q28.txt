@@ -186,6 +186,7 @@ Input [4]: [#1#1, #2#2, #3#3, #4#4]
 (5) NativeProject
 Output [2]: [ss_list_price#3 AS ss_list_price#3, UnscaledValue(ss_list_price#3) AS _c1#5]
 Input [1]: [ss_list_price#3]
+JVM expressions [1]: [UnscaledValue(ss_list_price#3)]
 
 (6) NativeHashAggregate
 Input [2]: [ss_list_price#3, _c1#5]
@@ -264,6 +265,7 @@ Input [4]: [#14#14, #15#15, #16#16, #17#17]
 (21) NativeProject
 Output [2]: [ss_list_price#16 AS ss_list_price#16, UnscaledValue(ss_list_price#16) AS _c1#18]
 Input [1]: [ss_list_price#16]
+JVM expressions [1]: [UnscaledValue(ss_list_price#16)]
 
 (22) NativeHashAggregate
 Input [2]: [ss_list_price#16, _c1#18]
@@ -346,6 +348,7 @@ Input [4]: [#25#25, #26#26, #27#27, #28#28]
 (38) NativeProject
 Output [2]: [ss_list_price#27 AS ss_list_price#27, UnscaledValue(ss_list_price#27) AS _c1#29]
 Input [1]: [ss_list_price#27]
+JVM expressions [1]: [UnscaledValue(ss_list_price#27)]
 
 (39) NativeHashAggregate
 Input [2]: [ss_list_price#27, _c1#29]
@@ -428,6 +431,7 @@ Input [4]: [#36#36, #37#37, #38#38, #39#39]
 (55) NativeProject
 Output [2]: [ss_list_price#38 AS ss_list_price#38, UnscaledValue(ss_list_price#38) AS _c1#40]
 Input [1]: [ss_list_price#38]
+JVM expressions [1]: [UnscaledValue(ss_list_price#38)]
 
 (56) NativeHashAggregate
 Input [2]: [ss_list_price#38, _c1#40]
@@ -510,6 +514,7 @@ Input [4]: [#47#47, #48#48, #49#49, #50#50]
 (72) NativeProject
 Output [2]: [ss_list_price#49 AS ss_list_price#49, UnscaledValue(ss_list_price#49) AS _c1#51]
 Input [1]: [ss_list_price#49]
+JVM expressions [1]: [UnscaledValue(ss_list_price#49)]
 
 (73) NativeHashAggregate
 Input [2]: [ss_list_price#49, _c1#51]
@@ -592,6 +597,7 @@ Input [4]: [#58#58, #59#59, #60#60, #61#61]
 (89) NativeProject
 Output [2]: [ss_list_price#60 AS ss_list_price#60, UnscaledValue(ss_list_price#60) AS _c1#62]
 Input [1]: [ss_list_price#60]
+JVM expressions [1]: [UnscaledValue(ss_list_price#60)]
 
 (90) NativeHashAggregate
 Input [2]: [ss_list_price#60, _c1#62]

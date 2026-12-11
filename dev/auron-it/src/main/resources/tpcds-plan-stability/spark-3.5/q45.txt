@@ -488,6 +488,7 @@ Input [5]: [ws_sales_price#5, ca_city#9, ca_zip#10, i_item_id#15, exists#1]
 (82) NativeProject
 Output [3]: [ca_zip#10 AS ca_zip#10, ca_city#9 AS ca_city#9, UnscaledValue(ws_sales_price#5) AS _c2#18]
 Input [3]: [ws_sales_price#5, ca_city#9, ca_zip#10]
+JVM expressions [1]: [UnscaledValue(ws_sales_price#5)]
 
 (83) NativeHashAggregate
 Input [3]: [ca_zip#10, ca_city#9, _c2#18]
@@ -521,6 +522,7 @@ Results [3]: [ca_zip#10, ca_city#9, sum(UnscaledValue(ws_sales_price#5))#21]
 (89) NativeProject
 Output [3]: [ca_zip#10, ca_city#9, MakeDecimal(sum(UnscaledValue(ws_sales_price#5))#21,17,2) AS sum(ws_sales_price)#22]
 Input [3]: [ca_zip#10, ca_city#9, sum(UnscaledValue(ws_sales_price#5))#21]
+JVM expressions [1]: [MakeDecimal(sum(UnscaledValue(ws_sales_price#5))#21,17,2)]
 
 (90) NativeTakeOrdered
 Input [3]: [ca_zip#10, ca_city#9, sum(ws_sales_price)#22]

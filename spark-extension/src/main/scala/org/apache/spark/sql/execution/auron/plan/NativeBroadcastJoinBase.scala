@@ -38,6 +38,7 @@ import org.apache.spark.sql.catalyst.plans.RightOuter
 import org.apache.spark.sql.catalyst.plans.physical.IdentityBroadcastMode
 import org.apache.spark.sql.catalyst.plans.physical.Partitioning
 import org.apache.spark.sql.execution.BinaryExecNode
+import org.apache.spark.sql.execution.ExecSubqueryExpression
 import org.apache.spark.sql.execution.SparkPlan
 import org.apache.spark.sql.execution.metric.SQLMetric
 
@@ -119,6 +120,11 @@ abstract class NativeBroadcastJoinBase(
   }
 
   protected def rewriteKeyExprToLong(exprs: Seq[Expression]): Seq[Expression]
+
+  // Skip residual conditions with subqueries, which haven't run yet when EXPLAIN converts them.
+  override protected def nativeExprs = nativeJoinOn ++ condition
+    .filterNot(_.find(_.isInstanceOf[ExecSubqueryExpression]).isDefined)
+    .map(NativeConverters.convertJoinFilter(_, left.output, right.output))
 
   // check whether native converting is supported
   nativeSchema

@@ -236,6 +236,7 @@ Input [8]: [ss_sold_date_sk#1, ss_ext_sales_price#3, i_item_id#5, i_item_desc#6,
 (35) NativeProject
 Output [6]: [i_item_id#5 AS i_item_id#5, i_item_desc#6 AS i_item_desc#6, i_category#9 AS i_category#9, i_class#8 AS i_class#8, i_current_price#7 AS i_current_price#7, UnscaledValue(ss_ext_sales_price#3) AS _c5#12]
 Input [6]: [ss_ext_sales_price#3, i_item_id#5, i_item_desc#6, i_current_price#7, i_class#8, i_category#9]
+JVM expressions [1]: [UnscaledValue(ss_ext_sales_price#3)]
 
 (36) NativeHashAggregate
 Input [6]: [i_item_id#5, i_item_desc#6, i_category#9, i_class#8, i_current_price#7, _c5#12]
@@ -269,6 +270,7 @@ Results [6]: [i_item_id#5, i_item_desc#6, i_category#9, i_class#8, i_current_pri
 (42) NativeProject
 Output [7]: [i_item_desc#6, i_category#9, i_class#8, i_current_price#7, MakeDecimal(sum(UnscaledValue(ss_ext_sales_price#3))#15,17,2) AS itemrevenue#16, MakeDecimal(sum(UnscaledValue(ss_ext_sales_price#3))#15,17,2) AS _w0#17, i_item_id#5]
 Input [6]: [i_item_id#5, i_item_desc#6, i_category#9, i_class#8, i_current_price#7, sum(UnscaledValue(ss_ext_sales_price#3))#15]
+JVM expressions [2]: [MakeDecimal(sum(UnscaledValue(ss_ext_sales_price#3))#15,17,2), MakeDecimal(sum(UnscaledValue(ss_ext_sales_price#3))#15,17,2)]
 
 (43) NativeShuffleExchange
 Input [7]: [i_item_desc#6, i_category#9, i_class#8, i_current_price#7, itemrevenue#16, _w0#17, i_item_id#5]

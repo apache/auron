@@ -1494,7 +1494,8 @@ object NativeConverters extends Logging {
             pb.AggUdaf
               .newBuilder()
               .setSerialized(ByteString.copyFrom(serialized))
-              .setInputSchema(NativeConverters.convertSchema(paramsSchema)))
+              .setInputSchema(NativeConverters.convertSchema(paramsSchema))
+              .setExprString(udaf.toString))
           aggBuilder.addAllChildren(convertedChildren.keys.asJava)
         } else {
           throw new NotImplementedError(s"Unsupported aggregate expression: (${e.getClass})," +

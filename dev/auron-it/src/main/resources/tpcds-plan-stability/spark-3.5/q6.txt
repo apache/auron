@@ -428,6 +428,7 @@ Condition : isnotnull(i_category#16)
 (66) NativeProject
 Output [2]: [i_category#16 AS i_category#16, UnscaledValue(i_current_price#15) AS _c1#17]
 Input [2]: [#15#15, #16#16]
+JVM expressions [1]: [UnscaledValue(i_current_price#15)]
 
 (67) NativeHashAggregate
 Input [2]: [i_category#16, _c1#17]
@@ -475,6 +476,7 @@ Left keys [1]: [i_category#14]
 Right keys [1]: [i_category#16]
 Join type: Inner
 Join condition: (cast(i_current_price#13 as decimal(14,7)) > (1.2 * avg(i_current_price)#23))
+JVM expressions [1]: [(1.2 * avg(i_current_price)#23)]
 
 (77) NativeProject
 Output [1]: [i_item_sk#12]

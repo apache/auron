@@ -619,6 +619,7 @@ Input [4]: [#19#19, #20#20, #21#21, #22#22]
 (74) NativeProject
 Output [2]: [c_customer_sk#22 AS c_customer_sk#22, (cast(ss_quantity#20 as decimal(10,0)) * ss_sales_price#21) AS _c1#23]
 Input [3]: [ss_quantity#20, ss_sales_price#21, c_customer_sk#22]
+JVM expressions [1]: [(cast(ss_quantity#20 as decimal(10,0)) * ss_sales_price#21)]
 
 (75) NativeHashAggregate
 Input [2]: [c_customer_sk#22, _c1#23]
@@ -641,6 +642,7 @@ Input [2]: [c_customer_sk#22, sum((cast(ss_quantity#20 as decimal(10,0)) * ss_sa
 (78) NativeFilter
 Input [2]: [c_customer_sk#22, ssales#28]
 Condition : (isnotnull(ssales#28) AND (cast(ssales#28 as decimal(38,8)) > (0.500000 * Subquery subquery#29, [id=#30])))
+JVM expressions [1]: [(0.500000 * Subquery subquery#29, [id=#30])]
 
 (79) NativeProject
 Output [1]: [c_customer_sk#22]
@@ -726,6 +728,7 @@ Join condition: None
 (98) NativeProject
 Output [1]: [(cast(cs_quantity#4 as decimal(10,0)) * cs_list_price#5) AS sales#34]
 Input [4]: [cs_sold_date_sk#1, cs_quantity#4, cs_list_price#5, d_date_sk#31]
+JVM expressions [1]: [(cast(cs_quantity#4 as decimal(10,0)) * cs_list_price#5)]
 
 (235) Scan parquet
 Output [5]: [ws_sold_date_sk#35, ws_item_sk#36, ws_bill_customer_sk#37, ws_quantity#38, ws_list_price#39]
@@ -931,6 +934,7 @@ Input [4]: [#46#46, #47#47, #48#48, #49#49]
 (148) NativeProject
 Output [2]: [c_customer_sk#49 AS c_customer_sk#49, (cast(ss_quantity#47 as decimal(10,0)) * ss_sales_price#48) AS _c1#50]
 Input [3]: [ss_quantity#47, ss_sales_price#48, c_customer_sk#49]
+JVM expressions [1]: [(cast(ss_quantity#47 as decimal(10,0)) * ss_sales_price#48)]
 
 (149) NativeHashAggregate
 Input [2]: [c_customer_sk#49, _c1#50]
@@ -953,6 +957,7 @@ Input [2]: [c_customer_sk#49, sum((cast(ss_quantity#47 as decimal(10,0)) * ss_sa
 (152) NativeFilter
 Input [2]: [c_customer_sk#49, ssales#53]
 Condition : (isnotnull(ssales#53) AND (cast(ssales#53 as decimal(38,8)) > (0.500000 * ReusedSubquery Subquery subquery#29, [id=#30])))
+JVM expressions [1]: [(0.500000 * ReusedSubquery Subquery subquery#29, [id=#30])]
 
 (153) NativeProject
 Output [1]: [c_customer_sk#49]
@@ -1022,6 +1027,7 @@ Join condition: None
 (169) NativeProject
 Output [1]: [(cast(ws_quantity#38 as decimal(10,0)) * ws_list_price#39) AS sales#55]
 Input [4]: [ws_sold_date_sk#35, ws_quantity#38, ws_list_price#39, #54#54]
+JVM expressions [1]: [(cast(ws_quantity#38 as decimal(10,0)) * ws_list_price#39)]
 
 (170) NativeUnion
 Arguments: [sales#34]
@@ -1848,6 +1854,7 @@ Input [5]: [ss_sold_date_sk#73, ss_quantity#75, ss_sales_price#76, c_customer_sk
 (330) NativeProject
 Output [2]: [c_customer_sk#77 AS c_customer_sk#77, (cast(ss_quantity#75 as decimal(10,0)) * ss_sales_price#76) AS _c1#80]
 Input [3]: [ss_quantity#75, ss_sales_price#76, c_customer_sk#77]
+JVM expressions [1]: [(cast(ss_quantity#75 as decimal(10,0)) * ss_sales_price#76)]
 
 (331) NativeHashAggregate
 Input [2]: [c_customer_sk#77, _c1#80]

@@ -69,6 +69,10 @@ case object NativeSortMergeJoinExecProvider {
 
       override def nodeName: String =
         "NativeSortMergeJoin" + (if (skewJoin) "(skew=true)" else "")
+
+      // ShuffledJoin overrides this method without calling NativeSupports.
+      override def verboseStringWithOperatorId(): String =
+        withJvmExpressions(super.verboseStringWithOperatorId())
     }
     NativeSortMergeJoinExec(left, right, leftKeys, rightKeys, joinType, condition, skewJoin)
   }

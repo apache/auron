@@ -86,6 +86,8 @@ abstract class NativeFilterBase(condition: Expression, override val child: Spark
     splittedExprs
   }
 
+  override protected def nativeExprs = nativeFilterExprs.toSeq
+
   // check whether native converting is supported
   nativeFilterExprs
 
@@ -115,7 +117,7 @@ abstract class NativeFilterBase(condition: Expression, override val child: Spark
       friendlyName = "NativeRDD.Filter")
   }
 
-  override def verboseStringWithOperatorId(): String = {
+  override def verboseStringWithOperatorId(): String = withJvmExpressions {
     s"""
        |$formattedNodeName
        |${ExplainUtils.generateFieldString("Input", child.output)}

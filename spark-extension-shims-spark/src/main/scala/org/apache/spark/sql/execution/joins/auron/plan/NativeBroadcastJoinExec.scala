@@ -65,6 +65,10 @@ case class NativeBroadcastJoinExec(
     }
   }
 
+  // HashJoin overrides this method without calling NativeSupports.
+  override def verboseStringWithOperatorId(): String =
+    withJvmExpressions(super.verboseStringWithOperatorId())
+
   @sparkver("3.1 / 3.2 / 3.3 / 3.4 / 3.5 / 4.0 / 4.1 / 4.2")
   override def buildSide: org.apache.spark.sql.catalyst.optimizer.BuildSide =
     broadcastSide match {

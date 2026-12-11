@@ -116,6 +116,8 @@ abstract class NativeTakeOrderedBase(
     if (offset > 0) rows.drop(offset) else rows
   }
 
+  override protected def nativeExprs = nativeSortExprs
+
   // check whether native converting is supported
   nativeSortExprs
 
@@ -179,6 +181,8 @@ abstract class NativePartialTakeOrderedBase(
           .build())
       .build()
   }
+
+  override protected def nativeExprs = nativeSortExprs
 
   // check whether native converting is supported
   nativeSortExprs

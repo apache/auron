@@ -114,7 +114,8 @@ abstract class NativeGenerateBase(
             .setSerialized(ByteString.copyFrom(NativeConverters.serializeExpression(
               bound.asInstanceOf[Generator with Serializable],
               StructType(paramsFields.toSeq))))
-            .setReturnSchema(NativeConverters.convertSchema(udtf.elementSchema)))
+            .setReturnSchema(NativeConverters.convertSchema(udtf.elementSchema))
+            .setExprString(udtf.toString))
         .addAllChild(children.map(NativeConverters.convertExpr).asJava)
         .build()
   }
@@ -124,6 +125,8 @@ abstract class NativeGenerateBase(
 
   private def nativeRequiredChildOutput =
     Util.getSchema(requiredChildOutput).map(_.name)
+
+  override protected def nativeExprs = Seq(nativeGenerator)
 
   // check whether native converting is supported
   nativeGenerator
