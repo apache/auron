@@ -20,7 +20,7 @@ import org.apache.spark.sql.AuronQueryTest
 import org.apache.spark.sql.auron.NativeConverters
 import org.apache.spark.sql.catalyst.expressions.{Add, AttributeReference, Cast, Expression, FromUnixTime, GreaterThan, Literal, Upper}
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.{BooleanType, DataType, DoubleType, FloatType, IntegerType, StringType, StructType}
+import org.apache.spark.sql.types.{ArrayType, BooleanType, DataType, DecimalType, DoubleType, FloatType, IntegerType, StringType, StructField, StructType}
 
 import org.apache.auron.protobuf.ScalarFunction
 import org.apache.auron.spark.configuration.SparkAuronConfiguration
@@ -384,5 +384,14 @@ class NativeConvertersSuite
       assert(rowFilter.getL.getScalarFunction.getName == "Spark_NormalizeNanAndZero")
       assert(rowFilter.getR.getScalarFunction.getName == "Spark_NormalizeNanAndZero")
     }
+  }
+
+  test("decimal types are supported up to the maximum precision") {
+    assert(NativeConverters.isTypeSupported(DecimalType(18, 2)))
+    assert(NativeConverters.isTypeSupported(DecimalType(30, 10)))
+    assert(NativeConverters.isTypeSupported(DecimalType(DecimalType.MAX_PRECISION, 10)))
+    assert(NativeConverters.isTypeSupported(ArrayType(DecimalType(30, 10))))
+    assert(
+      NativeConverters.isTypeSupported(StructType(Seq(StructField("d", DecimalType(30, 10))))))
   }
 }
