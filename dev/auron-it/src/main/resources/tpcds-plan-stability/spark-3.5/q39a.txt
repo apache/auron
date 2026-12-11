@@ -418,7 +418,7 @@ Keys [4]: [w_warehouse_name#7, w_warehouse_sk#6, i_item_sk#5, d_moy#10]
 Functions [2]: [stddev_samp(cast(inv_quantity_on_hand#4 as double)), avg(inv_quantity_on_hand#4)]
 Aggregate Attributes [2]: [stddev_samp(cast(inv_quantity_on_hand#4 as double))#20, avg(inv_quantity_on_hand#4)#21]
 Results [6]: [w_warehouse_name#7, w_warehouse_sk#6, i_item_sk#5, d_moy#10, stddev_samp(cast(inv_quantity_on_hand#4 as double))#20, avg(inv_quantity_on_hand#4)#21]
-JVM expressions [1]: [stddev_samp]
+JVM expressions [1]: [stddev_samp(cast(inv_quantity_on_hand#4 as double))]
 
 (57) NativeProject
 Output [5]: [w_warehouse_sk#6, i_item_sk#5, d_moy#10, stddev_samp(cast(inv_quantity_on_hand#4 as double))#20 AS stdev#22, avg(inv_quantity_on_hand#4)#21 AS mean#23]
@@ -554,7 +554,7 @@ Keys [4]: [w_warehouse_name#29, w_warehouse_sk#28, i_item_sk#27, d_moy#32]
 Functions [2]: [stddev_samp(cast(inv_quantity_on_hand#26 as double)), avg(inv_quantity_on_hand#26)]
 Aggregate Attributes [2]: [stddev_samp(cast(inv_quantity_on_hand#26 as double))#20, avg(inv_quantity_on_hand#26)#21]
 Results [6]: [w_warehouse_name#29, w_warehouse_sk#28, i_item_sk#27, d_moy#32, stddev_samp(cast(inv_quantity_on_hand#26 as double))#20, avg(inv_quantity_on_hand#26)#21]
-JVM expressions [1]: [stddev_samp]
+JVM expressions [1]: [stddev_samp(cast(inv_quantity_on_hand#26 as double))]
 
 (89) NativeProject
 Output [5]: [w_warehouse_sk#28, i_item_sk#27, d_moy#32, stddev_samp(cast(inv_quantity_on_hand#26 as double))#20 AS stdev#22, avg(inv_quantity_on_hand#26)#21 AS mean#23]

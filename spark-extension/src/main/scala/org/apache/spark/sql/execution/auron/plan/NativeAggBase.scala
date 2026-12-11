@@ -233,6 +233,19 @@ object NativeAggBase extends Logging {
       aggBufferDataTypes: Seq[DataType],
       outputAttr: Attribute)
 
+  // Final aggregates convert placeholder arguments, so show the original function instead.
+  private def withOriginalExprString(
+      expr: pb.PhysicalExprNode,
+      aggr: AggregateExpression): pb.PhysicalExprNode = {
+    if (expr.getAggExpr.getAggFunction == pb.AggFunction.UDAF) {
+      val builder = expr.toBuilder
+      builder.getAggExprBuilder.getUdafBuilder.setExprString(aggr.aggregateFunction.toString)
+      builder.build()
+    } else {
+      expr
+    }
+  }
+
   def getNativeAggrInfo(aggr: AggregateExpression, aggrAttr: Attribute): NativeAggrInfo = {
     val aggBufferDataTypes = computeNativeAggBufferDataTypes(aggr.aggregateFunction)
     val reducedAggr = AggregateExpression(
@@ -256,7 +269,7 @@ object NativeAggBase extends Logging {
       case PartialMerge | Final =>
         NativeAggrInfo(
           aggr.mode,
-          NativeConverters.convertAggregateExpr(reducedAggr) :: Nil,
+          withOriginalExprString(NativeConverters.convertAggregateExpr(reducedAggr), aggr) :: Nil,
           aggBufferDataTypes,
           outputAttr)
 

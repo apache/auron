@@ -131,9 +131,13 @@ class AuronExplainSuite extends AuronQueryTest with BaseAuronSQLSuite with Auron
 
   test("lists an aggregate function evaluated in the JVM") {
     val df = checkSparkAnswer("SELECT stddev_pop(k) FROM t_explain")
+    // Both the partial and final aggregates show their arguments.
+    val lines = jvmExpressionsLines(df)(_.isInstanceOf[NativeAggBase])
     assert(
-      jvmExpressionsLines(df)(_.isInstanceOf[NativeAggBase])
-        .exists(_.startsWith("JVM expressions [1]: [stddev_pop(")))
+      lines.map(_.replaceAll("#\\d+", "#N")).sorted == Seq(
+        "JVM expressions [1]: [stddev_pop(_c0#N)]",
+        "JVM expressions [1]: [stddev_pop(cast(k#N as double))]"),
+      lines)
   }
 
   test("lists a generator evaluated in the JVM") {

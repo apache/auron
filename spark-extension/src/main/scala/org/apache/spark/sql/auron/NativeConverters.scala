@@ -1495,10 +1495,7 @@ object NativeConverters extends Logging {
               .newBuilder()
               .setSerialized(ByteString.copyFrom(serialized))
               .setInputSchema(NativeConverters.convertSchema(paramsSchema))
-              // Final aggregates replace arguments with native placeholders, so show only the name.
-              .setExprString(
-                if (udaf.children.exists(_.isInstanceOf[NativeExprWrapperBase])) udaf.prettyName
-                else udaf.toString))
+              .setExprString(udaf.toString))
           aggBuilder.addAllChildren(convertedChildren.keys.asJava)
         } else {
           throw new NotImplementedError(s"Unsupported aggregate expression: (${e.getClass})," +
