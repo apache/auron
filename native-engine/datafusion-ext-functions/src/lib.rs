@@ -74,6 +74,7 @@ pub fn create_auron_ext_function(
         }
         "Spark_ArrayDistinct" => shared_function!(spark_array::array_distinct),
         "Spark_ArrayUnion" => shared_function!(spark_array::array_union),
+        "Spark_ArrayExcept" => shared_function!(spark_array::array_except),
         "Spark_ArrayContains" => shared_function!(spark_array::array_contains),
         "Spark_ArrayPosition" => shared_function!(spark_array::array_position),
         "Spark_ArraysOverlap" => shared_function!(spark_array::arrays_overlap),
