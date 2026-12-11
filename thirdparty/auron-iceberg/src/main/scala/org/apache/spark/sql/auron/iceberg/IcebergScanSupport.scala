@@ -336,10 +336,30 @@ object IcebergScanSupport extends Logging {
 
     val pruningPredicates =
       collectPruningPredicates(scan.asInstanceOf[AnyRef], readSchema, format)
+    val partitionType =
+      if (partitionSchema.fieldNames.contains(MetadataColumns.PARTITION_COLUMN_NAME)) {
+        try {
+          AuronIcebergSourceUtil.expectedPartitionTypeForChangelogScan(
+            scan.asInstanceOf[AnyRef]) match {
+            case Some(projectedType) => projectedType
+            case None =>
+              logWarning("Missing Iceberg partition type for changelog scan.")
+              return None
+          }
+        } catch {
+          case NonFatal(t) =>
+            logWarning("Failed to inspect Iceberg partition type for changelog scan.", t)
+            return None
+        }
+      } else {
+        null
+      }
     val filteredTasks = exec
       .getTagValue(changelogTaskFilterTag)
-      .fold(nativeChangelogTasks)(filterChangelogTasks(nativeChangelogTasks, _, partitionSchema))
-    val nativeTasks = filteredTasks.map(task => toNativeScanTask(task, partitionSchema))
+      .fold(nativeChangelogTasks)(
+        filterChangelogTasks(nativeChangelogTasks, _, partitionSchema, partitionType))
+    val nativeTasks =
+      filteredTasks.map(task => toNativeScanTask(task, partitionSchema, partitionType))
     withIdentityPartitions(
       IcebergScanPlan(
         nativeTasks,
@@ -449,7 +469,7 @@ object IcebergScanSupport extends Logging {
       isChangelogScan: Boolean): Boolean =
     field.name == MetadataColumns.FILE_PATH.name() ||
       field.name == MetadataColumns.SPEC_ID.name() ||
-      (!isChangelogScan && field.name == MetadataColumns.PARTITION_COLUMN_NAME) ||
+      field.name == MetadataColumns.PARTITION_COLUMN_NAME ||
       (isChangelogScan && ChangelogMetadataColumnNames.contains(field.name))
 
   private def deletesEmpty(deletes: java.util.List[_]): Boolean =
@@ -632,15 +652,12 @@ object IcebergScanSupport extends Logging {
   private def filterChangelogTasks(
       tasks: Seq[NativeChangelogDataFileTask],
       condition: SparkExpression,
-      partitionSchema: StructType): Seq[NativeChangelogDataFileTask] = {
+      partitionSchema: StructType,
+      partitionType: Types.StructType): Seq[NativeChangelogDataFileTask] = {
     changelogTaskPredicate(condition, partitionSchema)
       .map(predicate =>
         tasks.filter { task =>
-          val values = metadataPartitionValues(
-            task.file.location(),
-            task.file.specId(),
-            Some(task.changelogTask),
-            partitionSchema)
+          val values = metadataPartitionValues(task.changelogTask, partitionSchema, partitionType)
           predicate(values)
         })
       .getOrElse(tasks)
@@ -754,42 +771,39 @@ object IcebergScanSupport extends Logging {
 
   private def toNativeScanTask(
       task: NativeChangelogDataFileTask,
-      partitionSchema: StructType): IcebergNativeScanTask = {
+      partitionSchema: StructType,
+      partitionType: Types.StructType): IcebergNativeScanTask = {
     IcebergNativeScanTask(
       task.file.location(),
       task.start,
       task.length,
       task.file.fileSizeInBytes(),
-      metadataPartitionValues(
-        task.file.location(),
-        task.file.specId(),
-        Some(task.changelogTask),
-        partitionSchema))
+      metadataPartitionValues(task.changelogTask, partitionSchema, partitionType))
   }
 
   private def metadataPartitionValues(
-      filePath: String,
-      specId: Int,
-      changelogTask: Option[ChangelogScanTask],
-      partitionSchema: StructType): Seq[Any] = {
-    def requiredChangelogTask(columnName: String): ChangelogScanTask =
-      changelogTask.getOrElse {
-        throw new IllegalStateException(
-          s"Iceberg changelog metadata column requires a changelog scan task: $columnName")
-      }
+      task: ChangelogScanTask with ContentScanTask[DataFile],
+      partitionSchema: StructType,
+      partitionType: Types.StructType): Seq[Any] = {
+    lazy val constants =
+      PartitionUtil.constantsMap(task, partitionType, SparkUtil.internalToSpark(_, _))
 
     partitionSchema.fields.map { field =>
       field.name match {
         case name if name == MetadataColumns.FILE_PATH.name() =>
-          filePath
+          task.file().location()
         case name if name == MetadataColumns.SPEC_ID.name() =>
-          specId
+          task.file().specId()
+        case name if name == MetadataColumns.PARTITION_COLUMN_NAME =>
+          CatalystTypeConverters.convertToScala(
+            constants.get(MetadataColumns.PARTITION_COLUMN_ID),
+            field.dataType)
         case name if name == MetadataColumns.CHANGE_TYPE.name() =>
-          requiredChangelogTask(name).operation().name()
+          task.operation().name()
         case name if name == MetadataColumns.CHANGE_ORDINAL.name() =>
-          requiredChangelogTask(name).changeOrdinal()
+          task.changeOrdinal()
         case name if name == MetadataColumns.COMMIT_SNAPSHOT_ID.name() =>
-          requiredChangelogTask(name).commitSnapshotId()
+          task.commitSnapshotId()
         case name =>
           throw new IllegalStateException(
             s"unsupported Iceberg metadata column in native scan: $name")

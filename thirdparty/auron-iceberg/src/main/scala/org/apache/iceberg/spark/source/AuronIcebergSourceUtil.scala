@@ -50,17 +50,30 @@ object AuronIcebergSourceUtil {
 
   def expectedPartitionType(scan: AnyRef): Option[Types.StructType] = {
     val batchScan = asBatchQueryScan(scan)
-    Option(batchScan.expectedSchema().findType(MetadataColumns.PARTITION_COLUMN_ID)).map {
-      projected =>
-        // Spark may renumber nested metadata fields; retain Iceberg partition field IDs.
-        val partitionType = Partitioning.partitionType(batchScan.table())
-        Types.StructType.of(
-          projected
-            .asStructType()
-            .fields()
-            .asScala
-            .map(field => partitionType.field(field.name()))
-            .asJava)
+    expectedPartitionType(batchScan.table(), batchScan.expectedSchema())
+  }
+
+  def expectedPartitionTypeForChangelogScan(scan: AnyRef): Option[Types.StructType] = {
+    // SparkChangelogScan does not expose Iceberg expectedSchema/table accessors.
+    val table = FieldUtils.readField(scan, "table", true).asInstanceOf[Table]
+    val expectedSchema =
+      FieldUtils.readField(scan, "expectedSchema", true).asInstanceOf[org.apache.iceberg.Schema]
+    expectedPartitionType(table, expectedSchema)
+  }
+
+  private def expectedPartitionType(
+      table: Table,
+      expectedSchema: org.apache.iceberg.Schema): Option[Types.StructType] = {
+    Option(expectedSchema.findType(MetadataColumns.PARTITION_COLUMN_ID)).map { projected =>
+      // Spark may renumber nested metadata fields; retain Iceberg partition field IDs.
+      val partitionType = Partitioning.partitionType(table)
+      Types.StructType.of(
+        projected
+          .asStructType()
+          .fields()
+          .asScala
+          .map(field => partitionType.field(field.name()))
+          .asJava)
     }
   }
 
