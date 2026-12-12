@@ -52,6 +52,7 @@ import org.apache.spark.sql.catalyst.plans.LeftAnti
 import org.apache.spark.sql.catalyst.plans.LeftOuter
 import org.apache.spark.sql.catalyst.plans.LeftSemi
 import org.apache.spark.sql.catalyst.plans.RightOuter
+import org.apache.spark.sql.catalyst.util.DateTimeUtils
 import org.apache.spark.sql.execution.ExecSubqueryExpression
 import org.apache.spark.sql.execution.auron.arrowio.util.ArrowUtils
 import org.apache.spark.sql.execution.auron.arrowio.util.ArrowUtils.ROOT_ALLOCATOR
@@ -67,6 +68,7 @@ import org.apache.spark.sql.types.BooleanType
 import org.apache.spark.sql.types.ByteType
 import org.apache.spark.sql.types.DataType
 import org.apache.spark.sql.types.DateType
+import org.apache.spark.sql.types.Decimal
 import org.apache.spark.sql.types.DecimalType
 import org.apache.spark.sql.types.DoubleType
 import org.apache.spark.sql.types.FloatType
@@ -334,10 +336,10 @@ object NativeConverters extends Logging {
     val convertedChildren = mutable.LinkedHashMap[pb.PhysicalExprNode, BoundReference]()
     def bind(p: Expression, preserveInputs: Boolean): Expression = p match {
       case p: Literal => p
-      // Keep casts and arithmetic in Spark when from_unixtime falls back.
+      // Keep casts and arithmetic inside Spark so null short-circuiting also guards ANSI errors.
       case p
           if preserveInputs && !p.isInstanceOf[AttributeReference] &&
-            !p.isInstanceOf[BoundReference] =>
+            !p.isInstanceOf[BoundReference] && !p.isInstanceOf[NativeExprWrapperBase] =>
         p.mapChildren(bind(_, preserveInputs = true))
       case p =>
         try {
@@ -351,15 +353,23 @@ object NativeConverters extends Logging {
             p.mapChildren(bind(_, preserveInputs || p.isInstanceOf[FromUnixTime]))
         }
     }
-    val bound = sparkExpr.mapChildren(bind(_, sparkExpr.isInstanceOf[FromUnixTime]))
+    val isMakeTimestamp = sparkExpr.isInstanceOf[MakeTimestamp]
+    val bound =
+      sparkExpr.mapChildren(bind(_, isMakeTimestamp || sparkExpr.isInstanceOf[FromUnixTime]))
 
     val paramsSchema = StructType(
       convertedChildren.values
         .map(ref => StructField("", ref.dataType, ref.nullable))
         .toSeq)
 
-    val grouped = fallbackEvaluationMode == "grouped_fused"
-    val scalarMode = if (grouped) "direct" else "interpreted"
+    // MakeTimestamp uses different decimal-seconds conversions in Spark's two execution modes.
+    val scalarMode =
+      if (isMakeTimestamp) {
+        // Spark 4.1 changed the factory mode from a string to an enum.
+        val factoryMode = SQLConf.get.getConf(SQLConf.CODEGEN_FACTORY_MODE).toString
+        if (factoryMode == "NO_CODEGEN") "interpreted" else "projection"
+      } else if (fallbackEvaluationMode == "grouped_fused") "direct"
+      else "interpreted"
     val serialized = serializeExpression(
       bound.asInstanceOf[Expression with Serializable],
       FallbackExpressionPayload(paramsSchema, scalarMode))
@@ -372,7 +382,7 @@ object NativeConverters extends Logging {
       .addAllParams(convertedChildren.keys.asJava)
       .setExprString(exprString)
     // Binding a native child can hide its nondeterminism behind a BoundReference.
-    if (grouped && sparkExpr.deterministic && DirectArrowEvaluator.supports(
+    if (scalarMode == "direct" && sparkExpr.deterministic && DirectArrowEvaluator.supports(
         bound,
         paramsSchema)) {
       wrapper.setFusionMaxFields(SQLConf.get.wholeStageMaxNumFields)
@@ -391,6 +401,9 @@ object NativeConverters extends Logging {
     }
 
     try {
+      if (sparkExpr.isInstanceOf[MakeTimestamp]) {
+        return convertExprWithFallback(sparkExpr, isPruningExpr = false, fallbackToError)
+      }
       // get number of inconvertible children
       var numInconvertibleChildren = 0
       sparkExpr.children.foreach { child =>
@@ -923,6 +936,8 @@ object NativeConverters extends Logging {
           "Spark_MakeDate",
           e.children :+ Literal(Shims.get.getMakeDateFailOnError(e)),
           e.dataType)
+      case e: MakeTimestamp if nativeDateTimeFunctionsEnabled && e.dataType == TimestampType =>
+        buildMakeTimestampExt(e, isPruningExpr, fallback)
       case e: Log =>
         buildScalarFunction(pb.ScalarFunction.Ln, e.children.map(nullIfNegative), e.dataType)
       case e: Log2 =>
@@ -1581,6 +1596,91 @@ object NativeConverters extends Logging {
             args.map(expr => convertExprWithFallback(expr, isPruningExpr, fallback)).asJava)
           .setReturnType(convertDataType(dataType)))
     }
+
+  private def buildMakeTimestampExt(
+      expr: MakeTimestamp,
+      isPruningExpr: Boolean,
+      fallback: Expression => pb.PhysicalExprNode): pb.PhysicalExprNode = {
+    // Fallible input expressions must keep Spark's errors and left-to-right null short circuit.
+    def nativeInput(input: Expression): Boolean = input match {
+      case _: Literal | _: AttributeReference | _: BoundReference => true
+      case cast: Cast if Cast.canUpCast(cast.child.dataType, cast.dataType) =>
+        nativeInput(cast.child)
+      case cast if isNoOpAnsiCast(cast) => nativeInput(cast.children.head)
+      case other => other.foldable
+    }
+    if (!expr.children.take(6).forall(nativeInput)) {
+      return fallback(expr)
+    }
+    val timezone = expr.timezone.getOrElse(
+      Literal(expr.timeZoneId.getOrElse(SQLConf.get.sessionLocalTimeZone)))
+    // Resolve Java aliases once. Region rules can differ between the JDK and chrono-tz.
+    if (!timezone.foldable) {
+      return fallback(expr)
+    }
+    val tzArg =
+      try {
+        Option(timezone.eval()).map(_.toString) match {
+          case None => Literal.create(null, IntegerType)
+          case Some(value) =>
+            DateTimeUtils.getZoneId(value).normalized() match {
+              case offset: ZoneOffset => Literal(offset.getTotalSeconds)
+              case _ => return fallback(expr)
+            }
+        }
+      } catch {
+        case NonFatal(_) => return fallback(expr)
+      }
+    val nativeExpr = buildExtScalarFunctionNode(
+      "Spark_MakeTimestamp",
+      expr.children.take(6) ++ Seq(tzArg, Literal(Shims.get.getMakeTimestampFailOnError(expr))),
+      expr.dataType,
+      isPruningExpr,
+      fallback)
+    if (tzArg.value == null) {
+      return nativeExpr
+    }
+    // Preserve Spark's extended-year behavior outside the documented range.
+    val (minYear, maxYear) = (1, 9999)
+    val yearInRange = And(
+      GreaterThanOrEqual(expr.year, Literal(minYear)),
+      LessThanOrEqual(expr.year, Literal(maxYear)))
+    // Spark can wrap out-of-range decimal seconds when converting them to Int.
+    val secondsType = expr.sec.dataType.asInstanceOf[DecimalType]
+    val maxSeconds =
+      Literal(Decimal(BigDecimal(60), secondsType.precision, secondsType.scale), secondsType)
+    val secondsInRange = And(
+      GreaterThanOrEqual(expr.sec, Literal.default(secondsType)),
+      LessThanOrEqual(expr.sec, maxSeconds))
+    val (constantBounds, rowBounds) = Seq(yearInRange, secondsInRange).partition(_.foldable)
+    val constantsSupported =
+      try !constantBounds.exists(_.eval() == false)
+      catch {
+        case NonFatal(_) => false
+      }
+    if (!constantsSupported) {
+      return fallback(expr)
+    }
+    if (rowBounds.isEmpty) {
+      return nativeExpr
+    }
+    // Row group statistics cannot evaluate the Spark fallback branch.
+    if (isPruningExpr) {
+      return fallback(expr)
+    }
+    val inRange = rowBounds.reduceLeft(And(_, _))
+    buildExprNode {
+      _.setCase(
+        pb.PhysicalCaseNode
+          .newBuilder()
+          .addWhenThenExpr(
+            pb.PhysicalWhenThen
+              .newBuilder()
+              .setWhenExpr(convertExprWithFallback(inRange, isPruningExpr, fallback))
+              .setThenExpr(nativeExpr))
+          .setElseExpr(buildSparkUdfWrapperExpr(expr, fallback)))
+    }
+  }
 
   private def buildTimePartExt(
       name: String,
