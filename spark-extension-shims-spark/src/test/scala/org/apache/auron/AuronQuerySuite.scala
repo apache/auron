@@ -19,6 +19,7 @@ package org.apache.auron
 import org.apache.spark.sql.{AuronQueryTest, Row}
 import org.apache.spark.sql.auron.NativeRDD
 import org.apache.spark.sql.auron.join.JoinBuildSides.{JoinBuildLeft, JoinBuildRight}
+import org.apache.spark.sql.catalyst.expressions.Cast
 import org.apache.spark.sql.execution.auron.plan.NativeAggBase
 import org.apache.spark.sql.execution.auron.plan.NativeFilterBase
 import org.apache.spark.sql.execution.auron.plan.NativeOrcScanBase
@@ -1118,6 +1119,62 @@ class AuronQuerySuite extends AuronQueryTest with BaseAuronSQLSuite with AuronSQ
         assert(nativeBhj.condition.nonEmpty)
         assert(nativeBhj.leftKeys.nonEmpty)
         assert(nativeBhj.broadcastSide == JoinBuildRight)
+      }
+    }
+  }
+
+  for (hint <- Seq("BROADCAST", "SHUFFLE_HASH");
+    key <- Seq(
+      "named_struct('id', id, 'v', NULL)",
+      "CASE id WHEN 0 THEN array() WHEN 1 THEN array(NULL) ELSE array(NULL, NULL) END",
+      "named_struct('a', IF(id = 0, NULL, 0), 'b', IF(id = 0, 0, NULL))",
+      "array(IF(id = 0, NULL, 0), IF(id = 0, 0, NULL))")) {
+    test(s"$hint join with nested NULLs in $key") {
+      withSQLConf(
+        "spark.sql.adaptive.enabled" -> "false",
+        "spark.sql.shuffle.partitions" -> "2") {
+        withTable("void_join_left", "void_join_right") {
+          sql("CREATE TABLE void_join_left USING parquet AS SELECT id FROM range(4)")
+          sql("CREATE TABLE void_join_right USING parquet AS SELECT id FROM range(3)")
+          val df = checkSparkAnswer(s"""
+            |WITH l AS (SELECT id, $key AS k FROM void_join_left),
+            |     r AS (SELECT id, $key AS k FROM void_join_right)
+            |SELECT /*+ $hint(r) */ l.id, r.id
+            |FROM l LEFT JOIN r ON l.k = r.k
+            |""".stripMargin)
+          val plan = df.queryExecution.executedPlan
+          assert(
+            plan.find {
+              case _: NativeBroadcastJoinExec => hint == "BROADCAST"
+              case _: NativeShuffledHashJoinBase => hint == "SHUFFLE_HASH"
+              case _ => false
+            }.isDefined,
+            plan.toString)
+        }
+      }
+    }
+  }
+
+  test("ANSI broadcast left join evaluates probe keys when all build keys are NULL") {
+    assume(AuronTestUtils.isSparkV33OrGreater, "This test requires Spark 3.3 or later")
+    withSQLConf(
+      "spark.sql.ansi.enabled" -> "true",
+      "spark.sql.adaptive.enabled" -> "false",
+      "spark.sql.constraintPropagation.enabled" -> "false") {
+      withTable("ansi_join_probe", "ansi_join_build") {
+        sql("CREATE TABLE ansi_join_probe USING parquet AS SELECT 'invalid-timestamp' AS s")
+        sql("CREATE TABLE ansi_join_build USING parquet AS SELECT CAST(NULL AS TIMESTAMP) AS k")
+        val df = sql("""
+          |SELECT /*+ BROADCAST(b) */ p.s, b.k
+          |FROM ansi_join_probe p LEFT JOIN ansi_join_build b ON CAST(p.s AS TIMESTAMP) = b.k
+          |""".stripMargin)
+        val plan = df.queryExecution.executedPlan
+        val nativeJoin = plan.collectFirst { case join: NativeBroadcastJoinExec => join }
+        assert(nativeJoin.exists(_.leftKeys.exists(_.isInstanceOf[Cast])), plan.toString)
+        val error = intercept[Exception](df.collect())
+        val message = error.toString
+        assert(message.contains("invalid-timestamp"), message)
+        assert(message.contains("cannot be cast to \"TIMESTAMP\""), message)
       }
     }
   }

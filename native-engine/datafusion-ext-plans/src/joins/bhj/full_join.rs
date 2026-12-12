@@ -425,7 +425,29 @@ impl<const P: i32> Joiner for FullJoiner<P> {
         probed_side_compare_time: &Time,
         build_output_time: &Time,
     ) -> Result<()> {
+        // Probe key evaluation can fail even when no build key can match.
         let probed_key_columns = self.create_probed_key_columns(probed_batch.as_ref())?;
+        if self.map.is_all_nulls() {
+            if get_joiner(P).probe_side_outer {
+                let num_rows = probed_batch.num_rows();
+                let batch_size = self.join_params.batch_size.max(1);
+                let mut probed_joined = bitvec![0; num_rows];
+                for start in (0..num_rows).step_by(batch_size) {
+                    let end = (start + batch_size).min(num_rows);
+                    self.as_mut()
+                        .flush_hash_joined(
+                            probed_batch.as_ref(),
+                            start..end,
+                            &mut probed_joined,
+                            vec![],
+                            vec![],
+                            build_output_time,
+                        )
+                        .await?;
+                }
+            }
+            return Ok(());
+        }
         let map = self.map.clone();
         let exact = map.exact_key_matches();
         let eq = if exact {
