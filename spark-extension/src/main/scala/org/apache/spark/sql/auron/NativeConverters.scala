@@ -20,6 +20,7 @@ import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.ObjectInputStream
 import java.io.ObjectOutputStream
+import java.time.Instant
 import java.time.ZoneOffset
 
 import scala.collection.mutable
@@ -330,11 +331,16 @@ object NativeConverters extends Logging {
             error)
       }
     }
+    // Spark 3.0 and 3.1 do not have TryEval.
+    def isTryEval(expr: Expression): Boolean =
+      expr.getClass.getName == "org.apache.spark.sql.catalyst.expressions.TryEval"
+
     // bind all convertible children
     val convertedChildren = mutable.LinkedHashMap[pb.PhysicalExprNode, BoundReference]()
     def bind(p: Expression, preserveInputs: Boolean): Expression = p match {
       case p: Literal => p
-      // Keep casts and arithmetic in Spark when from_unixtime falls back.
+      case p if isTryEval(p) => p.mapChildren(bind(_, preserveInputs = true))
+      // Keep from_unixtime inputs and TryEval computations inside the Spark wrapper.
       case p
           if preserveInputs && !p.isInstanceOf[AttributeReference] &&
             !p.isInstanceOf[BoundReference] =>
@@ -351,7 +357,8 @@ object NativeConverters extends Logging {
             p.mapChildren(bind(_, preserveInputs || p.isInstanceOf[FromUnixTime]))
         }
     }
-    val bound = sparkExpr.mapChildren(bind(_, sparkExpr.isInstanceOf[FromUnixTime]))
+    val preserveInputs = sparkExpr.isInstanceOf[FromUnixTime] || isTryEval(sparkExpr)
+    val bound = sparkExpr.mapChildren(bind(_, preserveInputs))
 
     val paramsSchema = StructType(
       convertedChildren.values
@@ -923,6 +930,8 @@ object NativeConverters extends Logging {
           "Spark_MakeDate",
           e.children :+ Literal(Shims.get.getMakeDateFailOnError(e)),
           e.dataType)
+      case e: ToUnixTimestamp if nativeDateTimeFunctionsEnabled =>
+        buildToUnixTimestampExt(e, isPruningExpr, fallback)
       case e: Log =>
         buildScalarFunction(pb.ScalarFunction.Ln, e.children.map(nullIfNegative), e.dataType)
       case e: Log2 =>
@@ -1581,6 +1590,60 @@ object NativeConverters extends Logging {
             args.map(expr => convertExprWithFallback(expr, isPruningExpr, fallback)).asJava)
           .setReturnType(convertDataType(dataType)))
     }
+
+  private def buildToUnixTimestampExt(
+      expr: ToUnixTimestamp,
+      isPruningExpr: Boolean,
+      fallback: Expression => pb.PhysicalExprNode): pb.PhysicalExprNode = {
+    def build(args: Seq[Expression]): pb.PhysicalExprNode =
+      buildExtScalarFunctionNode("Spark_ToUnixTimestamp", args, LongType, isPruningExpr, fallback)
+
+    // DATE/TIMESTAMP ignore the format, including null and non-foldable expressions.
+    if (expr.timeExp.dataType == TimestampType) {
+      return build(Seq(expr.timeExp))
+    }
+    if (expr.timeExp.dataType != DateType && expr.timeExp.dataType != StringType) {
+      return fallback(expr)
+    }
+    val rules = expr.zoneId.getRules
+    if (!rules.isFixedOffset) {
+      return fallback(expr)
+    }
+    val offset = Literal(rules.getOffset(Instant.EPOCH).getTotalSeconds)
+    if (expr.timeExp.dataType == DateType) {
+      return build(Seq(expr.timeExp, offset))
+    }
+
+    // Spark 3.0/3.1 accept special timestamp strings and handle overflow differently.
+    if (SparkVersionUtil.SPARK_RUNTIME_VERSION < "3.2") {
+      return fallback(expr)
+    }
+
+    // shortcut: Other parser policies and patterns retain Spark's parser until implemented.
+    if (SQLConf.get.getConf(SQLConf.LEGACY_TIME_PARSER_POLICY).toString != "CORRECTED" ||
+      !expr.format.foldable) {
+      return fallback(expr)
+    }
+    val format = Option(expr.format.eval()).map(_.toString)
+    val supported = format.forall { pattern =>
+      pattern == "yyyy-MM-dd" ||
+      Seq("yyyy-MM-dd HH:mm:ss", "yyyy-MM-dd'T'HH:mm:ss").exists { base =>
+        pattern == base || (pattern.startsWith(base + ".") && {
+          val fraction = pattern.substring(base.length + 1)
+          fraction.nonEmpty && fraction.length <= 9 && fraction.forall(_ == 'S')
+        })
+      }
+    }
+    if (!supported) {
+      return fallback(expr)
+    }
+    build(
+      Seq(
+        expr.timeExp,
+        Literal.create(format.orNull, StringType),
+        offset,
+        Literal(Shims.get.getToUnixTimestampFailOnError(expr))))
+  }
 
   private def buildTimePartExt(
       name: String,
