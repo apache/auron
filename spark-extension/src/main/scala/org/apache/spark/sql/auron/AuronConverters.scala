@@ -36,6 +36,7 @@ import org.apache.spark.sql.auron.join.JoinBuildSides.{JoinBuildLeft, JoinBuildR
 import org.apache.spark.sql.auron.util.AuronLogUtils.logDebugPlanConversion
 import org.apache.spark.sql.catalyst.expressions.AggregateWindowFunction
 import org.apache.spark.sql.catalyst.expressions.Alias
+import org.apache.spark.sql.catalyst.expressions.And
 import org.apache.spark.sql.catalyst.expressions.Ascending
 import org.apache.spark.sql.catalyst.expressions.Attribute
 import org.apache.spark.sql.catalyst.expressions.AttributeReference
@@ -587,6 +588,12 @@ object AuronConverters extends Logging {
 
   def convertFilterExec(exec: FilterExec): SparkPlan = {
     logDebugPlanConversion(exec, Seq("condition" -> exec.condition))
+    exec.condition match {
+      case condition: And if NativeConverters.containsRand(condition) =>
+        // Splitting AND drops null rows that Spark may use to advance the RNG on the right.
+        throw new NotImplementedError("rand requires Spark evaluation in conjunctive filters")
+      case _ =>
+    }
     Shims.get.createNativeFilterExec(
       exec.condition,
       addRenameColumnsExec(convertToNative(exec.child)))

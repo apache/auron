@@ -284,6 +284,33 @@ object NativeConverters extends Logging {
     override def toString(): String = s"$getClass() dataType:$dataType)"
   }
 
+  private[auron] def containsRand(expr: Expression): Boolean =
+    expr.find(_.isInstanceOf[Rand]).isDefined
+
+  private def requiresSparkRandEvaluation(expr: Expression): Boolean = {
+    if (!expr.children.exists(containsRand)) {
+      return false
+    }
+    expr match {
+      // These native expressions evaluate only the selected rows in each branch.
+      case _: If | _: CaseWhen | _: And | _: Or => false
+      // Spark evaluates the divisor first and can skip the dividend for zero/null.
+      case _: DivModLike | _: Pmod => true
+      case e: BinaryArithmetic => e.left.nullable
+      case e: BinaryComparison => e.left.nullable
+      // nullIfNegative duplicates the input into a condition and a selected branch.
+      case _: Log | _: Log2 | _: Log10 => true
+      case e if e.children.size <= 1 => false
+      // Other scalar functions evaluate all native arguments eagerly. Keep Rand
+      // in Spark unless the remaining arguments are non-null literals.
+      case e =>
+        !e.children.tail.forall {
+          case Literal(value, _) => value != null
+          case _ => false
+        }
+    }
+  }
+
   // Last invalid setting that was reported, so it is logged once rather than per expression.
   @volatile private var reportedInvalidFallbackMode: String = _
 
@@ -308,6 +335,9 @@ object NativeConverters extends Logging {
   private def buildSparkUdfWrapperExpr(
       sparkExpr: Expression,
       fallback: Expression => pb.PhysicalExprNode): pb.PhysicalExprNode = {
+    if (containsRand(sparkExpr)) {
+      throw new NotImplementedError("rand requires Spark evaluation inside a fallback expression")
+    }
     // update subquery result if needed
     sparkExpr.foreach {
       case subquery: ExecSubqueryExpression =>
@@ -386,7 +416,12 @@ object NativeConverters extends Logging {
       throw new NotImplementedError(s"unsupported expression: (${e.getClass}) $e")
     }
 
-    if (!singleChildFallbackEnabled) {
+    if (containsRand(sparkExpr) && sparkExpr.find(requiresSparkRandEvaluation).isDefined) {
+      throw new NotImplementedError("rand requires Spark short-circuit evaluation")
+    }
+
+    // Extracting Rand into wrapper inputs would evaluate it for unselected rows.
+    if (!singleChildFallbackEnabled || containsRand(sparkExpr)) {
       return convertExprWithFallback(sparkExpr, isPruningExpr = false, fallbackToError)
     }
 
@@ -873,10 +908,11 @@ object NativeConverters extends Logging {
               .setPattern(convertExprWithFallback(e.right, isPruningExpr, fallback)))
         }
 
-      // if rhs is complex in and/or operators, use short-circuiting implementation
-      // or if forceShortCircuitAndOr is enabled, always use short-circuiting
+      // Skip nondeterministic expressions and Hive UDFs when the LHS determines the result.
+      // The configuration can also enable short-circuiting for other right operands.
       case And(lhs, rhs)
           if SparkAuronConfiguration.FORCE_SHORT_CIRCUIT_AND_OR.get()
+            || !rhs.deterministic
             || rhs.find(HiveUDFUtil.isHiveUDF).isDefined =>
         buildExprNode {
           _.setScAndExpr(
@@ -887,6 +923,7 @@ object NativeConverters extends Logging {
         }
       case Or(lhs, rhs)
           if SparkAuronConfiguration.FORCE_SHORT_CIRCUIT_AND_OR.get()
+            || !rhs.deterministic
             || rhs.find(HiveUDFUtil.isHiveUDF).isDefined =>
         buildExprNode {
           _.setScOrExpr(
@@ -964,6 +1001,23 @@ object NativeConverters extends Logging {
       case e: Hex => buildScalarFunction(pb.ScalarFunction.Hex, e.children, e.dataType)
       case e: IsNaN =>
         buildExtScalarFunction("Spark_IsNaN", e.children, e.dataType)
+      case e: Rand =>
+        val seedOpt: Option[Long] = e.child match {
+          case expr if expr.foldable =>
+            expr.eval(null) match {
+              case null => Some(0L)
+              case n: Number => Some(n.longValue())
+              case _ => None
+            }
+          case _ => None
+        }
+        seedOpt
+          .map { seed =>
+            buildExprNode {
+              _.setSparkRandExpr(pb.SparkRandExprNode.newBuilder().setSeed(seed))
+            }
+          }
+          .getOrElse(fallback(e))
       case e: Randn =>
         val seedOpt: Option[Long] = e.child match {
           case Literal(s: Long, _) => Some(s)
