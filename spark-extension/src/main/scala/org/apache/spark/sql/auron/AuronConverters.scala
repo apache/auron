@@ -41,15 +41,22 @@ import org.apache.spark.sql.catalyst.expressions.Attribute
 import org.apache.spark.sql.catalyst.expressions.AttributeReference
 import org.apache.spark.sql.catalyst.expressions.BoundReference
 import org.apache.spark.sql.catalyst.expressions.Cast
+import org.apache.spark.sql.catalyst.expressions.DayOfMonth
+import org.apache.spark.sql.catalyst.expressions.DayOfWeek
+import org.apache.spark.sql.catalyst.expressions.DayOfYear
 import org.apache.spark.sql.catalyst.expressions.Expression
 import org.apache.spark.sql.catalyst.expressions.ExprId
 import org.apache.spark.sql.catalyst.expressions.Literal
+import org.apache.spark.sql.catalyst.expressions.Month
 import org.apache.spark.sql.catalyst.expressions.NamedExpression
 import org.apache.spark.sql.catalyst.expressions.PlanExpression
+import org.apache.spark.sql.catalyst.expressions.Quarter
 import org.apache.spark.sql.catalyst.expressions.SortOrder
 import org.apache.spark.sql.catalyst.expressions.UserDefinedExpression
+import org.apache.spark.sql.catalyst.expressions.WeekOfYear
 import org.apache.spark.sql.catalyst.expressions.WindowExpression
 import org.apache.spark.sql.catalyst.expressions.WindowSpecDefinition
+import org.apache.spark.sql.catalyst.expressions.Year
 import org.apache.spark.sql.catalyst.expressions.aggregate.AggregateExpression
 import org.apache.spark.sql.catalyst.expressions.aggregate.AggregateFunction
 import org.apache.spark.sql.catalyst.expressions.aggregate.Final
@@ -676,6 +683,10 @@ object AuronConverters extends Logging {
                 cast.child.dataType.isInstanceOf[NumericType] &&
                 cast.dataType.isInstanceOf[NumericType] &&
                 !Cast.canUpCast(cast.child.dataType, cast.dataType)
+              case part @ (_: Year | _: Quarter | _: Month | _: WeekOfYear | _: DayOfYear |
+                  _: DayOfMonth | _: DayOfWeek) =>
+                // Native date extraction can return NULL for an out-of-range date.
+                !named.nullable && !part.nullable && NativeConverters.nativeDateTimeFunctionsEnabled
               case _: BoundReference | _: PlanExpression[_] | _: UserDefinedExpression |
                   _: NativeConverters.NativeExprWrapperBase =>
                 true

@@ -1309,6 +1309,21 @@ class AuronQuerySuite extends AuronQueryTest with BaseAuronSQLSuite with AuronSQ
     }
   }
 
+  test("keep non-nullable native date parts above expand") {
+    withSQLConf("spark.auron.enableNativeDateTimeFunctions" -> "true") {
+      val df = sql("""
+        |SELECT k, min(year(v))
+        |FROM VALUES ('a', DATE '+500000-01-01'), ('a', DATE '2020-01-01') AS t(k, v)
+        |GROUP BY ROLLUP(k)
+        |""".stripMargin)
+      checkAnswer(df, Seq(Row("a", 2020), Row(null, 2020)))
+      assert(collectFirst(stripAQEPlan(df.queryExecution.executedPlan)) {
+        case project: NativeProjectBase if project.child.isInstanceOf[NativeExpandBase] =>
+          project
+      }.isDefined)
+    }
+  }
+
   test("aggregate with filter clause") {
     withTable("t_filter_agg_2289") {
       sql("""
