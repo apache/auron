@@ -449,6 +449,7 @@ object IcebergScanSupport extends Logging {
       isChangelogScan: Boolean): Boolean =
     field.name == MetadataColumns.FILE_PATH.name() ||
       field.name == MetadataColumns.SPEC_ID.name() ||
+      (!isChangelogScan && field.name == MetadataColumns.IS_DELETED.name()) ||
       (!isChangelogScan && field.name == MetadataColumns.PARTITION_COLUMN_NAME) ||
       (isChangelogScan && ChangelogMetadataColumnNames.contains(field.name))
 
@@ -740,9 +741,13 @@ object IcebergScanSupport extends Logging {
     lazy val constants =
       PartitionUtil.constantsMap(task, partitionType, SparkUtil.internalToSpark(_, _))
     val values = partitionSchema.fields.map { field =>
-      CatalystTypeConverters.convertToScala(
-        constants.get(fieldIdsByName(field.name)),
-        field.dataType)
+      val fieldId = fieldIdsByName(field.name)
+      if (fieldId == MetadataColumns.IS_DELETED.fieldId()) {
+        // planFileScan rejects the entire scan if any task has delete files.
+        false
+      } else {
+        CatalystTypeConverters.convertToScala(constants.get(fieldId), field.dataType)
+      }
     }
     IcebergNativeScanTask(
       file.location(),
