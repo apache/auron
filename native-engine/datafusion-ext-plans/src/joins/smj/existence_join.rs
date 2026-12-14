@@ -26,7 +26,10 @@ use crate::{
         Idx, IdxRange, JoinParams,
         join_filter::RunBatch,
         product_blocks,
-        smj::group_merge::{GroupAction, GroupMerger},
+        smj::{
+            group_merge::{GroupAction, GroupMerger, Side},
+            semi_join::StreamMatches,
+        },
         stream_cursor::StreamCursor,
     },
     sort_merge_join_exec::Joiner,
@@ -84,8 +87,8 @@ impl ExistenceJoiner {
         let mut pending = std::mem::take(&mut this.pending);
         let exists = &mut this.exists;
 
-        // Only the left side is queried, so the right-side position arrays are never
-        // read
+        // Only the left side is queried, so the right-side position arrays are
+        // never read
         let result = pending.evaluate(&join_filter, cur1.batches(), cur2.batches(), |run| {
             for &l in run.lpos {
                 exists[l.wrapping_add(run.lbase) as usize] = true;
@@ -221,6 +224,23 @@ impl ExistenceJoiner {
         }
         Ok(())
     }
+
+    async fn emit_stream_rows(
+        mut self: Pin<&mut Self>,
+        cur1: &mut StreamCursor,
+        cur2: &mut StreamCursor,
+        ranges: &[IdxRange],
+        stream: &StreamMatches,
+    ) -> Result<()> {
+        for (idx, matched) in stream.rows(ranges) {
+            self.indices.push(idx);
+            self.exists.push(matched);
+            if self.should_flush() {
+                self.as_mut().flush(cur1, cur2).await?;
+            }
+        }
+        Ok(())
+    }
 }
 
 #[async_trait]
@@ -230,7 +250,8 @@ impl Joiner for ExistenceJoiner {
         cur1: &mut StreamCursor,
         cur2: &mut StreamCursor,
     ) -> Result<()> {
-        let mut merger = GroupMerger::new();
+        let mut merger = GroupMerger::with_unmatched(true, false);
+        let mut stream = StreamMatches::default();
 
         while let Some(action) = merger.next(cur1, cur2).await? {
             // Note: the slices of the groups below live inside the merger and
@@ -247,6 +268,27 @@ impl Joiner for ExistenceJoiner {
                     self.as_mut()
                         .emit_matched(cur1, cur2, merger.lgroup(), merger.rgroup())
                         .await?
+                }
+                GroupAction::Stream(_) | GroupAction::EndStream(_) => {
+                    if !stream.is_active() {
+                        self.as_mut().flush(cur1, cur2).await?;
+                    }
+                    let this = self.as_mut().get_mut();
+                    if stream.advance(
+                        action,
+                        Side::Left,
+                        &merger,
+                        (cur1, cur2),
+                        &this.join_params,
+                        &mut this.pending,
+                    )? {
+                        self.as_mut()
+                            .emit_stream_rows(cur1, cur2, merger.lgroup(), &stream)
+                            .await?;
+                    }
+                    self.as_mut().flush(cur1, cur2).await?;
+                    merger.release_batches(cur1, cur2);
+                    continue;
                 }
             }
 
