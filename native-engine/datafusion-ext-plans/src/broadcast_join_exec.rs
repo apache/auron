@@ -1107,6 +1107,11 @@ async fn execute_join(
             .await?;
         }
         CollectJoinHashMapResult::BucketedGroups(stream) => {
+            if build_matched_mode != BuildMatchedMode::None {
+                return df_execution_err!(
+                    "build matched bitmaps are not supported with hybrid join"
+                );
+            }
             let built_input = Box::pin(RecordBatchStreamAdapter::new(
                 stream.get_ref().schema(),
                 stream,

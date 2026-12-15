@@ -345,9 +345,22 @@ abstract class NativeBroadcastJoinBase(
       },
       friendlyName = "NativeRDD.BroadcastJoinBuildMatched")
 
-    exportRDD.map(_.getBinary(0)).collect().reduce { (a, b) =>
-      assert(a.length == b.length, s"build matched bitmaps differ: ${a.length} vs ${b.length}")
-      a.zip(b).map { case (x, y) => (x | y).toByte }
+    val orBitmaps: (Array[Byte], Array[Byte]) => Array[Byte] = { (a, b) =>
+      if (a.isEmpty) {
+        b
+      } else if (b.isEmpty) {
+        a
+      } else {
+        assert(a.length == b.length, s"build matched bitmaps differ: ${a.length} vs ${b.length}")
+        val out = new Array[Byte](a.length)
+        var i = 0
+        while (i < a.length) {
+          out(i) = (a(i) | b(i)).toByte
+          i += 1
+        }
+        out
+      }
     }
+    exportRDD.map(_.getBinary(0)).treeAggregate(Array.emptyByteArray)(orBitmaps, orBitmaps)
   }
 }
