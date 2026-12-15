@@ -42,7 +42,10 @@ use datafusion::{
     },
 };
 use datafusion_ext_commons::{
-    arrow::{array_size::BatchSize, coalesce::BatchCoalescer},
+    arrow::{
+        array_size::BatchSize, coalesce::BatchCoalescer,
+        sort_key_normalizer::normalize_sort_columns,
+    },
     batch_size, df_execution_err, downcast_any, downcast_any_dyn, suggested_batch_mem_size,
 };
 use futures::{Stream, StreamExt};
@@ -286,6 +289,7 @@ impl ExecutionContext {
                                     }
                                     rows
                                 } else {
+                                    let columns = normalize_sort_columns(&columns)?;
                                     converter.convert_columns(&columns)?
                                 };
                                 Ok::<_, DataFusionError>(KeyRows {

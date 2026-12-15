@@ -24,6 +24,7 @@ use datafusion::{
     common::Result,
     physical_expr::{PhysicalExprRef, PhysicalSortExpr},
 };
+use datafusion_ext_commons::arrow::sort_key_normalizer::normalize_sort_columns;
 
 use crate::window::WindowExpr;
 
@@ -134,38 +135,38 @@ impl WindowContext {
     }
 
     pub fn get_partition_rows(&self, batch: &RecordBatch) -> Result<Rows> {
+        let cols = self
+            .partition_spec
+            .iter()
+            .map(|expr: &PhysicalExprRef| {
+                expr.evaluate(batch)
+                    .and_then(|v| v.into_array(batch.num_rows()))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let cols = normalize_sort_columns(&cols)?;
         Ok(self
             .partition_row_converter
             .lock()
             .expect("partition_row_converter lock poisoned")
-            .convert_columns(
-                &self
-                    .partition_spec
-                    .iter()
-                    .map(|expr: &PhysicalExprRef| {
-                        expr.evaluate(batch)
-                            .and_then(|v| v.into_array(batch.num_rows()))
-                    })
-                    .collect::<Result<Vec<_>>>()?,
-            )?)
+            .convert_columns(&cols)?)
     }
 
     pub fn get_order_rows(&self, batch: &RecordBatch) -> Result<Rows> {
+        let cols = self
+            .order_spec
+            .iter()
+            .map(|expr: &PhysicalSortExpr| {
+                expr.expr
+                    .evaluate(batch)
+                    .and_then(|v| v.into_array(batch.num_rows()))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let cols = normalize_sort_columns(&cols)?;
         Ok(self
             .order_row_converter
             .lock()
             .expect("order_row_converter lock poisoned")
-            .convert_columns(
-                &self
-                    .order_spec
-                    .iter()
-                    .map(|expr: &PhysicalSortExpr| {
-                        expr.expr
-                            .evaluate(batch)
-                            .and_then(|v| v.into_array(batch.num_rows()))
-                    })
-                    .collect::<Result<Vec<_>>>()?,
-            )?)
+            .convert_columns(&cols)?)
     }
 
     pub fn requires_full_partition(&self) -> bool {

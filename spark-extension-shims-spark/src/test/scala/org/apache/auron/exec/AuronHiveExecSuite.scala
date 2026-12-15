@@ -165,6 +165,35 @@ class AuronHiveExecSuite extends AuronQueryTest with BaseAuronHiveSQLSuite {
     }
   }
 
+  test("do not convert InsertIntoHiveTable with a float or double dynamic partition column") {
+    withSQLConf(
+      "spark.auron.enable.data.writing" -> "true",
+      "spark.auron.enable.data.writing.orc" -> "true",
+      "hive.exec.dynamic.partition" -> "true",
+      "hive.exec.dynamic.partition.mode" -> "nonstrict") {
+      withTable("src_orc_insert_float_part") {
+        sql("""
+          |create table src_orc_insert_float_part using parquet as
+          |select 1 as id, 'a' as v, 1.0D as dpart, cast(1.0 as float) as fpart
+          |union all
+          |select 2 as id, 'b' as v, 2.0D as dpart, cast(2.0 as float) as fpart
+          |""".stripMargin)
+
+        for (partCol <- Seq("dpart", "fpart")) {
+          val queryDf = sql(s"select id, v, $partCol from src_orc_insert_float_part")
+          val exec = buildOrcInsertExec(
+            buildOrcTable(s"t_orc_native_$partCol", queryDf.schema, Seq(partCol)),
+            queryDf,
+            partition = Map(partCol -> None))
+
+          intercept[NotImplementedError] {
+            AuronConverters.convertDataWritingCommandExec(exec)
+          }
+        }
+      }
+    }
+  }
+
   test(
     "convert ORC InsertIntoHiveTable with static and dynamic partitions to native ORC insert") {
     withSQLConf(
