@@ -16,13 +16,14 @@
  */
 package org.apache.spark.sql.auron
 
-import java.net.{URL, URLClassLoader}
+import java.net.URLClassLoader
 
 import org.apache.spark.{Partition, TestUtils}
 import org.apache.spark.sql.AuronQueryTest
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{Expression, ScalaUDF}
-import org.apache.spark.sql.types.{IntegerType, StructField, StructType}
+import org.apache.spark.sql.types.StructType
+import org.apache.spark.util.{ThreadUtils, Utils}
 
 import org.apache.auron.BaseAuronSQLSuite
 import org.apache.auron.protobuf.{EmptyPartitionsExecNode, PhysicalPlanNode}
@@ -40,49 +41,36 @@ class NativeConvertersClassLoaderSuite extends AuronQueryTest with BaseAuronSQLS
       .queryExecution
       .analyzed
       .expressions
-      .flatMap(_.collect { case u: ScalaUDF => u })
       .head
+      .collectFirst { case u: ScalaUDF => u }
+      .get
     val serialized = NativeConverters.serializeExpression(udf, StructType(Nil))
 
-    val previous = Thread.currentThread().getContextClassLoader
-    Thread.currentThread().setContextClassLoader(loader)
-    try {
-      val (expr, _) = NativeConverters.deserializeExpression[Expression, StructType](serialized)
-      assert(expr.eval(InternalRow.empty).toString == "hidden:a")
-    } finally {
-      Thread.currentThread().setContextClassLoader(previous)
-      loader.close()
+    val (expr, _) = Utils.withContextClassLoader(loader) {
+      NativeConverters.deserializeExpression[Expression, StructType](serialized)
     }
+    assert(expr.eval(InternalRow.empty).toString == "hidden:a")
   }
 
   test("native calls keep the calling thread's context classloader") {
     val plan = PhysicalPlanNode
       .newBuilder()
-      .setEmptyPartitions(EmptyPartitionsExecNode
-        .newBuilder()
-        .setSchema(NativeConverters.convertSchema(StructType(Seq(StructField("c", IntegerType)))))
-        .setNumPartitions(1)
-        .build())
+      .setEmptyPartitions(
+        EmptyPartitionsExecNode
+          .newBuilder()
+          .setSchema(NativeConverters.convertSchema(StructType(Nil)))
+          .setNumPartitions(1))
       .build()
     val partition = new Partition { override def index: Int = 0 }
 
-    // The JNI bridge caches the loader of the JVM's first native call, so at least one of these
-    // threads starts with a different loader than the cached one.
-    Seq.fill(2)(new URLClassLoader(Array.empty[URL], getClass.getClassLoader)).foreach { loader =>
-      var loaderAfterCall: ClassLoader = null
-      var error: Throwable = null
-      val thread = new Thread(() =>
-        try {
-          assert(NativeHelper.executeNativePlan(plan, null, partition, None).isEmpty)
-          loaderAfterCall = Thread.currentThread().getContextClassLoader
-        } catch {
-          case t: Throwable => error = t
-        })
-      thread.setContextClassLoader(loader)
-      thread.start()
-      thread.join()
-      loader.close()
-      if (error != null) throw error
+    // Each loader is used on a new thread, so it is that thread's first native call. The JNI
+    // bridge caches the loader of the JVM's first native call, so at least one loader differs.
+    Seq.fill(2)(new ClassLoader(getClass.getClassLoader) {}).foreach { loader =>
+      val loaderAfterCall = ThreadUtils.runInNewThread("native-call") {
+        Thread.currentThread().setContextClassLoader(loader)
+        assert(NativeHelper.executeNativePlan(plan, null, partition, None).isEmpty)
+        Thread.currentThread().getContextClassLoader
+      }
       assert(loaderAfterCall eq loader)
     }
   }
