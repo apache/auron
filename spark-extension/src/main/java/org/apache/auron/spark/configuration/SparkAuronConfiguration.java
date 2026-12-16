@@ -263,9 +263,9 @@ public class SparkAuronConfiguration extends AuronConfiguration {
             .withDescription(
                     "Enable falling back from a single in-memory hash join to hybrid (bucketed hash) join when the hash "
                             + "table becomes too large to fit in memory. Both build and probe side rows are partitioned by "
-                            + "hash(key) % 4096 and processed group by group, bounding memory usage while still reusing the "
-                            + "vectorized hash join implementation for each group. This prevents out-of-memory errors without "
-                            + "paying the cost of a full sort-merge join.")
+                            + "hash(key) % auron.spill.numBuckets and processed group by group, bounding memory usage "
+                            + "while still reusing the vectorized hash join implementation for each group. This prevents "
+                            + "out-of-memory errors without paying the cost of a full sort-merge join.")
             .withDefaultValue(true);
 
     public static final ConfigOption<Integer> HYBRID_JOIN_ROWS_THRESHOLD = new ConfigOption<>(Integer.class)
@@ -290,8 +290,8 @@ public class SparkAuronConfiguration extends AuronConfiguration {
             .withCategory("Operator Supports")
             .withDescription("Target memory size (bytes) of each bucket group when a hash join build "
                     + "side is too large and falls back to hybrid (bucketed hash) join: both build and "
-                    + "probe side rows are partitioned by hash(key) % 4096 and processed group by group "
-                    + "to bound memory usage. Default 16MB.")
+                    + "probe side rows are partitioned by hash(key) % auron.spill.numBuckets and processed "
+                    + "group by group to bound memory usage. Default 16MB.")
             .withDefaultValue(16 * 1024 * 1024);
 
     public static final ConfigOption<Double> ON_HEAP_SPILL_MEM_FRACTION = new ConfigOption<>(Double.class)

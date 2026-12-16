@@ -188,6 +188,7 @@ async fn residual_hash_join_operator_and_spill_parity() -> Result<()> {
                         let bucketed = append_bucket_id_column(
                             build_batch.clone(),
                             std::slice::from_ref(&key),
+                            datafusion_ext_commons::spill_num_buckets(),
                         )?;
                         let bucket_col_idx = bucketed.num_columns() - 1;
                         let sort_indices = arrow::compute::sort_to_indices(

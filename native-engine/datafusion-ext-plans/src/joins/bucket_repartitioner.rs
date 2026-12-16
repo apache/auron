@@ -370,17 +370,18 @@ mod tests {
         init_mem_mgr();
         let schema = data_schema();
         let key: PhysicalExprRef = Arc::new(Column::new("k", 0));
+        let num_buckets = 7;
         let repartitioner = Arc::new(BucketRepartitioner::new(
             exec_ctx(),
             bucket_schema(&schema),
             1,
-            4096,
+            num_buckets,
         ));
         MemManager::register_consumer(repartitioner.clone(), true);
 
         let values = vec![5, 1, 5, 2, 1, 3, 2, 5];
         let batch = int32_batch(schema.clone(), values.clone());
-        let bucketed = append_bucket_id_column(batch, &[key])?;
+        let bucketed = append_bucket_id_column(batch, &[key], num_buckets)?;
         let expected_buckets: Vec<i32> = {
             let col = bucketed.column(bucketed.num_columns() - 1);
             col.as_any()
@@ -403,18 +404,19 @@ mod tests {
         init_mem_mgr();
         let schema = data_schema();
         let key: PhysicalExprRef = Arc::new(Column::new("k", 0));
+        let num_buckets = 7;
         let repartitioner = Arc::new(BucketRepartitioner::new(
             exec_ctx(),
             bucket_schema(&schema),
             1,
-            4096,
+            num_buckets,
         ));
         MemManager::register_consumer(repartitioner.clone(), true);
 
         let mut all_expected = vec![];
         for chunk in [vec![1, 2, 3], vec![4, 5, 6], vec![7, 8, 9]] {
             let batch = int32_batch(schema.clone(), chunk);
-            let bucketed = append_bucket_id_column(batch, std::slice::from_ref(&key))?;
+            let bucketed = append_bucket_id_column(batch, std::slice::from_ref(&key), num_buckets)?;
             let bucket_values: Vec<i32> = {
                 let col = bucketed.column(bucketed.num_columns() - 1);
                 col.as_any()

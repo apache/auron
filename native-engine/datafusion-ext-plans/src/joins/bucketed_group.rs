@@ -15,7 +15,7 @@
 
 //! Building blocks for "hybrid join" (bucketed hash join): partitioning both
 //! build/probe sides of a broadcast/shuffled hash join by
-//! `hash(key) % NUM_BUCKETS` so that an otherwise too-large build side can be
+//! `hash(key) % num_buckets` so that an otherwise too-large build side can be
 //! processed group by group instead of as a single huge in-memory
 //! [`crate::joins::join_hash_map::JoinHashMap`].
 
@@ -30,10 +30,6 @@ use datafusion_ext_commons::arrow::{array_size::BatchSize, coalesce::coalesce_ba
 use once_cell::sync::OnceCell;
 
 use crate::joins::join_hash_map::{create_join_hash_map_from_data_batch, join_create_hashes};
-
-/// Number of buckets used to partition hybrid join build/probe sides.
-/// Fixed at compile time for now; could be made configurable later.
-pub const NUM_BUCKETS: u32 = 4096;
 
 const BUCKET_COLUMN_NAME: &str = "~BUCKET";
 
@@ -58,11 +54,12 @@ pub fn bucket_schema(data_schema: &SchemaRef) -> SchemaRef {
     ))
 }
 
-/// Compute `hash(key_columns) % NUM_BUCKETS` for every row of `batch` and
+/// Compute `hash(key_columns) % num_buckets` for every row of `batch` and
 /// append it as a trailing `~BUCKET` `Int32` column.
 pub fn append_bucket_id_column(
     batch: RecordBatch,
     key_exprs: &[PhysicalExprRef],
+    num_buckets: usize,
 ) -> Result<RecordBatch> {
     let num_rows = batch.num_rows();
     let key_columns: Vec<ArrayRef> = key_exprs
@@ -72,7 +69,7 @@ pub fn append_bucket_id_column(
     let hashes = join_create_hashes(num_rows, &key_columns);
     let buckets: Int32Array = hashes
         .into_iter()
-        .map(|h| (h % NUM_BUCKETS) as i32)
+        .map(|h| ((h & 0x7fff_ffff) % num_buckets as u32) as i32)
         .collect();
 
     let schema = bucket_schema(&batch.schema());
@@ -314,18 +311,30 @@ mod tests {
 
     #[test]
     fn same_key_maps_to_same_bucket() -> Result<()> {
-        let schema = data_schema();
-        let batch = int32_batch(schema.clone(), vec![1, 2, 1, 3, 2]);
+        let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int32, true)]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![Arc::new(Int32Array::from(vec![
+                Some(1),
+                Some(2),
+                Some(1),
+                Some(3),
+                Some(2),
+                None,
+            ]))],
+        )?;
         let key: PhysicalExprRef = Arc::new(Column::new("k", 0));
-        let bucketed = append_bucket_id_column(batch, &[key])?;
+        let num_buckets = 7;
+        let bucketed = append_bucket_id_column(batch, &[key], num_buckets)?;
         let buckets = bucketed
             .column(bucketed.num_columns() - 1)
             .as_primitive::<Int32Type>()
             .values();
         assert_eq!(buckets[0], buckets[2]); // both key=1
         assert_eq!(buckets[1], buckets[4]); // both key=2
+        assert_eq!(buckets[5], 0);
         for &b in buckets {
-            assert!(b >= 0 && (b as u32) < NUM_BUCKETS);
+            assert!(b >= 0 && (b as usize) < num_buckets);
         }
         Ok(())
     }
