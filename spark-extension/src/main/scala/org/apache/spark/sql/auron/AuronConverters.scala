@@ -628,38 +628,32 @@ object AuronConverters extends Logging {
   private def validSize(size: BigInt): Boolean = size >= 0 && size < BigInt(Long.MaxValue)
 
   /**
-   * Size statistics of one side of a join, walking through the wrappers Spark may have put around a
-   * query stage. The per-partition size is only known for a materialized shuffle stage, which is
-   * the only place where Spark records how many bytes each shuffle partition produced.
+   * Size statistics of one side of a join, walking through the wrappers Spark may have put around
+   * a query stage. The per-partition size is only known for a materialized shuffle stage, which
+   * is the only place where Spark records how many bytes each shuffle partition produced.
    */
   private def joinSideStats(plan: SparkPlan): Option[SideStats] = {
-    import org.apache.spark.sql.execution.adaptive.{QueryStageExec, ShuffleQueryStageExec}
+    import org.apache.spark.sql.execution.adaptive.QueryStageExec
     import org.apache.spark.sql.execution.auron.plan.NativeRenameColumnsBase
 
     plan match {
-      // must be matched before QueryStageExec: it is the only stage that exposes the size of every
-      // shuffle partition, which the skew-aware build side needs.
-      case stage: ShuffleQueryStageExec if stage.isMaterialized =>
-        val perPartitionStats = stage.mapStats
-          .map(_.bytesByPartitionId)
+      // A materialized shuffle stage is the only place where Spark records the size of every
+      // shuffle partition, which is what the skew-aware build side needs. Any other stage, or a
+      // stage that is not materialized yet, only contributes its total size.
+      case stage: QueryStageExec =>
+        Shims.get
+          .getShuffleStagePartitionBytes(stage)
           .filter(_.nonEmpty)
           .map { bytes =>
             SideStats(totalBytes = BigInt(bytes.sum), maxPartitionBytes = Some(BigInt(bytes.max)))
           }
           .filter(stats => validSize(stats.totalBytes))
-        perPartitionStats.orElse {
-          stage
-            .computeStats()
-            .map(_.sizeInBytes)
-            .filter(validSize)
-            .map(size => SideStats(size))
-        }
-      case stage: QueryStageExec =>
-        stage
-          .computeStats()
-          .map(_.sizeInBytes)
-          .filter(validSize)
-          .map(size => SideStats(size))
+          .orElse(
+            stage
+              .computeStats()
+              .map(_.sizeInBytes)
+              .filter(validSize)
+              .map(size => SideStats(size)))
       case _: NativeSortBase | _: SortExec | _: NativeRenameColumnsBase | _: ConvertToNativeBase |
           _: InputAdapter | _: ForceNativeExecutionWrapperBase =>
         plan.children.headOption.flatMap(joinSideStats)
@@ -704,16 +698,16 @@ object AuronConverters extends Logging {
   /**
    * Picks the build side of a native shuffled hash join.
    *
-   * `candidate` is the build side Spark itself picked, or `None` when the caller forces the join to
-   * be a shuffled hash join and the side has to be derived from the sizes only. When both sides have
-   * been materialized as shuffle query stages, a side whose largest shuffle partition is more than
-   * twice as large as the other side's is not built, which bounds the hash table every task has to
-   * build.
+   * `candidate` is the build side Spark itself picked, or `None` when the caller forces the join
+   * to be a shuffled hash join and the side has to be derived from the sizes only. When both
+   * sides have been materialized as shuffle query stages, a side whose largest shuffle partition
+   * is more than twice as large as the other side's is not built, which bounds the hash table
+   * every task has to build.
    *
-   * The adjustment is only applied to inner joins, where the two sides are interchangeable, and only
-   * when nothing downstream depends on this join's output ordering and the join is not already
-   * handled as a skewed join: for inner joins with the hybrid join enabled the native operator
-   * reports no output ordering, so swapping build and probe side is not observable.
+   * The adjustment is only applied to inner joins, where the two sides are interchangeable, and
+   * only when nothing downstream depends on this join's output ordering and the join is not
+   * already handled as a skewed join: for inner joins with the hybrid join enabled the native
+   * operator reports no output ordering, so swapping build and probe side is not observable.
    */
   private def decideShuffledHashJoinBuildSide(
       exec: SparkPlan,
