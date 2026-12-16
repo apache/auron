@@ -25,7 +25,7 @@ use datafusion_ext_commons::{
         array_size::BatchSize,
         selection::{BatchInterleaver, create_batch_interleaver},
     },
-    df_execution_err,
+    batch_size, df_execution_err,
     io::{WriteBatchRequest, ipc_compression::IpcCompressionWriter},
     suggested_batch_mem_size,
 };
@@ -164,6 +164,7 @@ impl BufferedData {
         let mut offsets = vec![];
         let mut iter = self.into_sorted_batches()?;
         let mut cur_partition = None;
+        let max_batch_rows = batch_size().max(1);
 
         while let Some((_group, runs)) = iter.next_partitions_chunk() {
             if !is_task_running() {
@@ -186,7 +187,7 @@ impl BufferedData {
                     cur_partition = Some(run.partition_id);
                 }
                 serialize_time.with_timer_excluding(&output_io_time, || {
-                    writer.write_batches_coalesced(&run.pieces)
+                    run.write_to(&mut writer, max_batch_rows)
                 })?;
             }
         }
@@ -225,6 +226,7 @@ impl BufferedData {
         );
         let mut total_pushed: u64 = 0;
         let mut cur_partition = None;
+        let max_batch_rows = batch_size().max(1);
 
         while let Some((_group, runs)) = iter.next_partitions_chunk() {
             if !is_task_running() {
@@ -249,7 +251,7 @@ impl BufferedData {
                     cur_partition = Some(run.partition_id);
                 }
                 serialize_time.with_timer_excluding(&output_io_time, || {
-                    writer.write_batches_coalesced(&run.pieces)
+                    run.write_to(&mut writer, max_batch_rows)
                 })?;
             }
         }
@@ -294,14 +296,56 @@ impl BufferedData {
 }
 
 /// One partition's rows within a partitions group (or one split of an
-/// oversized partition chunk), as source-batch slices to be serialized into
-/// one logical batch by [`IpcCompressionWriter::write_batches_coalesced`]
+/// oversized partition chunk), as source-batch slices to be serialized
 /// without gathering them first. Runs of one group have non-decreasing
-/// partition ids and share one compression block per partition.
+/// partition ids.
 pub struct PartitionRun {
     pub partition_id: usize,
     /// source slices in row order (views into the sorted batches)
     pub pieces: Vec<WriteBatchRequest>,
+}
+
+impl PartitionRun {
+    fn write_to<W: Write>(
+        &self,
+        writer: &mut IpcCompressionWriter<W>,
+        max_batch_rows: usize,
+    ) -> Result<()> {
+        let total_rows: usize = self.pieces.iter().map(|piece| piece.num_rows).sum();
+        if total_rows <= max_batch_rows {
+            return writer.write_batches_coalesced(&self.pieces);
+        }
+
+        let mut batch = Vec::new();
+        let mut batch_rows = 0;
+        for piece in &self.pieces {
+            let mut offset = 0;
+            while offset < piece.num_rows {
+                let num_rows = (piece.num_rows - offset).min(max_batch_rows - batch_rows);
+                let cols = if num_rows == piece.num_rows {
+                    piece.cols.clone()
+                } else {
+                    piece
+                        .cols
+                        .iter()
+                        .map(|col| col.slice(offset, num_rows))
+                        .collect()
+                };
+                batch.push(WriteBatchRequest { num_rows, cols });
+                offset += num_rows;
+                batch_rows += num_rows;
+                if batch_rows == max_batch_rows {
+                    writer.write_batches_coalesced(&batch)?;
+                    batch.clear();
+                    batch_rows = 0;
+                }
+            }
+        }
+        if !batch.is_empty() {
+            writer.write_batches_coalesced(&batch)?;
+        }
+        Ok(())
+    }
 }
 
 /// A group of partitions returned by
@@ -391,8 +435,7 @@ impl<'a> PartitionedBatchesIterator<'a> {
             },
         };
 
-        // one group = one logical batch per partition run: consecutive items
-        // of the same partition become one write_batches_coalesced call
+        // group consecutive items of the same partition into one run
         let mut runs: Vec<PartitionRun> = vec![];
         for (part_id, batch_idx, range) in items {
             let piece = WriteBatchRequest {
