@@ -241,15 +241,14 @@ impl BucketGroupBuilder {
             // "nothing to cut" conclusion for as long as it still holds.
             if let (Some(prev_scan_from), Some(prev_tail_bucket)) =
                 (self.last_uncut_scan_from, self.last_uncut_tail_bucket)
-            {
-                if cut_search_still_uncut(
+                && cut_search_still_uncut(
                     prev_scan_from,
                     prev_tail_bucket,
                     cut_estimate,
                     new_tail_bucket,
-                ) {
-                    break;
-                }
+                )
+            {
+                break;
             }
             let bucket_col_idx = self.staging[0].num_columns() - 1;
             let buckets: Vec<i32> = self
