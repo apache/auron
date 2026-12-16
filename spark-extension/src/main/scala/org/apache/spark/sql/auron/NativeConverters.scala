@@ -1333,6 +1333,11 @@ object NativeConverters extends Logging {
           }) =>
         buildExtScalarFunction("Spark_ArraysOverlap", e.children, e.dataType)
       case e: Flatten => buildExtScalarFunction("Spark_ArrayFlatten", e.children, e.dataType)
+      case e: Size =>
+        buildExtScalarFunction(
+          "Spark_Size",
+          Seq(e.child, Literal(e.legacySizeOfNull)),
+          e.dataType)
       case e: MapFromEntries =>
         buildExtScalarFunction(
           "Spark_MapFromEntries",

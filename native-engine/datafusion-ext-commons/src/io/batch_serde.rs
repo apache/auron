@@ -311,8 +311,7 @@ fn combine_bits(parts: impl Iterator<Item = (Buffer, usize, usize)>, total_bits:
 }
 
 /// Copies `len` bits starting at bit `src_offset` of `src` to bit `dst_offset`
-/// of `dst`; byte-aligned runs are copied with memcpy, remaining bits one by
-/// one. Trailing padding bits of `dst` are left 0.
+/// of `dst`; trailing padding bits of `dst` are left 0.
 fn copy_bits(dst: &mut [u8], dst_offset: usize, src: &Buffer, src_offset: usize, len: usize) {
     if len == 0 {
         return;
@@ -321,17 +320,12 @@ fn copy_bits(dst: &mut [u8], dst_offset: usize, src: &Buffer, src_offset: usize,
         let (dst_byte, src_byte) = (dst_offset / 8, src_offset / 8);
         let full_bytes = len / 8;
         dst[dst_byte..dst_byte + full_bytes].copy_from_slice(&src[src_byte..src_byte + full_bytes]);
-        for i in full_bytes * 8..len {
-            if bit_util::get_bit(src, src_offset + i) {
-                bit_util::set_bit(dst, dst_offset + i);
-            }
+        let remainder = len % 8;
+        if remainder != 0 {
+            dst[dst_byte + full_bytes] |= src[src_byte + full_bytes] & ((1u8 << remainder) - 1);
         }
     } else {
-        for i in 0..len {
-            if bit_util::get_bit(src, src_offset + i) {
-                bit_util::set_bit(dst, dst_offset + i);
-            }
-        }
+        bit_util::apply_bitwise_binary_op(dst, dst_offset, src, src_offset, len, |a, b| a | b);
     }
 }
 
@@ -340,16 +334,21 @@ fn set_bits(dst: &mut [u8], dst_offset: usize, len: usize) {
     if len == 0 {
         return;
     }
-    if dst_offset.is_multiple_of(8) {
-        let (dst_byte, full_bytes) = (dst_offset / 8, len / 8);
-        dst[dst_byte..dst_byte + full_bytes].fill(0xff);
-        for i in full_bytes * 8..len {
-            bit_util::set_bit(dst, dst_offset + i);
-        }
-    } else {
-        for i in 0..len {
-            bit_util::set_bit(dst, dst_offset + i);
-        }
+    let mut offset = dst_offset;
+    let mut remaining = len;
+    let bit_offset = offset % 8;
+    if bit_offset != 0 {
+        let head_len = remaining.min(8 - bit_offset);
+        dst[offset / 8] |= ((1u8 << head_len) - 1) << bit_offset;
+        offset += head_len;
+        remaining -= head_len;
+    }
+    let full_bytes = remaining / 8;
+    let byte_offset = offset / 8;
+    dst[byte_offset..byte_offset + full_bytes].fill(0xff);
+    let remainder = remaining % 8;
+    if remainder != 0 {
+        dst[byte_offset + full_bytes] |= (1u8 << remainder) - 1;
     }
 }
 
@@ -939,10 +938,145 @@ mod test {
     use arrow::{array::*, datatypes::*, record_batch::RecordBatch};
     use datafusion::{assert_batches_eq, common::Result};
 
+    use super::{combine_bits, copy_bits, set_bits};
     use crate::io::{
         batch_serde::{WriteBatchRequest, read_batch, write_batch, write_batches_coalesced},
         recover_named_batch,
     };
+
+    #[test]
+    fn test_copy_bits_offsets_and_boundaries() {
+        for pattern in [0u8, 0xff, 0xa5] {
+            let source = arrow::buffer::Buffer::from(
+                (0..34)
+                    .map(|i| pattern.rotate_left(i % 8))
+                    .collect::<Vec<_>>(),
+            )
+            .slice(1);
+            for src_offset in 0..16 {
+                for dst_offset in 0usize..16 {
+                    for len in 0..=160 {
+                        let mut expected = vec![0u8; (dst_offset + len).div_ceil(8) + 2];
+                        for bit in 0..dst_offset {
+                            arrow::util::bit_util::set_bit(&mut expected, bit);
+                        }
+                        let mut actual = expected.clone();
+                        for bit in 0..len {
+                            if arrow::util::bit_util::get_bit(&source, src_offset + bit) {
+                                arrow::util::bit_util::set_bit(&mut expected, dst_offset + bit);
+                            }
+                        }
+                        copy_bits(&mut actual, dst_offset, &source, src_offset, len);
+                        assert_eq!(actual, expected, "{src_offset}, {dst_offset}, {len}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_set_bits_offsets_and_boundaries() {
+        for dst_offset in 0usize..16 {
+            for len in 0..=160 {
+                let mut expected = vec![0u8; (dst_offset + len).div_ceil(8) + 2];
+                for bit in 0..dst_offset {
+                    if bit % 2 == 0 {
+                        arrow::util::bit_util::set_bit(&mut expected, bit);
+                    }
+                }
+                let mut actual = expected.clone();
+                for bit in dst_offset..dst_offset + len {
+                    arrow::util::bit_util::set_bit(&mut expected, bit);
+                }
+                set_bits(&mut actual, dst_offset, len);
+                assert_eq!(actual, expected, "{dst_offset}, {len}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_combine_bits_fragmented_ranges() {
+        let source = arrow::buffer::Buffer::from(vec![0xa5u8; 64]);
+        for offset in 0..8 {
+            for lengths in [vec![0, 1, 7, 64, 0, 3, 65], vec![1; 128], vec![0; 8]] {
+                let total_bits = lengths.iter().sum::<usize>();
+                let mut expected = vec![0u8; total_bits.div_ceil(8)];
+                let mut dst_offset = 0;
+                for &len in &lengths {
+                    for bit in 0..len {
+                        if arrow::util::bit_util::get_bit(&source, offset + bit) {
+                            arrow::util::bit_util::set_bit(&mut expected, dst_offset + bit);
+                        }
+                    }
+                    dst_offset += len;
+                }
+                let actual = combine_bits(
+                    lengths.into_iter().map(|len| (source.clone(), offset, len)),
+                    total_bits,
+                );
+                assert_eq!(actual, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn test_coalesced_bitmaps_with_mixed_nulls() -> Result<()> {
+        let nullable: ArrayRef = Arc::new(Int32Array::from(
+            (0..96)
+                .map(|i| if i % 3 == 0 { None } else { Some(i) })
+                .collect::<Vec<_>>(),
+        ));
+        let non_nullable: ArrayRef = Arc::new(Int32Array::from((0..96).collect::<Vec<_>>()));
+        let boolean: ArrayRef = Arc::new(BooleanArray::from(
+            (0..96).map(|i| i % 3 == 0).collect::<Vec<_>>(),
+        ));
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("int", DataType::Int32, true),
+            Field::new("bool", DataType::Boolean, false),
+        ]));
+        for offset in 0..8 {
+            for len in [0usize, 1, 7, 8, 9, 63, 64, 65] {
+                let requests = [
+                    (nullable.clone(), len),
+                    (non_nullable.clone(), 3),
+                    (nullable.clone(), 9),
+                ]
+                .into_iter()
+                .map(|(array, num_rows)| WriteBatchRequest {
+                    num_rows,
+                    cols: vec![
+                        array.slice(offset, num_rows),
+                        boolean.slice(offset, num_rows),
+                    ],
+                })
+                .collect::<Vec<_>>();
+                let columns = (0..2)
+                    .map(|index| {
+                        let parts = requests
+                            .iter()
+                            .map(|request| request.cols[index].as_ref())
+                            .collect::<Vec<_>>();
+                        Ok(arrow::compute::concat(&parts)?)
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                let expected_batch = RecordBatch::try_new(schema.clone(), columns)?;
+                let mut expected = vec![];
+                write_batch(
+                    expected_batch.num_rows(),
+                    expected_batch.columns(),
+                    &mut expected,
+                )?;
+                let mut actual = vec![];
+                write_batches_coalesced(&requests, &mut actual)?;
+                assert_eq!(actual, expected);
+                let (num_rows, cols) =
+                    read_batch(&mut Cursor::new(actual), &schema)?.expect("non-empty");
+                assert_eq!(num_rows, expected_batch.num_rows());
+                assert_eq!(RecordBatch::try_new(schema.clone(), cols)?, expected_batch);
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn test_write_batches_coalesced_matches_concat() -> Result<()> {

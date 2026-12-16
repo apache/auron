@@ -1,0 +1,679 @@
+Subject: [PATCH] Add whole-document validation for multi-path JSON extraction
+
+Auron needs to distinguish missing fields in valid JSON from a native parse
+failure. Use the DOM scanner to validate skipped values and return only the
+requested value ranges. Preserve first-key lookups and the original input
+spelling. The callback exposes decoded strings before parser scratch is released.
+Each selected object tracks duplicate sibling keys using their compiled bit positions.
+
+Based on cloudwego/sonic-rs v0.5.10 (7eca25c81884264043eb5434c1fa3fcba49600b1).
+
+diff --git a/src/lib.rs b/src/lib.rs
+index 3a3808e5886a2588f834e8d5c5c24e709a34f433..657a11570f3a743c64f7ae412d252b5053793a4f 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -23,6 +23,7 @@ pub use ::faststr::FastStr;
+ pub use ::serde::{Deserialize, Serialize};
+ #[doc(inline)]
+ pub use reader::Read;
++pub use parser::projection::{get_many_strict, get_many_strict_with};
+
+ #[doc(inline)]
+ pub use crate::error::{Error, Result};
+diff --git a/src/parser.rs b/src/parser.rs
+index 4fe3710957be827ee312762caf7c2f3ef8a3648c..212637962670a063a39fce55f8e6ed135e4ee1d0 100644
+--- a/src/parser.rs
++++ b/src/parser.rs
+@@ -1,3 +1,5 @@
++pub(crate) mod projection;
++
+ use std::{
+     borrow::Cow,
+     collections::HashMap,
+@@ -336,7 +338,7 @@ where
+     /// Parse a JSON string and visit it.
+     /// When `strbuf` is Some, copies into the buffer (owned, calls visit_str).
+     /// When `strbuf` is None, parses inplace zero-copy (calls visit_borrowed_str).
+-    #[inline(always)]
++    #[cfg_attr(not(debug_assertions), inline(always))]
+     fn parse_string_visit<V>(&mut self, vis: &mut V, strbuf: Option<&mut Vec<u8>>) -> Result<()>
+     where
+         V: JsonVisitor<'de>,
+@@ -394,7 +396,7 @@ where
+     }
+
+     /// Parse a number. When `inplace` is true, visits as borrowed raw number.
+-    #[inline(always)]
++    #[cfg_attr(not(debug_assertions), inline(always))]
+     fn parse_number_visit<V>(&mut self, first: u8, vis: &mut V, inplace: bool) -> Result<()>
+     where
+         V: JsonVisitor<'de>,
+@@ -1321,7 +1323,8 @@ where
+         perr!(self, EofWhileParsing)
+     }
+
+-    #[inline(always)]
++    // Keep SIMD temporaries out of recursive container frames in debug builds.
++    #[cfg_attr(not(debug_assertions), inline(always))]
+     pub fn skip_space(&mut self) -> Option<u8> {
+         let reader = &mut self.read;
+         // fast path 1: for nospace or single space
+diff --git a/src/parser/projection.rs b/src/parser/projection.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..116dcf92825a0970c717c807739655745caf84e7
+--- /dev/null
++++ b/src/parser/projection.rs
+@@ -0,0 +1,250 @@
++// Licensed to the Apache Software Foundation (ASF) under one or more
++// contributor license agreements.  See the NOTICE file distributed with
++// this work for additional information regarding copyright ownership.
++// The ASF licenses this file to You under the Apache License, Version 2.0
++// (the "License"); you may not use this file except in compliance with
++// the License.  You may obtain a copy of the License at
++//
++//    http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++use std::ops::Range;
++
++use super::{
++    EofWhileParsing, ExpectObjectKeyOrEnd, ExpectedArrayCommaOrEnd, ExpectedObjectCommaOrEnd,
++    Parser, RecursionLimitExceeded, UnexpectedVisitType,
++};
++use crate::{
++    pointer::tree::{PointerTreeInner, PointerTreeNode},
++    reader::{PaddedSliceRead, Reader},
++    value::visitor::JsonVisitor,
++    PointerTree, Result,
++};
++
++const MAX_PATH_DEPTH: usize = 32;
++// Bound recursive validation of unmatched subtrees on worker threads.
++const MAX_DOCUMENT_DEPTH: usize = 64;
++
++/// Return the byte ranges selected by `tree` after validating the entire JSON input.
++///
++/// The result follows path insertion order. Missing keys and out-of-bounds indices
++/// produce `None`. For repeated object keys, only the first value is selected.
++/// Returned ranges refer to the original string, preserving escapes and whitespace
++/// within values. A scalar has no descendants and an array index applied to an
++/// object has no match. Applying an object key to an array returns a type
++/// mismatch, allowing callers with implicit array traversal to retry. Matching
++/// traverses at most 32 containers. Subtrees validated without further matching
++/// can extend to a total document depth of 64 containers.
++///
++/// ```
++/// let mut paths = sonic_rs::PointerTree::new();
++/// paths.add_path(["user", "id"]);
++/// let json = r#"{"user":{"id":42},"unused":null}"#;
++/// let ranges = sonic_rs::get_many_strict(json, &paths).unwrap();
++/// assert_eq!(&json[ranges[0].clone().unwrap()], "42");
++/// assert!(sonic_rs::get_many_strict(r#"{"user":{"id":42},"unused":}"#, &paths).is_err());
++/// ```
++pub fn get_many_strict(json: &str, tree: &PointerTree) -> Result<Vec<Option<Range<usize>>>> {
++    get_many_strict_with(json, tree, |range, _| range)
++}
++
++/// Materialize each selected slot using its range and, for strings containing
++/// escapes, its decoded text. The text is borrowed from temporary parser storage.
++/// The callback can run before a later syntax error causes the call to return `Err`.
++pub fn get_many_strict_with<T>(
++    json: &str,
++    tree: &PointerTree,
++    keep: impl FnMut(Range<usize>, Option<&str>) -> T,
++) -> Result<Vec<Option<T>>> {
++    let mut buffer = PaddedSliceRead::padded_buffer(json.as_bytes());
++    let reader = PaddedSliceRead::new(&mut buffer, json.as_bytes());
++    let mut parser = Parser::new(reader);
++    let mut output = Selected {
++        values: (0..tree.size()).map(|_| None).collect(),
++        keep,
++    };
++    let first = parser
++        .skip_space()
++        .ok_or_else(|| parser.error(EofWhileParsing))?;
++    parser.select(first, &tree.root, &mut output, MAX_DOCUMENT_DEPTH)?;
++    parser.parse_trailing()?;
++    Ok(output.values)
++}
++
++struct Selected<T, F> {
++    values: Vec<Option<T>>,
++    keep: F,
++}
++
++struct Skip {
++    remaining_depth: usize,
++}
++
++impl<'de> JsonVisitor<'de> for Skip {
++    fn visit_null(&mut self) -> bool {
++        true
++    }
++    fn visit_bool(&mut self, _: bool) -> bool {
++        true
++    }
++    fn visit_u64(&mut self, _: u64) -> bool {
++        true
++    }
++    fn visit_i64(&mut self, _: i64) -> bool {
++        true
++    }
++    fn visit_f64(&mut self, _: f64) -> bool {
++        true
++    }
++    fn visit_borrowed_str(&mut self, _: &'de str) -> bool {
++        true
++    }
++
++    fn visit_object_start(&mut self, _: usize) -> bool {
++        if self.remaining_depth == 0 {
++            return false;
++        }
++        self.remaining_depth -= 1;
++        true
++    }
++    fn visit_object_end(&mut self, _: usize) -> bool {
++        self.remaining_depth += 1;
++        true
++    }
++    fn visit_array_start(&mut self, len: usize) -> bool {
++        self.visit_object_start(len)
++    }
++    fn visit_array_end(&mut self, len: usize) -> bool {
++        self.visit_object_end(len)
++    }
++}
++
++struct Key<'a>(&'a str);
++
++impl<'de> JsonVisitor<'de> for Key<'de> {
++    fn visit_borrowed_str(&mut self, key: &'de str) -> bool {
++        self.0 = key;
++        true
++    }
++}
++
++impl Parser<PaddedSliceRead<'_>> {
++    fn select<T>(
++        &mut self,
++        first: u8,
++        node: &PointerTreeNode,
++        out: &mut Selected<T, impl FnMut(Range<usize>, Option<&str>) -> T>,
++        depth: usize,
++    ) -> Result<()> {
++        let start = self.read.index() - 1;
++        let mut decoded = None;
++        match (&node.children, first) {
++            (PointerTreeInner::Key(_), b'{') | (PointerTreeInner::Index(_), b'[')
++                if depth == MAX_DOCUMENT_DEPTH - MAX_PATH_DEPTH =>
++            {
++                return Err(self.error(RecursionLimitExceeded));
++            }
++            (PointerTreeInner::Key(keys), b'{') => {
++                // Only an object's own keys can repeat. The common small tree
++                // tracks all matches in one word, including missing descendants.
++                let mut first_word = [0u64];
++                let mut large;
++                let seen: &mut [u64] = if keys.len() <= 64 {
++                    &mut first_word
++                } else {
++                    large = vec![0; keys.len().div_ceil(64)];
++                    &mut large
++                };
++                let mut next = self.skip_space();
++                if next != Some(b'}') {
++                    loop {
++                        if next != Some(b'"') {
++                            return Err(self.error(ExpectObjectKeyOrEnd));
++                        }
++                        let mut key = Key("");
++                        self.parse_key_scalar(&mut key)?;
++                        self.parse_object_clo()?;
++                        let child = keys.get(key.0).filter(|n| {
++                            let word = &mut seen[n.key_index / 64];
++                            let mask = 1 << (n.key_index % 64);
++                            let first = *word & mask == 0;
++                            *word |= mask;
++                            first
++                        });
++                        self.select_child(child, out, depth - 1)?;
++                        match self.skip_space() {
++                            Some(b'}') => break,
++                            Some(b',') => next = self.skip_space(),
++                            _ => return Err(self.error(ExpectedObjectCommaOrEnd)),
++                        }
++                    }
++                }
++            }
++            (PointerTreeInner::Index(indices), b'[') => {
++                if self.skip_space_peek() == Some(b']') {
++                    self.read.eat(1);
++                } else {
++                    let mut index = 0;
++                    loop {
++                        self.select_child(indices.get(&index), out, depth - 1)?;
++                        match self.skip_space() {
++                            Some(b']') => break,
++                            Some(b',') => index += 1,
++                            _ => return Err(self.error(ExpectedArrayCommaOrEnd)),
++                        }
++                    }
++                }
++            }
++            (PointerTreeInner::Key(_), b'[') => return Err(self.error(UnexpectedVisitType)),
++            (_, b'"') if !node.order.is_empty() => {
++                let mut text = Key("");
++                self.parse_string_visit(&mut text, None)?;
++                // Every JSON escape occupies more bytes than its decoded UTF-8.
++                if text.0.len() != self.read.index() - start - 2 {
++                    decoded = Some(text.0);
++                }
++            }
++            _ => self.dispatch_value(
++                Some(first),
++                &mut Skip {
++                    remaining_depth: depth,
++                },
++                &mut None,
++            )?,
++        }
++        for &slot in &node.order {
++            out.values[slot] = Some((out.keep)(start..self.read.index(), decoded));
++        }
++        Ok(())
++    }
++
++    fn select_child<T>(
++        &mut self,
++        child: Option<&PointerTreeNode>,
++        out: &mut Selected<T, impl FnMut(Range<usize>, Option<&str>) -> T>,
++        depth: usize,
++    ) -> Result<()> {
++        let first = self
++            .skip_space()
++            .ok_or_else(|| self.error(EofWhileParsing))?;
++        if let Some(node) = child {
++            self.select(first, node, out, depth)
++        } else {
++            self.dispatch_value(
++                Some(first),
++                &mut Skip {
++                    remaining_depth: depth,
++                },
++                &mut None,
++            )
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests;
+diff --git a/src/parser/projection/tests.rs b/src/parser/projection/tests.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..438993c79e1b2b4cd630ed99320a59a824106d49
+--- /dev/null
++++ b/src/parser/projection/tests.rs
+@@ -0,0 +1,221 @@
++// Licensed to the Apache Software Foundation (ASF) under one or more
++// contributor license agreements.  See the NOTICE file distributed with
++// this work for additional information regarding copyright ownership.
++// The ASF licenses this file to You under the Apache License, Version 2.0
++// (the "License"); you may not use this file except in compliance with
++// the License.  You may obtain a copy of the License at
++//
++//    http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++use crate::{get_many_strict, pointer, PointerTree, Value};
++
++#[test]
++fn ranges_follow_path_order_and_preserve_original_spelling() {
++    let mut paths = PointerTree::new();
++    paths.add_path(["obj", "y"]);
++    paths.add_path(["obj"]);
++    paths.add_path(["obj", "y"]);
++    paths.add_path(pointer!["arr", 1, "z"]);
++    paths.add_path(pointer!["arr", 10]);
++    paths.add_path(["missing"]);
++    paths.add_path(pointer![]);
++    let json = r#" { "obj": { "y" : "\u0041" }, "arr" : [1, {"z": false}] } "#;
++    let actual: Vec<_> = get_many_strict(json, &paths)
++        .unwrap()
++        .into_iter()
++        .map(|r| r.map(|r| &json[r]))
++        .collect();
++    assert_eq!(
++        actual,
++        [
++            Some(r#""\u0041""#),
++            Some(r#"{ "y" : "\u0041" }"#),
++            Some(r#""\u0041""#),
++            Some("false"),
++            None,
++            None,
++            Some(json.trim()),
++        ]
++    );
++}
++
++#[test]
++fn keeps_first_key_even_when_children_are_missing() {
++    let mut paths = PointerTree::new();
++    paths.add_path(["a", "x"]);
++    paths.add_path(["a", "b"]);
++    paths.add_path(["c"]);
++    let json = r#"{"a":{"b":0,"b":1}, "\u0061":{"x":9}, "c":42}"#;
++    let out = get_many_strict(json, &paths).unwrap();
++    assert!(out[0].is_none());
++    assert_eq!(&json[out[1].clone().unwrap()], "0");
++    assert_eq!(&json[out[2].clone().unwrap()], "42");
++    for json in ["{}", r#"{"a":null}"#, r#"{"a":"scalar"}"#] {
++        assert_eq!(get_many_strict(json, &paths).unwrap(), vec![None; 3]);
++    }
++}
++
++#[test]
++fn validates_skipped_content_and_the_entire_suffix() {
++    let mut paths = PointerTree::new();
++    paths.add_path(["ok"]);
++    for json in [
++        r#"{"ok":1,"other":"\uD800"}"#,
++        r#"{"ok":1,"other":"\uQQQQ"}"#,
++        r#"{"ok":1,"other":[1e9999]}"#,
++        r#"{"ok":1,"other":[2,]}"#,
++        r#"{"ok":1,"ok":[1,]}"#,
++        r#"{"ok":1}null"#,
++        r#"{"ok":1,"other":"unterminated"#,
++        r#"{"ok":1,}"#,
++        "",
++    ] {
++        assert!(crate::from_str::<Value>(json).is_err(), "{json}");
++        assert!(get_many_strict(json, &paths).is_err(), "{json}");
++    }
++}
++
++#[test]
++fn reports_shape_conflicts_and_limits_nesting() {
++    let mut paths = PointerTree::new();
++    assert!(paths.try_add_path(["a", "b"]));
++    assert!(!paths.try_add_path(pointer!["a", 0]));
++    assert_eq!(paths.size(), 1);
++    assert!(paths.try_add_path(pointer!["b", 1]));
++    assert!(get_many_strict(r#"{"a":[{"b":1}]}"#, &paths)
++        .unwrap_err()
++        .is_unmatched_type());
++    assert!(get_many_strict(
++        &format!(
++            "{{\"b\":true,\"deep\":{}0{}}}",
++            "[".repeat(512),
++            "]".repeat(512)
++        ),
++        &paths
++    )
++    .is_err());
++    assert_eq!(
++        get_many_strict(r#"{"b":{}}"#, &paths).unwrap(),
++        vec![None; 2]
++    );
++}
++
++#[test]
++fn checks_truncated_padded_inputs() {
++    let mut paths = PointerTree::new();
++    paths.add_path(["selected", "café"]);
++    let json = r#"{"selected":{"café":"escaped \"quote\" and \uD83D\uDE00"},"later":[null,2.5e1,{"key":"long string field value"}]}"#;
++    let out = get_many_strict(json, &paths).unwrap();
++    assert_eq!(
++        &json[out[0].clone().unwrap()],
++        r#""escaped \"quote\" and \uD83D\uDE00""#
++    );
++    for (end, _) in json.char_indices() {
++        assert!(
++            get_many_strict(&json[..end], &paths).is_err(),
++            "prefix {end}"
++        );
++    }
++}
++
++#[test]
++fn keeps_first_key_across_bitmap_words_and_nested_objects() {
++    let mut paths = PointerTree::new();
++    let mut fields = Vec::new();
++    for i in 0..130 {
++        paths.add_path([format!("k{i}").as_str(), "id"]);
++        fields.push(format!(r#""k{i}":{{"id":{i},"id":null}}"#));
++        fields.push(format!(r#""k{i}":null"#));
++    }
++    let json = format!("{{{}}}", fields.join(","));
++    let found = get_many_strict(&json, &paths).unwrap();
++    for (i, value) in found.into_iter().enumerate() {
++        assert_eq!(&json[value.unwrap()], i.to_string());
++    }
++}
++
++#[test]
++fn bounds_matched_and_skipped_containers_separately() {
++    std::thread::Builder::new()
++        .stack_size(1024 * 1024)
++        .spawn(|| {
++            let mut paths = PointerTree::new();
++            paths.add_path(["ok"]);
++            for depth in [32, 40, 63, 64, 65] {
++                for (open, close) in [("[", "]"), (r#"{"k":"#, "}")] {
++                    // The outer object consumes one level of the total budget.
++                    let json = format!(
++                        r#"{{"ignored":{}0{},"ok":17}}"#,
++                        open.repeat(depth - 1),
++                        close.repeat(depth - 1)
++                    );
++                    let result = get_many_strict(&json, &paths);
++                    if depth <= 64 {
++                        assert_eq!(&json[result.unwrap()[0].clone().unwrap()], "17");
++                    } else {
++                        assert!(result.is_err());
++                    }
++                }
++            }
++
++            for depth in [32, 33] {
++                let mut matched = PointerTree::new();
++                matched.add_path(vec!["k"; depth]);
++                for terminal in ["0", "[0]", r#"{"a":[0]}"#] {
++                    let json = format!(
++                        "{}{terminal}{}",
++                        r#"{"k":"#.repeat(depth),
++                        "}".repeat(depth)
++                    );
++                    let result = get_many_strict(&json, &matched);
++                    if depth <= 32 {
++                        assert_eq!(&json[result.unwrap()[0].clone().unwrap()], terminal);
++                    } else {
++                        assert!(result.is_err());
++                    }
++                }
++            }
++        })
++        .unwrap()
++        .join()
++        .unwrap();
++}
++
++#[test]
++fn validates_deep_skipped_scalars_and_the_suffix() {
++    let mut paths = PointerTree::new();
++    paths.add_path(["ok"]);
++    let nested = |leaf: &str, suffix: &str| {
++        format!(
++            r#"{{"ok":17,"ignored":{}{leaf}{}}}{suffix}"#,
++            r#"{"key":["#.repeat(24),
++            "]}".repeat(24),
++        )
++    };
++    let valid = nested(
++        r#"[null, {}, [], {"escaped\u006bey": true, "b": [false, "x\ny"]}]"#,
++        "",
++    );
++    let out = get_many_strict(&valid, &paths).unwrap();
++    assert_eq!(&valid[out[0].clone().unwrap()], "17");
++    for (leaf, suffix) in [
++        (r#""\uD800""#, ""),
++        ("1e9999", ""),
++        ("[1,]", ""),
++        ("[0 1]", ""),
++        (r#"{"a":1,}"#, ""),
++        (r#"{"a" 1}"#, ""),
++        (r#"{"a":1]"#, ""),
++        (r#"{"\uD800":0}"#, ""),
++        ("0", "x"),
++    ] {
++        let json = nested(leaf, suffix);
++        assert!(get_many_strict(&json, &paths).is_err());
++    }
++}
+diff --git a/src/pointer/tree.rs b/src/pointer/tree.rs
+index dcbdd58f794703af8b9e427e6b20a58f737203ef..479a434f39a44f365c091b41f2ce3fc5f570fe69 100644
+--- a/src/pointer/tree.rs
++++ b/src/pointer/tree.rs
+@@ -66,8 +66,24 @@ impl PointerTree {
+     where
+         Path::Item: Index,
+     {
+-        self.root.add_path(path, self.size);
+-        self.size += 1;
++        assert!(
++            self.try_add_path(path),
++            "conflicting object and array pointers"
++        );
++    }
++
++    /// Add a path unless an existing prefix requires a different container
++    /// type. A conflict leaves the tree unchanged.
++    pub fn try_add_path<Path: IntoIterator>(&mut self, path: Path) -> bool
++    where
++        Path::Item: Index,
++    {
++        if self.root.add_path(path, self.size) {
++            self.size += 1;
++            true
++        } else {
++            false
++        }
+     }
+
+     /// the count of nodes
+@@ -87,12 +103,13 @@ pub(crate) enum PointerTreeInner {
+ // Note: support the repeat path
+ #[derive(Debug, Default)]
+ pub(crate) struct PointerTreeNode {
++    pub(crate) key_index: usize,
+     pub(crate) order: Vec<usize>,
+     pub(crate) children: PointerTreeInner,
+ }
+
+ impl PointerTreeNode {
+-    pub fn add_path<Path: IntoIterator>(&mut self, path: Path, order: usize)
++    pub fn add_path<Path: IntoIterator>(&mut self, path: Path, order: usize) -> bool
+     where
+         Path::Item: Index,
+     {
+@@ -103,31 +120,28 @@ impl PointerTreeNode {
+                 if matches!(cur.children, PointerTreeInner::Empty) {
+                     cur.children = PointerTreeInner::Key(HashMap::new());
+                 }
+-                cur = cur.insert_key(key)
++                let PointerTreeInner::Key(keys) = &mut cur.children else {
++                    return false;
++                };
++                let key_index = keys.len();
++                cur = keys
++                    .entry(FastStr::new(key))
++                    .or_insert_with(|| PointerTreeNode {
++                        key_index,
++                        ..Default::default()
++                    });
+             } else if let Some(index) = p.as_index() {
+                 if matches!(cur.children, PointerTreeInner::Empty) {
+                     cur.children = PointerTreeInner::Index(HashMap::new());
+                 }
+-                cur = cur.insert_index(index)
++                let PointerTreeInner::Index(indices) = &mut cur.children else {
++                    return false;
++                };
++                cur = indices.entry(index).or_default();
+             }
+         }
+         cur.order.push(order);
+-    }
+-
+-    fn insert_key(&mut self, key: &str) -> &mut Self {
+-        if let PointerTreeInner::Key(mkey) = &mut self.children {
+-            mkey.entry(FastStr::new(key)).or_insert(Self::default())
+-        } else {
+-            unreachable!()
+-        }
+-    }
+-
+-    fn insert_index(&mut self, idx: usize) -> &mut Self {
+-        if let PointerTreeInner::Index(midx) = &mut self.children {
+-            midx.entry(idx).or_insert(Self::default())
+-        } else {
+-            unreachable!()
+-        }
++        true
+     }
+ }
+
+diff --git a/src/reader.rs b/src/reader.rs
+index 80726981fa93a5773550ca844327252c7dc48e43..2efb205ecaa61955da59bfe1438604b43ddf4cf9 100644
+--- a/src/reader.rs
++++ b/src/reader.rs
+@@ -313,6 +313,14 @@ pub(crate) struct PaddedSliceRead<'a> {
+
+ impl<'a> PaddedSliceRead<'a> {
+     const PADDING_SIZE: usize = 64;
++    pub(crate) fn padded_buffer(json: &[u8]) -> Vec<u8> {
++        let mut buffer = Vec::with_capacity(json.len() + Self::PADDING_SIZE);
++        buffer.extend_from_slice(json);
++        buffer.extend_from_slice(b"x\"x");
++        buffer.extend_from_slice(&[0; Self::PADDING_SIZE - 3]);
++        buffer
++    }
++
+     pub fn new(buffer: &'a mut [u8], json: &'a [u8]) -> Self {
+         // Use as_mut_ptr() to preserve provenance over the entire buffer slice.
+         // NonNull::from(&mut buffer[0]) would narrow provenance to a single byte.
+diff --git a/src/value/node.rs b/src/value/node.rs
+index 386aca87026cde7c08a3f4932d9f10e00e72751f..a7f0295acb9163e6fb2c92cb20a3513b08f62c4c 100644
+--- a/src/value/node.rs
++++ b/src/value/node.rs
+@@ -998,7 +998,6 @@ impl JsonValueMutTrait for Value {
+ }
+
+ impl Value {
+-    const PADDING_SIZE: usize = 64;
+     pub(crate) const HEAD_NODE_COUNT: usize = 1;
+
+     /// Create a new `null` Value. It is also the default value of `Value`.
+@@ -1464,10 +1463,7 @@ impl Value {
+         // Arc::increment_strong_count in pack_shared can recover it
+         // via with_exposed_provenance.
+         Arc::as_ptr(&shared).expose_provenance();
+-        let mut buffer = Vec::with_capacity(json.len() + Self::PADDING_SIZE);
+-        buffer.extend_from_slice(json);
+-        buffer.extend_from_slice(&b"x\"x"[..]);
+-        buffer.extend_from_slice(&[0; 61]);
++        let mut buffer = PaddedSliceRead::padded_buffer(json);
+
+         let smut = Arc::get_mut(&mut shared).unwrap();
+         let slice = PaddedSliceRead::new(buffer.as_mut_slice(), json);

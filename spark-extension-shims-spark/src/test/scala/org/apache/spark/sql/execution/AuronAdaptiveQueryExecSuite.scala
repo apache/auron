@@ -18,10 +18,13 @@ package org.apache.spark.sql.execution
 
 import org.apache.spark.sql.AuronQueryTest
 
-import org.apache.auron.{sparkverEnableMembers, BaseAuronSQLSuite}
+import org.apache.auron.{sparkverEnableMembers, AuronSQLTestHelper, BaseAuronSQLSuite}
 
 @sparkverEnableMembers("3.5 / 4.0 / 4.1")
-class AuronAdaptiveQueryExecSuite extends AuronQueryTest with BaseAuronSQLSuite {
+class AuronAdaptiveQueryExecSuite
+    extends AuronQueryTest
+    with BaseAuronSQLSuite
+    with AuronSQLTestHelper {
 
   import org.apache.spark.scheduler.{SparkListener, SparkListenerEvent}
   import org.apache.spark.sql.execution.adaptive.{AdaptiveSparkPlanExec, AQEShuffleReadExec}
@@ -71,6 +74,46 @@ class AuronAdaptiveQueryExecSuite extends AuronQueryTest with BaseAuronSQLSuite 
         // no skewed partition should be optimized
         withSQLConf(SQLConf.ADVISORY_PARTITION_SIZE_IN_BYTES.key -> "10000") {
           checkPartitionNumber("SELECT /*+ REBALANCE(c1) */ * FROM v", 0, 1)
+        }
+      }
+    }
+  }
+
+  test("forced shuffled hash join reads runtime sizes through native shuffle wrappers") {
+    import org.apache.spark.sql.Row
+    import org.apache.spark.sql.auron.AuronConverters.ForceNativeExecutionWrapperBase
+    import org.apache.spark.sql.auron.join.JoinBuildSides.JoinBuildRight
+    import org.apache.spark.sql.execution.auron.plan.NativeShuffledHashJoinBase
+
+    withSparkConf("spark.auron.forceShuffledHashJoin" -> "true") {
+      withSQLConf(
+        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "true",
+        SQLConf.COALESCE_PARTITIONS_ENABLED.key -> "true",
+        SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1",
+        SQLConf.SHUFFLE_PARTITIONS.key -> "5",
+        SQLConf.COALESCE_PARTITIONS_MIN_PARTITION_NUM.key -> "1") {
+        withTable("runtime_build_left", "runtime_build_right") {
+          sql("CREATE TABLE runtime_build_left USING parquet AS SELECT id FROM range(1000)")
+          sql("""
+              |CREATE TABLE runtime_build_right USING parquet AS
+              |SELECT id, id % 100000 AS marker FROM range(100000)
+              |""".stripMargin)
+          val df = sql("""
+              |SELECT /*+ MERGE(l, r) */ l.id
+              |FROM runtime_build_left l JOIN runtime_build_right r ON l.id = r.id
+              |WHERE r.marker = 0
+              |""".stripMargin)
+          checkAnswer(df, Seq(Row(0L)))
+          val plan = df.queryExecution.executedPlan
+            .asInstanceOf[AdaptiveSparkPlanExec]
+            .executedPlan
+          val joins = collect(plan) { case join: NativeShuffledHashJoinBase => join }
+          assert(joins.size == 1, s"expected one native shuffled hash join:\n$plan")
+          assert(joins.head.productIterator.contains(JoinBuildRight), s"wrong build side:\n$plan")
+          assert(collect(plan) { case read: AQEShuffleReadExec => read }.nonEmpty)
+          assert(collect(plan) { case wrapper: ForceNativeExecutionWrapperBase =>
+            wrapper
+          }.nonEmpty)
         }
       }
     }

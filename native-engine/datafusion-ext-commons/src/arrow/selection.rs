@@ -153,12 +153,17 @@ pub fn create_array_interleaver<I: InterleaveIndex>(
         T: ArrowPrimitiveType,
         I: InterleaveIndex,
         const WITH_PREFETCHING: bool,
+        const HAS_NULLS: bool,
     >(
         interleaver: &Interleave<PrimitiveArray<T>>,
         indices: &[I],
         dt: &DataType,
     ) -> Result<ArrayRef> {
-        let nulls = interleaver.nulls(indices);
+        let nulls = if HAS_NULLS {
+            interleaver.nulls(indices)
+        } else {
+            None
+        };
         let mut values = Vec::with_capacity(indices.len());
 
         for (i, &idx) in indices.iter().enumerate() {
@@ -178,7 +183,7 @@ pub fn create_array_interleaver<I: InterleaveIndex>(
             }
             let (array_idx, value_idx) = (idx.batch_idx(), idx.row_idx());
             let array = &interleaver.arrays[array_idx];
-            if array.is_valid(value_idx) {
+            if !HAS_NULLS || array.is_valid(value_idx) {
                 values.push(array.value(value_idx));
             } else {
                 values.push(Default::default());
@@ -288,13 +293,20 @@ pub fn create_array_interleaver<I: InterleaveIndex>(
                         .collect::<Vec<_>>(),
                 );
                 let dt = $dt.clone();
-                return Ok(Box::new(move |indices| {
-                    if with_prefetching {
-                        interleave_primitive::<_, _, true>(&interleaver, indices, &dt)
-                    } else {
-                        interleave_primitive::<_, _, false>(&interleaver, indices, &dt)
-                    }
-                }));
+                return Ok(match (with_prefetching, interleaver.has_nulls) {
+                    (true, true) => Box::new(move |indices| {
+                        interleave_primitive::<_, _, true, true>(&interleaver, indices, &dt)
+                    }),
+                    (true, false) => Box::new(move |indices| {
+                        interleave_primitive::<_, _, true, false>(&interleaver, indices, &dt)
+                    }),
+                    (false, true) => Box::new(move |indices| {
+                        interleave_primitive::<_, _, false, true>(&interleaver, indices, &dt)
+                    }),
+                    (false, false) => Box::new(move |indices| {
+                        interleave_primitive::<_, _, false, false>(&interleaver, indices, &dt)
+                    }),
+                });
             }};
         }
         downcast_primitive! {
@@ -337,4 +349,104 @@ pub fn create_array_interleaver<I: InterleaveIndex>(
             .collect::<Vec<_>>();
         Ok(arrow::compute::interleave(&value_refs, &indices)?)
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use arrow::array::{Decimal128Array, Float64Array, Int32Array, TimestampMicrosecondArray};
+
+    use super::*;
+
+    fn check_primitive_interleave(arrays: &[ArrayRef]) -> Result<()> {
+        let value_refs = arrays
+            .iter()
+            .map(|array| array.as_ref())
+            .collect::<Vec<_>>();
+        for indices in [
+            vec![],
+            vec![(1usize, 2usize)],
+            vec![(1, 2), (0, 0), (1, 0), (0, 2), (1, 2), (0, 1), (1, 1)],
+        ] {
+            let expected = arrow::compute::interleave(&value_refs, &indices)?;
+            let narrow_indices = indices
+                .iter()
+                .map(|&(batch, row)| (batch as u32, row as u32))
+                .collect::<Vec<_>>();
+            for with_prefetching in [false, true] {
+                let interleaver = create_array_interleaver(arrays, with_prefetching)?;
+                let actual = interleaver(&indices)?;
+                assert_eq!(actual.as_ref(), expected.as_ref());
+                assert_eq!(actual.data_type(), arrays[0].data_type());
+                let interleaver = create_array_interleaver(arrays, with_prefetching)?;
+                let actual = interleaver(&narrow_indices)?;
+                assert_eq!(actual.as_ref(), expected.as_ref());
+                if arrays.iter().all(|array| array.null_count() == 0) {
+                    assert!(actual.nulls().is_none());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_primitive_interleave_without_nulls() -> Result<()> {
+        let first = Int32Array::new(
+            vec![99, 10, 11, 12, 99].into(),
+            Some(NullBuffer::new_valid(5)),
+        );
+        let second = Int32Array::from(vec![99, 20, 21, 22, 99]);
+        check_primitive_interleave(&[Arc::new(first.slice(1, 3)), Arc::new(second.slice(1, 3))])
+    }
+
+    #[test]
+    fn test_primitive_interleave_with_nulls() -> Result<()> {
+        for first in [
+            Int32Array::from(vec![Some(99), Some(10), None, Some(12), None]),
+            Int32Array::from(vec![None; 5]),
+        ] {
+            for second in [
+                Int32Array::from(vec![99, 20, 21, 22, 99]),
+                Int32Array::from(vec![None, Some(20), Some(21), None, Some(99)]),
+            ] {
+                check_primitive_interleave(&[
+                    Arc::new(first.slice(1, 3)),
+                    Arc::new(second.slice(1, 3)),
+                ])?;
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_primitive_interleave_preserves_data_types() -> Result<()> {
+        for has_nulls in [false, true] {
+            let ints = if has_nulls {
+                vec![Some(99), Some(10), None, Some(12), Some(99)]
+            } else {
+                vec![Some(99), Some(10), Some(11), Some(12), Some(99)]
+            };
+            let decimal = Decimal128Array::from(ints.clone()).with_precision_and_scale(20, 4)?;
+            let timestamp = TimestampMicrosecondArray::from(
+                ints.iter()
+                    .map(|value| value.map(|value| value as i64))
+                    .collect::<Vec<_>>(),
+            )
+            .with_timezone("Asia/Shanghai");
+            let float = Float64Array::from(vec![
+                Some(99.0),
+                Some(-0.0),
+                if has_nulls { None } else { Some(f64::INFINITY) },
+                Some(f64::NEG_INFINITY),
+                Some(99.0),
+            ]);
+            for array in [
+                Arc::new(decimal) as ArrayRef,
+                Arc::new(timestamp) as ArrayRef,
+                Arc::new(float) as ArrayRef,
+            ] {
+                check_primitive_interleave(&[array.slice(1, 3), array.slice(1, 3)])?;
+            }
+        }
+        Ok(())
+    }
 }

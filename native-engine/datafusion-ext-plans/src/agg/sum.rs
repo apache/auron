@@ -112,7 +112,12 @@ impl Agg for AggSum {
                     ((acc_idx, partial_arg_idx) in (acc_idx, partial_arg_idx)) => {
                         if partial_arg.is_valid(partial_arg_idx) {
                             let partial_value = partial_arg.value(partial_arg_idx);
-                            accs.update_value(acc_idx, partial_value, |v| v + partial_value);
+                            if accs.raw_valid(acc_idx) {
+                                *accs.raw_value_mut(acc_idx) += partial_value;
+                            } else {
+                                accs.set_raw_valid(acc_idx, true);
+                                *accs.raw_value_mut(acc_idx) = partial_value;
+                            }
                         }
                     }
                 }
@@ -138,8 +143,19 @@ impl Agg for AggSum {
                 let merging_accs = downcast_any!(merging_accs, mut AccPrimColumn<_>)?;
                 idx_for_zipped! {
                     ((acc_idx, merging_acc_idx) in (acc_idx, merging_acc_idx)) => {
-                        if let Some(merging_value) = merging_accs.value(merging_acc_idx) {
-                            accs.update_value(acc_idx, merging_value, |v| v + merging_value);
+                        let acc_valid = accs.raw_valid(acc_idx);
+                        let merging_acc_valid = merging_accs.raw_valid(merging_acc_idx);
+                        match (merging_acc_valid as u8) << 1 | acc_valid as u8 {
+                            0b10 => {
+                                accs.set_raw_valid(acc_idx, true);
+                                *accs.raw_value_mut(acc_idx) =
+                                    merging_accs.raw_value(merging_acc_idx);
+                            }
+                            0b11 => {
+                                *accs.raw_value_mut(acc_idx) +=
+                                    merging_accs.raw_value(merging_acc_idx);
+                            }
+                            _ => {}
                         }
                     }
                 }

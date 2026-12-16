@@ -705,6 +705,16 @@ mod test {
         let task_ctx = session_ctx.task_ctx();
         let output_final = agg_exec_final.execute(0, task_ctx)?;
         let batches = datafusion::physical_plan::common::collect(output_final).await?;
+        for metrics in [
+            agg_exec_final.metrics().expect("final metrics"),
+            agg_exec_final.children()[0]
+                .metrics()
+                .expect("partial metrics"),
+        ] {
+            for name in ["hashing_time", "aggregating_time"] {
+                assert!(metrics.sum_by_name(name).expect(name).as_usize() > 0);
+            }
+        }
         let expected = vec![
             "+---+--------------+--------------+--------------+--------------+----------------+----------------------+---------------------+--------------------------+-------------------------+------------------+",
             "| c | agg_expr_sum | agg_expr_avg | agg_expr_max | agg_expr_min | agg_expr_count | agg_expr_collectlist | agg_expr_collectset | agg_expr_collectlist_nil | agg_expr_collectset_nil | agg_agg_firstign |",

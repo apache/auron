@@ -191,7 +191,72 @@ case class NativeShuffleExchangeExec(
               context,
               partition)
         }
-        writer.stop(true).get
+        val mapStatus = writer.stop(true).get
+        maybeInitiateShufflePush(dep, mapId, partition, writer)
+        mapStatus
+      }
+
+      // Push-based shuffle (SPARK-32923) is only wired up for map-side pushing on Spark
+      // versions whose AuronShuffleManager#getReader also understands merged shuffle blocks
+      // (see AuronShuffleManager.getReader's push-based branch, 3.2+). Native shuffle bypasses
+      // Spark's built-in ShuffleWriteProcessor#write entirely (see internalWrite above), so
+      // without this, ShuffleBlockPusher.initiateBlockPush is never triggered and push-based
+      // shuffle silently falls back to plain fetch, even when enabled and otherwise eligible.
+      @sparkver("3.2 / 3.3 / 3.4 / 3.5 / 4.0 / 4.1 / 4.2")
+      private def maybeInitiateShufflePush(
+          dep: ShuffleDependency[_, _, _],
+          mapId: Long,
+          partition: Partition,
+          writer: org.apache.spark.shuffle.ShuffleWriter[_, _]): Unit = {
+        import org.apache.spark.shuffle.{AuronShuffleBlockPusherBridge, IndexShuffleBlockResolver}
+
+        maybeBackfillMergerLocs(dep)
+
+        // Initiate shuffle push process if push based shuffle is enabled. The map task only
+        // converts the shuffle data file into multiple block push requests and delegates the
+        // actual pushing to ShuffleBlockPusher.BLOCK_PUSHER_POOL.
+        if (!dep.shuffleMergeFinalized) {
+          SparkEnv.get.shuffleManager.shuffleBlockResolver match {
+            case resolver: IndexShuffleBlockResolver =>
+              val dataFile = resolver.getDataFile(dep.shuffleId, mapId)
+              AuronShuffleBlockPusherBridge.initiateBlockPush(
+                SparkEnv.get.conf,
+                dataFile,
+                writer.getPartitionLengths(),
+                dep,
+                partition.index)
+            case _ =>
+          }
+        }
+      }
+
+      @sparkver("3.2")
+      @scala.annotation.nowarn("cat=unused")
+      private def maybeBackfillMergerLocs(dep: ShuffleDependency[_, _, _]): Unit = ()
+
+      @sparkver("3.3 / 3.4 / 3.5 / 4.0 / 4.1 / 4.2")
+      private def maybeBackfillMergerLocs(dep: ShuffleDependency[_, _, _]): Unit = {
+        if (dep.shuffleMergeAllowed && dep.getMergerLocs.isEmpty) {
+          val mergerLocs =
+            SparkEnv.get.mapOutputTracker.getShufflePushMergerLocations(dep.shuffleId)
+          if (mergerLocs.nonEmpty) {
+            dep.setMergerLocs(mergerLocs)
+          }
+        }
+      }
+
+      @sparkver("3.0 / 3.1")
+      // all params unused: this variant is a no-op. fully-qualified @nowarn
+      // because the import would itself become unused when this variant is
+      // macro-expanded away on Spark 3.2+
+      @scala.annotation.nowarn("cat=unused")
+      private def maybeInitiateShufflePush(
+          dep: ShuffleDependency[_, _, _],
+          mapId: Long,
+          partition: Partition,
+          writer: org.apache.spark.shuffle.ShuffleWriter[_, _]): Unit = {
+        // Push-based shuffle is not wired up for these Spark versions in AuronShuffleManager's
+        // getReader, so there is nothing to push here either.
       }
     }
   }
