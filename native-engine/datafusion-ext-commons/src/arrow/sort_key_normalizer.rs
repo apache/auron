@@ -13,7 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::sync::Arc;
+use std::{borrow::Cow, sync::Arc};
 
 use arrow::{
     array::{
@@ -59,11 +59,26 @@ pub fn contains_floating_point(data_type: &DataType) -> bool {
 /// `arrow::row::RowConverter` produces Spark SQL ordering semantics:
 /// `-Infinity < finite negatives < -0.0 == +0.0 < finite positives < +Infinity < all NaNs`.
 ///
-/// Columns that contain no floating-point types, or contain no `-0.0` /
-/// non-canonical `NaN` values, are returned via cheap `Arc::clone` without
-/// allocation.
-pub fn normalize_sort_columns(columns: &[ArrayRef]) -> Result<Vec<ArrayRef>> {
-    columns.iter().map(normalize_sort_array).collect()
+/// Returns the input slice borrowed when no column needs normalization. When
+/// normalization is needed, unchanged columns retain their existing `Arc`s.
+pub fn normalize_sort_columns(columns: &[ArrayRef]) -> Result<Cow<'_, [ArrayRef]>> {
+    let mut normalized_columns: Option<Vec<ArrayRef>> = None;
+    for (index, column) in columns.iter().enumerate() {
+        let normalized = normalize_sort_array(column)?;
+        if let Some(columns) = &mut normalized_columns {
+            columns.push(normalized);
+        } else if !Arc::ptr_eq(&normalized, column) {
+            let mut normalized_columns_vec = Vec::with_capacity(columns.len());
+            normalized_columns_vec.extend(columns[..index].iter().cloned());
+            normalized_columns_vec.push(normalized);
+            normalized_columns = Some(normalized_columns_vec);
+        }
+    }
+
+    Ok(match normalized_columns {
+        Some(columns) => Cow::Owned(columns),
+        None => Cow::Borrowed(columns),
+    })
 }
 
 /// Normalizes floating-point values in a single sort-key column (scalar or
@@ -310,6 +325,25 @@ mod tests {
         let clean_f32: ArrayRef =
             Arc::new(Float32Array::from(vec![Some(0.0f32), Some(f32::NAN), None]));
         assert!(Arc::ptr_eq(&normalize_sort_array(&clean_f32)?, &clean_f32));
+
+        let columns = vec![Arc::clone(&ints), Arc::clone(&clean_f64), Arc::clone(&clean_f32)];
+        let normalized = normalize_sort_columns(&columns)?;
+        assert!(matches!(normalized, Cow::Borrowed(_)));
+        for (original, normalized) in columns.iter().zip(normalized.iter()) {
+            assert!(Arc::ptr_eq(original, normalized));
+        }
+
+        let negative_nan = f64::from_bits(0xfff8_0000_0000_0000);
+        let dirty_f64: ArrayRef =
+            Arc::new(Float64Array::from(vec![Some(-0.0), Some(negative_nan)]));
+        let columns = vec![Arc::clone(&ints), Arc::clone(&clean_f64), dirty_f64];
+        let normalized = normalize_sort_columns(&columns)?;
+        assert!(matches!(normalized, Cow::Owned(_)));
+        assert!(Arc::ptr_eq(&columns[0], &normalized[0]));
+        assert!(Arc::ptr_eq(&columns[1], &normalized[1]));
+        let normalized_f64 = downcast_any!(&normalized[2], Float64Array)?;
+        assert_eq!(normalized_f64.value(0).to_bits(), 0.0f64.to_bits());
+        assert_eq!(normalized_f64.value(1).to_bits(), f64::NAN.to_bits());
         Ok(())
     }
 
@@ -494,7 +528,8 @@ mod tests {
             Some(neg_nan),
             Some(pos_nan),
         ]));
-        let norm = normalize_sort_columns(&[col])?;
+        let columns = [col];
+        let norm = normalize_sort_columns(&columns)?;
 
         // ASC NULLS FIRST
         let asc = RowConverter::new(vec![SortField::new_with_options(
