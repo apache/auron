@@ -68,6 +68,14 @@ class NativeIcebergPartitioningSuite extends QueryTest with BaseAuronIcebergSuit
     }
   }
 
+  test("planned scan ranges can total more than 2 GiB") {
+    withScan { scan =>
+      withSQLConf("spark.sql.files.minPartitionNum" -> "1") {
+        checkPartitions(scan, ranges("a", 3072, Seq.fill(3)(1024)), Seq(3))
+      }
+    }
+  }
+
   test("partition sizing preserves unsplit file packing") {
     withScan { scan =>
       withSQLConf("spark.sql.files.minPartitionNum" -> "2") {
@@ -134,14 +142,15 @@ class NativeIcebergPartitioningSuite extends QueryTest with BaseAuronIcebergSuit
       tasks: Seq[IcebergNativeScanTask],
       expectedRanges: Seq[Int]): Unit = {
     Seq(FileFormat.PARQUET, FileFormat.ORC).foreach { format =>
-      val rdd = scan
-        .copy(staticPlan = scan.staticPlan.copy(scanTasks = tasks, fileFormat = format))
-        .doExecuteNative()
+      val plannedScan =
+        scan.copy(staticPlan = scan.staticPlan.copy(scanTasks = tasks, fileFormat = format))
+      val rdd = plannedScan.doExecuteNative()
       val partitions = rdd.partitions.map(_.asInstanceOf[FilePartition])
       assert(partitions.map(_.files.length).toSeq == expectedRanges)
       val actualRanges =
         partitions.flatMap(_.files).map(file => (file.filePath.toString, file.start, file.length))
       assert(actualRanges.toSeq.sorted == tasks.map(t => (t.location, t.start, t.length)).sorted)
+      assert(plannedScan.metrics("plannedScanRangeBytes").value == tasks.map(_.length).sum)
 
       partitions.foreach { partition =>
         val nativePlan = rdd.nativePlan(partition, null)
