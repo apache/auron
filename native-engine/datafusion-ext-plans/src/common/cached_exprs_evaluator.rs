@@ -436,7 +436,11 @@ fn transform_to_cached_exprs(exprs: &[PhysicalExprRef]) -> Result<(Vec<PhysicalE
         // A lookup in a short-circuited branch is evaluated on a different
         // selection of rows. Only group lookups visited by this cache.
         if let Some(extract) = expr.downcast_ref::<ScalarFunctionExpr>()
-            && extract.name() == "spark_ext_function_Spark_GetParsedJsonObject"
+            && matches!(
+                extract.name(),
+                "spark_ext_function_Spark_GetParsedJsonObject"
+                    | "spark_ext_function_Spark_HiveGetParsedJsonObject"
+            )
             && let [parse, path] = extract.args()
             && let Some(path) = path.downcast_ref::<Literal>()
             && let ScalarValue::Utf8(Some(path)) = path.value()
@@ -883,8 +887,12 @@ mod tests {
     }
 
     fn extract(parse: &PhysicalExprRef, path: &str) -> Result<PhysicalExprRef> {
+        extract_with("Spark_GetParsedJsonObject", parse, path)
+    }
+
+    fn extract_with(name: &str, parse: &PhysicalExprRef, path: &str) -> Result<PhysicalExprRef> {
         let udf = create_auron_ext_udf(
-            "Spark_GetParsedJsonObject",
+            name,
             0,
             vec![DataType::Binary, DataType::Utf8],
             DataType::Utf8,
@@ -914,7 +922,7 @@ mod tests {
         )?;
         let exprs = [
             extract(&first, "$.a")?,
-            extract(&first, "$.b")?,
+            extract_with("Spark_HiveGetParsedJsonObject", &first, "$.b")?,
             extract(&second, "$.a")?,
             second,
             extract(&third, "$.a")?,

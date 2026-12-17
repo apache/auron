@@ -24,7 +24,7 @@ use arrow::array::StringArray;
 use sonic_rs::{PointerNode, PointerTree};
 
 use super::{
-    HiveGetJsonObjectError, HiveGetJsonObjectEvaluator, HiveGetJsonObjectMatcher,
+    GetJsonObjectError, GetJsonObjectEvaluator, GetJsonObjectMatcher, JsonDialect,
     sonic_value_to_string,
 };
 
@@ -60,7 +60,14 @@ impl JsonProjection {
 
         let mut tree = PointerTree::new();
         for path in &paths {
-            let matchers = HiveGetJsonObjectEvaluator::try_new(path).ok()?.matchers;
+            // Spark and Hive skip different whitespace after a dot.
+            if path.bytes().any(|b| b.is_ascii_whitespace() && b != b' ') {
+                return None;
+            }
+            let matchers = GetJsonObjectEvaluator::try_new(path, JsonDialect::Hive)
+                .or_else(|_| GetJsonObjectEvaluator::try_new(path, JsonDialect::Spark))
+                .ok()?
+                .matchers;
             // The strict scanner traverses at most 32 containers along a matched path.
             if matchers.is_empty() || matchers.len() > 32 {
                 return None;
@@ -68,8 +75,8 @@ impl JsonProjection {
             let nodes = matchers
                 .iter()
                 .map(|matcher| match matcher {
-                    HiveGetJsonObjectMatcher::Child(key) => Some(PointerNode::from(key.as_str())),
-                    HiveGetJsonObjectMatcher::Subscript(index) => Some(PointerNode::from(index)),
+                    GetJsonObjectMatcher::Child(key) => Some(PointerNode::from(key.as_str())),
+                    GetJsonObjectMatcher::Subscript(index) => Some(PointerNode::from(index)),
                     _ => None,
                 })
                 .collect::<Option<Vec<_>>>()?;
@@ -181,13 +188,17 @@ impl ProjectedJson {
         self.source.value(self.row)
     }
 
-    pub(super) fn get(&self, path: &str) -> Result<Option<Cow<'_, str>>, HiveGetJsonObjectError> {
+    pub(super) fn lookup(
+        &self,
+        path: &str,
+        keep_null: bool,
+    ) -> Result<Option<Cow<'_, str>>, GetJsonObjectError> {
         let slot = self
             .paths
             .binary_search_by(|p| p.as_str().cmp(path))
-            .map_err(|_| HiveGetJsonObjectError::InvalidJsonPath)?;
+            .map_err(|_| GetJsonObjectError::InvalidJsonPath)?;
         match &self.values[slot] {
-            Some(ProjectedValue::Raw(range)) => render(&self.source()[range.clone()]),
+            Some(ProjectedValue::Raw(range)) => render(&self.source()[range.clone()], keep_null),
             Some(ProjectedValue::VerbatimArray(range)) => {
                 Ok(Some(Cow::Borrowed(&self.source()[range.clone()])))
             }
@@ -199,17 +210,16 @@ impl ProjectedJson {
 
 // The complete input is already validated. Borrow values in their SQL output
 // form, and deserialize remaining complex values only when the path is read.
-fn render(raw: &str) -> Result<Option<Cow<'_, str>>, HiveGetJsonObjectError> {
+fn render(raw: &str, keep_null: bool) -> Result<Option<Cow<'_, str>>, GetJsonObjectError> {
     match raw.as_bytes() {
-        b"null" => Ok(None),
+        b"null" => Ok(keep_null.then_some(Cow::Borrowed(raw))),
         b"true" | b"false" => Ok(Some(Cow::Borrowed(raw))),
         [b'"', .., b'"'] => Ok(Some(Cow::Borrowed(&raw[1..raw.len() - 1]))),
         digits if digits.len() <= 18 && digits.iter().all(u8::is_ascii_digit) => {
             Ok(Some(Cow::Borrowed(raw)))
         }
         _ => {
-            let value =
-                sonic_rs::from_str(raw).map_err(|_| HiveGetJsonObjectError::InvalidInput)?;
+            let value = sonic_rs::from_str(raw).map_err(|_| GetJsonObjectError::InvalidInput)?;
             Ok(sonic_value_to_string(&value)?.map(Cow::Owned))
         }
     }
@@ -230,7 +240,7 @@ mod tests {
     use super::*;
     use crate::spark_get_json_object::ParsedJsonValue;
 
-    type TestResult = Result<(), HiveGetJsonObjectError>;
+    type TestResult = Result<(), GetJsonObjectError>;
 
     fn direct_projection(paths: &[&str]) -> JsonProjection {
         JsonProjection::from_paths(paths).expect("direct test paths should support projection")
@@ -290,8 +300,13 @@ mod tests {
             assert!(Arc::ptr_eq(&first.source, &second.source));
             (first, second)
         };
-        assert!(matches!(second.get("$.id")?, Some(Cow::Borrowed("91"))));
-        let text = first.get("$.text")?.expect("first row contains text");
+        assert!(matches!(
+            second.lookup("$.id", false)?,
+            Some(Cow::Borrowed("91"))
+        ));
+        let text = first
+            .lookup("$.text", false)?
+            .expect("first row contains text");
         assert!(
             matches!(text, Cow::Borrowed(_)),
             "unescaped string must borrow the input"
@@ -301,7 +316,7 @@ mod tests {
             .find("first")
             .expect("first row contains the unescaped text");
         assert_eq!(text.as_ptr(), first.source()[start..].as_ptr());
-        assert_eq!(second.get("$.rest")?.as_deref(), Some("[3,4]"));
+        assert_eq!(second.lookup("$.rest", false)?.as_deref(), Some("[3,4]"));
         Ok(())
     }
 
@@ -329,10 +344,10 @@ mod tests {
             parse(&projection, json).expect("object with duplicate keys should support projection");
         let full = sonic_rs::from_str(json).expect("fixture should be valid JSON");
         for path in paths {
-            let expected =
-                HiveGetJsonObjectEvaluator::try_new(path)?.evaluate_with_value_sonic(&full)?;
+            let expected = GetJsonObjectEvaluator::try_new(path, JsonDialect::Hive)?
+                .evaluate_with_value_sonic(&full)?;
             assert_eq!(
-                selected.get(path)?.as_deref(),
+                selected.lookup(path, false)?.as_deref(),
                 expected.as_deref(),
                 "{path}"
             );
@@ -340,7 +355,7 @@ mod tests {
         let projection = direct_projection(&["$.a.b"]);
         let escaped = parse(&projection, r#"{"\u0061":{"\u0062":"value"}}"#)
             .expect("escaped field names should support projection");
-        assert_eq!(escaped.get("$.a.b")?.as_deref(), Some("value"));
+        assert_eq!(escaped.lookup("$.a.b", false)?.as_deref(), Some("value"));
         Ok(())
     }
 
@@ -363,7 +378,7 @@ mod tests {
             let projected = parse(&projection, &input)
                 .expect("object with an x field should support projection");
             let actual = projected
-                .get("$.x")?
+                .lookup("$.x", false)?
                 .expect("fixture has a non-null x field");
             let full: sonic_rs::Value =
                 sonic_rs::from_str(raw).expect("fixture should be valid JSON");
@@ -395,12 +410,15 @@ mod tests {
         ] {
             let input = format!("[{raw}]");
             let value = sonic_rs::from_str(&input).expect("fixture should be valid JSON");
-            let expected =
-                HiveGetJsonObjectEvaluator::try_new("$[0]")?.evaluate_with_value_sonic(&value)?;
+            let expected = GetJsonObjectEvaluator::try_new("$[0]", JsonDialect::Hive)?
+                .evaluate_with_value_sonic(&value)?;
             let projected =
                 parse(&projection, &input).expect("root array should support projection");
+            if raw == "null" {
+                assert_eq!(projected.lookup("$[0]", true)?.as_deref(), Some("null"));
+            }
             assert_eq!(
-                projected.get("$[0]")?.as_deref(),
+                projected.lookup("$[0]", false)?.as_deref(),
                 expected.as_deref(),
                 "{raw}"
             );
@@ -428,7 +446,7 @@ mod tests {
             return Err("expected the eager parser for an implicit array lookup");
         };
         assert_eq!(
-            HiveGetJsonObjectEvaluator::try_new("$.a.b")
+            GetJsonObjectEvaluator::try_new("$.a.b", JsonDialect::Hive)
                 .map_err(|_| "invalid test path")?
                 .evaluate_with_value_sonic(&value)
                 .map_err(|_| "eager evaluation of $.a.b failed")?
@@ -452,7 +470,7 @@ mod tests {
         for (path, expected) in [("$.user.id.a", "1"), ("$.user.id.b", "2")] {
             assert_eq!(
                 value
-                    .get(path)
+                    .lookup(path, false)
                     .map_err(|_| "shallow field lookup failed")?
                     .as_deref(),
                 Some(expected),
@@ -487,7 +505,7 @@ mod tests {
         let recovered = (0..64)
             .find_map(|_| batch.parse(&source, 1))
             .expect("a sparse row should restore projection within 64 rows");
-        assert_eq!(recovered.get("$.x")?.as_deref(), Some("17"));
+        assert_eq!(recovered.lookup("$.x", false)?.as_deref(), Some("17"));
         Ok(())
     }
 

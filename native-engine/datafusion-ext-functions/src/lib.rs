@@ -72,6 +72,9 @@ pub fn create_auron_ext_function(
         "Spark_GetParsedJsonObject" => {
             shared_function!(spark_get_json_object::spark_get_parsed_json_object)
         }
+        "Spark_HiveGetParsedJsonObject" => {
+            shared_function!(spark_get_json_object::hive_get_parsed_json_object)
+        }
         "Spark_ArrayDistinct" => shared_function!(spark_array::array_distinct),
         "Spark_ArrayUnion" => shared_function!(spark_array::array_union),
         "Spark_ArrayContains" => shared_function!(spark_array::array_contains),

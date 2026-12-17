@@ -33,6 +33,28 @@ import org.apache.auron.util.{AuronTestUtils, SparkVersionUtil}
 
 class AuronFunctionSuite extends AuronQueryTest with BaseAuronSQLSuite {
 
+  test("get_json_object matches array elements only with an explicit subscript") {
+    withSQLConf("spark.auron.udf.UDFJson.enabled" -> "true") {
+      withTable("t_json_paths") {
+        sql("create table t_json_paths (j string) using parquet")
+        sql("""insert into t_json_paths values ('{"a":[{"b":"one"}]}'),
+            |  ('{"a":[{"b":"one"},{"b":"two"}]}')""".stripMargin)
+        val df = checkSparkAnswerAndOperator("""select get_json_object(j, '$.a.b'),
+            |  get_json_object(j, '$.a[*].b'), get_json_object(j, '$.a[0].b'),
+            |  get_json_object(j, "$['a'][0].b"), get_json_object(j, '$.a[].b')
+            |from t_json_paths""".stripMargin)
+        val project = collectFirst(df.queryExecution.executedPlan) { case p: NativeProjectBase =>
+          p
+        }.get
+        val functions = project.expressions.collect { case Alias(child, _) =>
+          NativeConverters.convertExpr(child).getScalarFunction
+        }
+        assert(functions.map(_.getName) == Seq.fill(5)("Spark_GetParsedJsonObject"))
+        assert(functions.map(_.getArgs(0)).distinct.size == 1)
+      }
+    }
+  }
+
   test("get_json_object with scalar subquery inputs") {
     withSQLConf(
       SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
