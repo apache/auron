@@ -49,6 +49,7 @@ import org.apache.spark.sql.catalyst.expressions.aggregate.AggregateExpression
 import org.apache.spark.sql.catalyst.expressions.aggregate.AggregateFunction
 import org.apache.spark.sql.catalyst.expressions.aggregate.Final
 import org.apache.spark.sql.catalyst.expressions.aggregate.Partial
+import org.apache.spark.sql.catalyst.plans.{Inner, JoinType}
 import org.apache.spark.sql.catalyst.plans.logical.Join
 import org.apache.spark.sql.catalyst.plans.physical.HashPartitioning
 import org.apache.spark.sql.catalyst.plans.physical.Partitioning
@@ -613,54 +614,169 @@ object AuronConverters extends Logging {
       exec.output)
   }
 
-  private def getForcedShuffledHashJoinBuildSide(exec: SortMergeJoinExec): JoinBuildSide = {
+  /**
+   * Size statistics of one side of a join.
+   *
+   * `maxPartitionBytes` is the largest single *shuffle* partition, when known. That is a lower
+   * bound of the largest partition a task actually reads, because AQE may coalesce several
+   * shuffle partitions into one read partition. The gap is bounded by
+   * `spark.sql.adaptive.advisoryPartitionSizeInBytes`, which is negligible compared to the
+   * partition sizes this heuristic compares.
+   */
+  private case class SideStats(totalBytes: BigInt, maxPartitionBytes: Option[BigInt] = None)
+
+  private def validSize(size: BigInt): Boolean = size >= 0 && size < BigInt(Long.MaxValue)
+
+  /**
+   * Size statistics of one side of a join, walking through the wrappers Spark may have put around
+   * a query stage. The per-partition size is only known for a materialized shuffle stage, which
+   * is the only place where Spark records how many bytes each shuffle partition produced.
+   */
+  private def joinSideStats(plan: SparkPlan): Option[SideStats] = {
     import org.apache.spark.sql.execution.adaptive.QueryStageExec
     import org.apache.spark.sql.execution.auron.plan.NativeRenameColumnsBase
 
-    def runtimeSize(plan: SparkPlan): Option[BigInt] = plan match {
-      case stage: QueryStageExec => stage.computeStats().map(_.sizeInBytes)
+    plan match {
+      // A materialized shuffle stage is the only place where Spark records the size of every
+      // shuffle partition, which is what the skew-aware build side needs. Any other stage, or a
+      // stage that is not materialized yet, only contributes its total size.
+      case stage: QueryStageExec =>
+        Shims.get
+          .getShuffleStagePartitionBytes(stage)
+          .filter(_.nonEmpty)
+          .map { bytes =>
+            SideStats(totalBytes = BigInt(bytes.sum), maxPartitionBytes = Some(BigInt(bytes.max)))
+          }
+          .filter(stats => validSize(stats.totalBytes))
+          .orElse(
+            stage
+              .computeStats()
+              .map(_.sizeInBytes)
+              .filter(validSize)
+              .map(size => SideStats(size)))
       case _: NativeSortBase | _: SortExec | _: NativeRenameColumnsBase | _: ConvertToNativeBase |
           _: InputAdapter | _: ForceNativeExecutionWrapperBase =>
-        runtimeSize(plan.children.head)
+        plan.children.headOption.flatMap(joinSideStats)
       case reader if Seq("AQEShuffleRead", "CustomShuffleReader").contains(reader.nodeName) =>
-        runtimeSize(reader.children.head)
+        reader.children.headOption.flatMap(joinSideStats)
       case _ => None
     }
+  }
 
-    def validSize(size: BigInt): Boolean = size >= 0 && size < BigInt(Long.MaxValue)
+  private case class JoinSizes(left: SideStats, right: SideStats, source: String)
 
-    val sizes =
-      try {
-        val runtimeSizes = for {
-          leftSize <- runtimeSize(exec.left).filter(validSize)
-          rightSize <- runtimeSize(exec.right).filter(validSize)
-        } yield (leftSize, rightSize, "runtime")
-        runtimeSizes.orElse {
-          exec.logicalLink
-            .collect { case join: Join =>
-              (join.left.stats.sizeInBytes, join.right.stats.sizeInBytes, "logical")
-            }
-            .filter { case (leftSize, rightSize, _) =>
-              Seq(leftSize, rightSize).forall(size =>
-                validSize(size) && size != SQLConf.get.defaultSizeInBytes)
-            }
-        }
-      } catch {
-        case NonFatal(err) =>
-          logWarning("Unable to read join statistics, defaults to BuildRight", err)
-          None
+  /**
+   * Sizes of both sides of a join: the runtime ones when both sides have been materialized,
+   * otherwise the logical statistics carried by the plan.
+   */
+  private def joinSizes(exec: SparkPlan, left: SparkPlan, right: SparkPlan): Option[JoinSizes] = {
+    try {
+      val runtimeSizes = for {
+        leftStats <- joinSideStats(left)
+        rightStats <- joinSideStats(right)
+      } yield JoinSizes(leftStats, rightStats, "runtime")
+      runtimeSizes.orElse {
+        exec.logicalLink
+          .collect { case join: Join =>
+            JoinSizes(
+              SideStats(join.left.stats.sizeInBytes),
+              SideStats(join.right.stats.sizeInBytes),
+              "logical")
+          }
+          .filter { sizes =>
+            Seq(sizes.left.totalBytes, sizes.right.totalBytes)
+              .forall(size => validSize(size) && size != SQLConf.get.defaultSizeInBytes)
+          }
       }
-    sizes match {
-      case Some((leftSize, rightSize, source)) =>
-        val buildSide = if (leftSize < rightSize) JoinBuildLeft else JoinBuildRight
-        logInfo(
-          s"Forced shuffled hash join: leftKeys=${exec.leftKeys}, rightKeys=${exec.rightKeys}, " +
-            s"statistics=$source, leftSize=$leftSize, rightSize=$rightSize, buildSide=$buildSide")
-        buildSide
-      case None =>
-        logWarning("Join statistics are missing or invalid, defaults to BuildRight")
-        JoinBuildRight
+    } catch {
+      case NonFatal(err) =>
+        logWarning("Unable to read join statistics, defaults to BuildRight", err)
+        None
     }
+  }
+
+  /**
+   * Picks the build side of a native shuffled hash join.
+   *
+   * `candidate` is the build side Spark itself picked, or `None` when the caller forces the join
+   * to be a shuffled hash join and the side has to be derived from the sizes only. When both
+   * sides have been materialized as shuffle query stages, a side whose largest shuffle partition
+   * is more than twice as large as the other side's is not built, which bounds the hash table
+   * every task has to build.
+   *
+   * The adjustment is only applied to inner joins, where the two sides are interchangeable, and
+   * only when nothing downstream depends on this join's output ordering and the join is not
+   * already handled as a skewed join: for inner joins with the hybrid join enabled the native
+   * operator reports no output ordering, so swapping build and probe side is not observable.
+   */
+  private def decideShuffledHashJoinBuildSide(
+      exec: SparkPlan,
+      left: SparkPlan,
+      right: SparkPlan,
+      leftKeys: Seq[Expression],
+      rightKeys: Seq[Expression],
+      joinType: JoinType,
+      candidate: Option[JoinBuildSide],
+      requiredReservedOrder: Boolean,
+      isSkewJoin: Boolean): JoinBuildSide = {
+    val sizes = joinSizes(exec, left, right)
+    val bySize = candidate.getOrElse {
+      sizes match {
+        case Some(s) =>
+          if (s.left.totalBytes < s.right.totalBytes) JoinBuildLeft else JoinBuildRight
+        case None =>
+          logWarning("Join statistics are missing or invalid, defaults to BuildRight")
+          JoinBuildRight
+      }
+    }
+    val skewAware = joinType == Inner &&
+      !requiredReservedOrder &&
+      !isSkewJoin &&
+      SparkAuronConfiguration.HYBRID_JOIN_ENABLE.get() &&
+      SparkAuronConfiguration.HYBRID_JOIN_SKEW_AWARE_BUILD_SIDE.get()
+    // Prefer the side whose largest shuffle partition is smaller: the native hybrid join builds a
+    // whole bucket group per task and can never split one, so a single hot partition is what makes
+    // a build side run out of memory. Only switch when the candidate side's largest partition is
+    // more than twice the other side's, so a marginal difference keeps Spark's own choice.
+    val skewAdjusted = sizes.flatMap { s =>
+      (s.left.maxPartitionBytes, s.right.maxPartitionBytes) match {
+        case (Some(leftMax), Some(rightMax)) =>
+          val (buildMax, otherMax) =
+            if (bySize == JoinBuildLeft) (leftMax, rightMax) else (rightMax, leftMax)
+          if (buildMax > otherMax * 2) {
+            Some(if (bySize == JoinBuildLeft) JoinBuildRight else JoinBuildLeft)
+          } else {
+            None
+          }
+        case _ => None
+      }
+    }
+    val decided = if (skewAware) skewAdjusted.getOrElse(bySize) else bySize
+
+    val sizesDesc = sizes
+      .map { s =>
+        val partitions = (s.left.maxPartitionBytes, s.right.maxPartitionBytes) match {
+          case (Some(leftMax), Some(rightMax)) =>
+            s", largestPartition: left=$leftMax right=$rightMax"
+          case _ => ""
+        }
+        s"statistics=${s.source}, leftSize=${s.left.totalBytes}, " +
+          s"rightSize=${s.right.totalBytes}$partitions"
+      }
+      .getOrElse("statistics=none")
+    val detail =
+      s"leftKeys=${leftKeys.mkString("[", ", ", "]")}, " +
+        s"rightKeys=${rightKeys.mkString("[", ", ", "]")}, $sizesDesc, " +
+        s"candidate=$bySize, decided=$decided"
+    val message =
+      if (candidate.isEmpty) s"Forced shuffled hash join: $detail"
+      else s"Shuffled hash join build side: $detail"
+    if (candidate.isEmpty || decided != bySize) {
+      logInfo(message)
+    } else {
+      logDebug(message)
+    }
+    decided
   }
 
   def convertSortMergeJoinExec(exec: SortMergeJoinExec): SparkPlan = {
@@ -686,7 +802,18 @@ object AuronConverters extends Logging {
           "joinType" -> joinType,
           "condition" -> condition))
 
-      val buildSide = getForcedShuffledHashJoinBuildSide(exec)
+      val buildSide = decideShuffledHashJoinBuildSide(
+        exec,
+        left,
+        right,
+        leftKeys,
+        rightKeys,
+        joinType,
+        None,
+        // this branch only converts when !requireOrdering, so no downstream operator
+        // depends on this join's output order.
+        requiredReservedOrder = false,
+        isSkewJoin = isSkewJoin)
       def withoutSort(plan: SparkPlan): SparkPlan = plan match {
         case sort: NativeSortBase => sort.child
         case sort: SortExec => sort.child
@@ -737,10 +864,20 @@ object AuronConverters extends Logging {
   }
 
   def convertShuffledHashJoinExec(exec: ShuffledHashJoinExec): SparkPlan = {
-    val buildSide = Shims.get.getJoinBuildSide(exec)
     val (leftKeys, rightKeys, joinType, condition, left, right) =
       (exec.leftKeys, exec.rightKeys, exec.joinType, exec.condition, exec.left, exec.right)
     val requiredReservedOrder = exec.getTagValue(requiredReservedOrderTag).contains(true)
+    val isSkewJoin = Shims.get.getIsSkewJoinFromSHJ(exec)
+    val buildSide = decideShuffledHashJoinBuildSide(
+      exec,
+      left,
+      right,
+      leftKeys,
+      rightKeys,
+      joinType,
+      Some(Shims.get.getJoinBuildSide(exec)),
+      requiredReservedOrder,
+      isSkewJoin)
     logDebugPlanConversion(
       exec,
       Seq(
@@ -760,7 +897,7 @@ object AuronConverters extends Logging {
         joinType,
         condition,
         buildSide,
-        Shims.get.getIsSkewJoinFromSHJ(exec),
+        isSkewJoin,
         requiredReservedOrder)
     } catch {
       case error

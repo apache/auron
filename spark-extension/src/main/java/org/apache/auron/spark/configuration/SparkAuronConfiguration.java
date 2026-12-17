@@ -294,6 +294,16 @@ public class SparkAuronConfiguration extends AuronConfiguration {
                     + "group by group to bound memory usage. Default 16MB.")
             .withDefaultValue(16 * 1024 * 1024);
 
+    public static final ConfigOption<Boolean> HYBRID_JOIN_SKEW_AWARE_BUILD_SIDE = new ConfigOption<>(Boolean.class)
+            .withKey("auron.hybrid.join.skewAwareBuildSide")
+            .withCategory("Operator Supports")
+            .withDescription(
+                    "Pick the build side of an inner shuffled hash join by the largest single shuffle partition "
+                            + "instead of the total size of the two sides. Spark only compares total sizes, so it can "
+                            + "build a side whose data is tiny in total but concentrated in one hot partition, which a "
+                            + "bucketed (hybrid) hash join can not split and therefore can not group.")
+            .withDefaultValue(true);
+
     public static final ConfigOption<Double> ON_HEAP_SPILL_MEM_FRACTION = new ConfigOption<>(Double.class)
             .withKey("auron.onHeapSpill.memoryFraction")
             .withCategory("Runtime Configuration")
