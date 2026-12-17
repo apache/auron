@@ -750,6 +750,43 @@ class AuronQuerySuite extends AuronQueryTest with BaseAuronSQLSuite with AuronSQ
     }
   }
 
+  test("cast float and double to string") {
+    withTable("t_float_to_string") {
+      Seq[(Int, Option[Float], Option[Double])](
+        (1, Some(1e7f), Some(1e7d)),
+        (2, Some(-1e7f), Some(-1e7d)),
+        (3, Some(1e-4f), Some(1e-4d)),
+        (4, Some(-1e-4f), Some(-1e-4d)),
+        (5, Some(1e-3f), Some(1e-3d)),
+        (6, Some(9999999.0f), Some(9999999.0d)),
+        (7, Some(1e20f), Some(1e20d)),
+        (8, Some(Float.PositiveInfinity), Some(Double.PositiveInfinity)),
+        (9, Some(Float.NegativeInfinity), Some(Double.NegativeInfinity)),
+        (10, Some(Float.NaN), Some(Double.NaN)),
+        (11, Some(0.0f), Some(0.0d)),
+        (12, Some(-0.0f), Some(-0.0d)),
+        (13, Some(123.456f), Some(123.456d)),
+        (14, Some(Float.MinPositiveValue), Some(Double.MinPositiveValue)),
+        (15, Some(Float.MaxValue), Some(Double.MaxValue)),
+        (16, Some(1788236.25f), Some(9999999.999999998d)),
+        (17, None, None))
+        .toDF("id", "f", "d")
+        .write
+        .format("parquet")
+        .saveAsTable("t_float_to_string")
+
+      checkSparkAnswerAndOperator(
+        "select id, cast(f as string), cast(d as string), concat('f=', f), concat('d=', d) from t_float_to_string order by id")
+
+      if (AuronTestUtils.isSparkV31OrGreater) {
+        checkSparkAnswerAndOperator(
+          "select id, cast(named_struct('f', f, 'd', d) as string) from t_float_to_string order by id")
+        checkSparkAnswerAndOperator(
+          "select id, cast(map(d, f) as string) from t_float_to_string where d is not null order by id")
+      }
+    }
+  }
+
   test("cume_dist window") {
     withTable("t_cume_dist") {
       sql("""
