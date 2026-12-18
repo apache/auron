@@ -637,6 +637,80 @@ class AuronQuerySuite extends AuronQueryTest with BaseAuronSQLSuite with AuronSQ
     }
   }
 
+  private def checkPaddedStringCasts(value: String, castTypes: Seq[String]): Unit = {
+    withSQLConf("spark.auron.cast.trimString" -> "true", "spark.sql.ansi.enabled" -> "false") {
+      withTable("t1") {
+        Seq(
+          " " -> " ",
+          "\t" -> "\t",
+          "" -> "\n",
+          "\r" -> "\r",
+          "\u000b" -> "\f",
+          "\u001c" -> "\u001f",
+          "\u0001" -> "\u007f")
+          .map { case (prefix, suffix) => prefix + value + suffix }
+          .toDF("c1")
+          .write
+          .saveAsTable("t1")
+        checkSparkAnswerAndOperator(
+          castTypes.map(t => s"cast(c1 as $t)").mkString("select ", ", ", " from t1"))
+      }
+    }
+  }
+
+  test("cast string with surrounding whitespace and control characters to integral types") {
+    checkPaddedStringCasts("42", Seq("tinyint", "smallint", "int", "bigint"))
+  }
+
+  private def withStringTable(values: Seq[String])(f: => Unit): Unit = {
+    withTable("t1") {
+      values.zipWithIndex.map { case (v, id) => (id, v) }.toDF("id", "c1").write.saveAsTable("t1")
+      f
+    }
+  }
+
+  test("cast string to boolean matches Spark when trimString is enabled") {
+    val tokens =
+      Seq("t", "TRUE", "tRuE", "y", "Yes", "1", "F", "false", "FaLsE", "n", "NO", "0") ++
+        Seq("on", "OFF", "of", "tr", "tru", "ye", "fa", "fal", "fals", "", "2", "+1", "t rue")
+    val padding = (0 until 128).map(_.toChar.toString) ++
+      Seq("\u0085", "\u00a0", "\u2003", "\u202f", "\u3000", "\u001c\u00a0", "\u00a0\u001c")
+    val padded = for {
+      pad <- padding
+      token <- Seq("true", "no", "on")
+      value <- Seq(pad + token, token + pad, pad + token + pad)
+    } yield value
+    withSQLConf("spark.auron.cast.trimString" -> "true", "spark.sql.ansi.enabled" -> "false") {
+      withStringTable(tokens ++ padded :+ null) {
+        checkSparkAnswerAndOperator("select id, cast(c1 as boolean) from t1")
+      }
+    }
+  }
+
+  test("cast string to boolean does not trim when trimString is disabled") {
+    val cases = Seq[(String, java.lang.Boolean)](
+      ("TRUE", true),
+      ("n", false),
+      ("on", null),
+      (" true", null),
+      ("false ", null),
+      ("\tyes\n", null),
+      ("\u001cno", null),
+      ("1\u007f", null),
+      (null, null))
+    withSQLConf("spark.auron.cast.trimString" -> "false", "spark.sql.ansi.enabled" -> "false") {
+      withStringTable(cases.map(_._1)) {
+        val df = sql("select id, cast(c1 as boolean) from t1")
+        checkAnswer(df, cases.zipWithIndex.map { case ((_, expected), id) => Row(id, expected) })
+        assertPlanIsNative(df)
+      }
+    }
+  }
+
+  test("cast string with surrounding whitespace and control characters to fractional types") {
+    checkPaddedStringCasts("1.5", Seq("float", "double", "decimal(10, 2)"))
+  }
+
   test("cast struct to string") {
     // SPARK-32499 SPARK-32501 SPARK-33291
     if (AuronTestUtils.isSparkV31OrGreater) {
