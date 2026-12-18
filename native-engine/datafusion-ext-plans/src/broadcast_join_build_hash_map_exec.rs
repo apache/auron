@@ -36,7 +36,10 @@ use datafusion::{
         stream::RecordBatchStreamAdapter,
     },
 };
-use datafusion_ext_commons::arrow::{array_size::BatchSize, coalesce::coalesce_batches_unchecked};
+use datafusion_ext_commons::{
+    arrow::{array_size::BatchSize, coalesce::coalesce_batches_unchecked},
+    spill_num_buckets,
+};
 use futures::StreamExt;
 use once_cell::sync::OnceCell;
 
@@ -48,8 +51,8 @@ use crate::{
     },
     joins::{
         bucket_repartitioner::BucketRepartitioner,
-        bucketed_group::{BucketGroupBuilder, NUM_BUCKETS, append_bucket_id_column, bucket_schema},
-        join_hash_map::{JoinHashMap, join_hash_map_schema},
+        bucketed_group::{BucketGroupBuilder, append_bucket_id_column, bucket_schema},
+        join_hash_map::{create_join_hash_map_from_data_batch, join_hash_map_schema},
     },
 };
 
@@ -193,8 +196,8 @@ pub fn execute_build_hash_map(
             if !fallback_to_hybrid_join {
                 let data_batch =
                     coalesce_batches_unchecked(data_schema, &std::mem::take(&mut staging_batches));
-                let hash_map = JoinHashMap::create_from_data_batch(data_batch, &keys)?;
-                for hash_map_batch in hash_map.into_hash_map_batches(None)? {
+                let hash_map = create_join_hash_map_from_data_batch(data_batch, &keys)?;
+                for hash_map_batch in hash_map.to_hash_map_batches(None)? {
                     sender.send(hash_map_batch).await;
                 }
                 exec_ctx
@@ -205,7 +208,7 @@ pub fn execute_build_hash_map(
             }
 
             // fallback to hybrid join (bucketed hash join):
-            // 1. append a ~BUCKET column (hash(keys) % NUM_BUCKETS) to every batch
+            // 1. append a ~BUCKET column (hash(keys) % num_buckets) to every batch
             // 2. group all input data by ~BUCKET using a spill-capable radix-sort based
             //    repartitioner (reusing the same grouping/spill machinery as shuffle writes
             //    - see `BucketRepartitioner`), rather than a full comparison sort: the join
@@ -218,15 +221,16 @@ pub fn execute_build_hash_map(
             ));
             let bucket_keys = keys.clone();
             let bucket_col_idx = data_schema.fields().len();
+            let num_buckets = spill_num_buckets();
             let mut bucketed_input = input.map(move |batch| {
-                batch.and_then(|batch| append_bucket_id_column(batch, &bucket_keys))
+                batch.and_then(|batch| append_bucket_id_column(batch, &bucket_keys, num_buckets))
             });
 
             let bucket_repartitioner = Arc::new(BucketRepartitioner::new(
                 exec_ctx.clone(),
                 bucket_schema(&data_schema),
                 bucket_col_idx,
-                NUM_BUCKETS as usize,
+                num_buckets,
             ));
             MemManager::register_consumer(bucket_repartitioner.clone(), true);
             while let Some(batch) = bucketed_input.next().await.transpose()? {
@@ -301,11 +305,11 @@ mod tests {
             vec![Arc::new(Int32Array::from(probe_values.clone()))],
         )?;
         // Mark this hash-map batch as a hybrid group covering every bucket.
-        let built = JoinHashMap::create_from_data_batch(
+        let built = create_join_hash_map_from_data_batch(
             RecordBatch::try_new(schema.clone(), vec![Arc::new(Int32Array::from(vec![-1]))])?,
             &[],
         )?
-        .into_hash_map_batches(Some(NUM_BUCKETS as i32 - 1))?
+        .to_hash_map_batches(Some(spill_num_buckets() as i32 - 1))?
         .into_iter()
         .next()
         .expect("build group");
@@ -388,11 +392,11 @@ mod tests {
             vec![Arc::new(Int32Array::from_iter_values((0..1 << 21).rev()))],
         )?;
         let build_values = Int32Array::from(vec![0, 2, 4]);
-        let built = JoinHashMap::create_from_data_batch(
+        let built = create_join_hash_map_from_data_batch(
             RecordBatch::try_new(schema.clone(), vec![Arc::new(build_values.clone())])?,
             &[Arc::new(Column::new("v", 0))],
         )?
-        .into_hash_map_batches(Some(NUM_BUCKETS as i32 - 1))?
+        .to_hash_map_batches(Some(spill_num_buckets() as i32 - 1))?
         .into_iter()
         .next()
         .expect("build group");
@@ -534,7 +538,8 @@ mod tests {
             // group id is packed into ~TABLE's own metadata rather than a
             // separate column, so this matches BroadcastJoinBuildHashMapExec's
             // real output exactly, hybrid or not.
-            let bucketed_batch = append_bucket_id_column(build_batch.clone(), &[])?;
+            let bucketed_batch =
+                append_bucket_id_column(build_batch.clone(), &[], spill_num_buckets())?;
             let mut group_builder = BucketGroupBuilder::new(0, vec![], build_batch.schema());
             let mut group_batches = group_builder.push(bucketed_batch)?;
             group_batches.extend(group_builder.finish()?);

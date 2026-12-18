@@ -246,6 +246,8 @@ abstract class Shims {
 
   // shim methods for expressions
 
+  def isTimestampDayTimeInterval: Expression => Boolean = _ => false
+
   def convertMoreExprWithFallback(
       e: Expression,
       isPruningExpr: Boolean,
@@ -314,6 +316,13 @@ abstract class Shims {
   def getJoinBuildSide(exec: SparkPlan): JoinBuildSide
 
   def getIsSkewJoinFromSHJ(exec: ShuffledHashJoinExec): Boolean
+
+  /**
+   * Bytes produced by each shuffle partition of `exec`, when `exec` is a shuffle query stage that
+   * has already been materialized. `None` when it is not a shuffle stage, or when the stage has
+   * not been materialized yet.
+   */
+  def getShuffleStagePartitionBytes(exec: SparkPlan): Option[Array[Long]]
 
   def getShuffleOrigin(exec: ShuffleExchangeExec): Option[Any]
 

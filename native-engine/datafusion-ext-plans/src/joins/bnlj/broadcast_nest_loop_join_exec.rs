@@ -24,9 +24,9 @@ use datafusion::{
     physical_plan::metrics::Time,
 };
 
-use super::gather::BuildChunk;
-use super::output::{
-    emit_pairs, emit_selected, emit_singleton, filter_candidates, filter_one_probe,
+use super::{
+    gather::BuildChunk,
+    output::{emit_pairs, emit_selected, emit_singleton, filter_candidates, filter_one_probe},
 };
 use crate::{
     broadcast_join_exec::Joiner,
@@ -169,8 +169,8 @@ impl BnljJoiner {
             probe_matched.resize(probe_rows, false);
         }
 
-        // Keep probe order. If one build range needs several evaluations, finish
-        // that probe row before starting the next one.
+        // Keep probe order. If one build range needs several evaluations,
+        // finish that probe row before starting the next one.
         let rows_per_block = (limit / build_rows).max(1);
         for first_probe in (0..probe_rows).step_by(rows_per_block) {
             let probe_range = first_probe..probe_rows.min(first_probe + rows_per_block);
@@ -179,8 +179,9 @@ impl BnljJoiner {
                 let mut count = limit.min(build_rows - next_build);
                 let mut local_start = next_build;
                 let mut chunk = BuildChunk::Whole(rows);
-                // For a single probe, emit large physical batches in their original
-                // order. Keep small adjacent fragments in a common candidate block.
+                // For a single probe, emit large physical batches in their
+                // original order. Keep small adjacent fragments
+                // in a common candidate block.
                 if rows_per_block == 1 && rows.data_batches().len() > 1 {
                     let (i, local) = rows.resolve_row(next_build as u32);
                     let batch = &rows.data_batches()[i];
@@ -264,7 +265,8 @@ impl BnljJoiner {
                     && next_build < build_rows
                     && probe_matched[first_probe]
                 {
-                    // A split build range has exactly one probe. Its existence is known.
+                    // A split build range has exactly one probe. Its existence
+                    // is known.
                     break;
                 }
             }

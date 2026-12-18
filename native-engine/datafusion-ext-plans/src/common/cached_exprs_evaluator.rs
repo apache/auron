@@ -35,12 +35,12 @@ use arrow::{
 use datafusion::{
     common::{
         Result, ScalarValue,
-        cast::as_boolean_array,
+        cast::{as_boolean_array, as_struct_array},
         tree_node::{Transformed, TreeNode},
     },
-    logical_expr::Operator,
+    logical_expr::{Operator, ScalarUDF},
     physical_expr::{
-        PhysicalExpr, PhysicalExprRef,
+        PhysicalExpr, PhysicalExprRef, ScalarFunctionExpr,
         expressions::{BinaryExpr, CaseExpr, Column, Literal, NoOp, SCAndExpr, SCOrExpr},
     },
     physical_expr_common::{physical_expr::DynEq, utils::scatter},
@@ -49,6 +49,8 @@ use datafusion::{
 use datafusion_ext_commons::{
     arrow::cast::cast, downcast_any, downcast_any_dyn, uda::UserDefinedArray,
 };
+use datafusion_ext_exprs::spark_udf_wrapper::SparkUDFWrapperExpr;
+use datafusion_ext_functions::spark_get_json_object::SparkParseJson;
 use itertools::Itertools;
 use parking_lot::Mutex;
 
@@ -56,6 +58,7 @@ use super::lazy::{CACHE, ColumnBatch, LazyBatch, LazyBatchRef, column, compose_s
 
 pub struct CachedExprsEvaluator {
     transformed_projection_exprs: Vec<(PhysicalExprRef, Vec<usize>)>,
+    fused_outputs: Vec<FusedOutput>,
     transformed_pruned_filter_exprs: Vec<(PhysicalExprRef, Vec<usize>)>,
     output_schema: SchemaRef,
     cache: Cache,
@@ -67,6 +70,7 @@ impl CachedExprsEvaluator {
         projection_exprs: Vec<PhysicalExprRef>,
         output_schema: SchemaRef,
     ) -> Result<Self> {
+        let (projection_exprs, fused_outputs) = fuse_projection_fallbacks(projection_exprs);
         let (transformed_exprs, cache) =
             transform_to_cached_exprs(&[filter_exprs.clone(), projection_exprs.clone()].concat())?;
         let (transformed_filter_exprs, transformed_projection_exprs) =
@@ -83,6 +87,7 @@ impl CachedExprsEvaluator {
 
         Ok(Self {
             transformed_projection_exprs,
+            fused_outputs,
             transformed_pruned_filter_exprs,
             output_schema,
             cache,
@@ -102,6 +107,7 @@ impl CachedExprsEvaluator {
                 self.evaluate_impl(
                     batch,
                     &projections.iter().map(prune_expr_cols).collect::<Vec<_>>(),
+                    &[],
                     batch.schema(),
                 )?
                 .materialize()
@@ -119,6 +125,7 @@ impl CachedExprsEvaluator {
                 self.evaluate_impl(
                     batch,
                     &self.transformed_projection_exprs,
+                    &self.fused_outputs,
                     self.output_schema.clone(),
                 )
             })
@@ -129,9 +136,14 @@ impl CachedExprsEvaluator {
         &self,
         batch: &dyn LazyBatch,
         projections: &[(PhysicalExprRef, Vec<usize>)],
+        fused_outputs: &[FusedOutput],
         schema: SchemaRef,
     ) -> Result<LazyBatchRef> {
-        if projections.len() != schema.fields().len() {
+        let extra_outputs: usize = fused_outputs
+            .iter()
+            .map(|group| group.ordinals.len() - 1)
+            .sum();
+        if projections.len() + extra_outputs != schema.fields().len() {
             return Err(datafusion::common::DataFusionError::Execution(
                 "project expression count mismatch".to_owned(),
             ));
@@ -166,43 +178,56 @@ impl CachedExprsEvaluator {
         if state.rows() == 0 {
             return Ok(Arc::new(RecordBatch::new_empty(schema)));
         }
-        let direct_index =
-            |expr: &PhysicalExprRef, dependencies: &[usize], field: &arrow::datatypes::FieldRef| {
-                expr.downcast_ref::<Column>()
-                    .map(|col| dependencies[col.index()])
-                    .filter(|&index| batch.schema().field(index).data_type() == field.data_type())
-            };
-        let computed = projections
-            .iter()
-            .zip(schema.fields())
-            .map(|((expr, dependencies), field)| {
-                if direct_index(expr, dependencies, field).is_some() {
-                    return Ok(None);
+        enum ProjectionOutput {
+            Direct(usize),
+            Computed(super::lazy::LazyColumnRef),
+        }
+        let computed = |array: ArrayRef, output_index| -> Result<ProjectionOutput> {
+            let data_type = schema.field(output_index).data_type();
+            Ok(ProjectionOutput::Computed(column(
+                if array.data_type() == data_type {
+                    array
+                } else {
+                    cast(array.as_ref(), data_type)?
+                },
+            )))
+        };
+        let mut pending = Vec::with_capacity(schema.fields().len());
+        let mut groups = fused_outputs.iter().peekable();
+        for (index, (expr, dependencies)) in projections.iter().enumerate() {
+            if let Some(col) = expr.downcast_ref::<Column>() {
+                let source = dependencies[col.index()];
+                if batch.schema().field(source).data_type()
+                    == schema.field(pending.len()).data_type()
+                {
+                    pending.push(ProjectionOutput::Direct(source));
+                    continue;
                 }
-                let input = state.input(dependencies)?;
-                let mut array = expr.evaluate(&input)?.into_array(state.rows())?;
-                if array.data_type() != field.data_type() {
-                    array = cast(array.as_ref(), field.data_type())?;
+            }
+            let input = state.input(dependencies)?;
+            let array = expr.evaluate(&input)?.into_array(state.rows())?;
+            if let Some(group) = groups.next_if(|group| group.expr_index == index) {
+                let fields = as_struct_array(&array)?;
+                for &ordinal in &group.ordinals {
+                    pending.push(computed(fields.column(ordinal).clone(), pending.len())?);
                 }
-                Ok(Some(column(array)))
-            })
-            .collect::<Result<Vec<_>>>()?;
+            } else {
+                pending.push(computed(array, pending.len())?);
+            }
+        }
         let mut outputs = HashMap::new();
-        let columns = projections
-            .iter()
-            .zip(schema.fields())
-            .zip(computed)
-            .map(|(((expr, dependencies), field), computed)| {
-                if let Some(computed) = computed {
-                    return Ok(computed);
+        let columns = pending
+            .into_iter()
+            .map(|output| match output {
+                ProjectionOutput::Computed(col) => Ok(col),
+                ProjectionOutput::Direct(index) => {
+                    if let Some(output) = outputs.get(&index) {
+                        return Ok(Arc::clone(output));
+                    }
+                    let output = state.output(index)?;
+                    outputs.insert(index, output.clone());
+                    Ok(output)
                 }
-                let index = direct_index(expr, dependencies, field).expect("direct projection");
-                if let Some(output) = outputs.get(&index) {
-                    return Ok(Arc::clone(output));
-                }
-                let output = state.output(index)?;
-                outputs.insert(index, output.clone());
-                Ok(output)
             })
             .collect::<Result<Vec<_>>>()?;
         ColumnBatch::try_new(schema, columns, state.rows())
@@ -308,6 +333,67 @@ impl<'a> BatchState<'a> {
     }
 }
 
+struct FusedOutput {
+    expr_index: usize,
+    ordinals: Vec<usize>,
+}
+
+/// Only projection roots see the same surviving rows. Filter predicates and conditional
+/// children can execute on different selections.
+fn fuse_projection_fallbacks(
+    exprs: Vec<PhysicalExprRef>,
+) -> (Vec<PhysicalExprRef>, Vec<FusedOutput>) {
+    let mut prepared = Vec::new();
+    let mut groups = Vec::new();
+    let mut copied_until = 0;
+    let mut end = 0;
+    let options = |expr: &PhysicalExprRef| {
+        expr.downcast_ref::<SparkUDFWrapperExpr>()
+            .and_then(SparkUDFWrapperExpr::fusion_options)
+    };
+    for run in exprs.chunk_by(|a, b| options(a) == options(b)) {
+        let start = end;
+        end += run.len();
+        if run.len() < 2 {
+            continue;
+        }
+        if let Some((max_fields, _)) = options(&run[0])
+            && let Some((kernel, ordinals)) = fuse_run(run, max_fields)
+        {
+            prepared.extend_from_slice(&exprs[copied_until..start]);
+            groups.push(FusedOutput {
+                expr_index: prepared.len(),
+                ordinals,
+            });
+            prepared.push(kernel);
+            copied_until = end;
+        }
+    }
+    if groups.is_empty() {
+        return (exprs, groups);
+    }
+    prepared.extend_from_slice(&exprs[copied_until..]);
+    (prepared, groups)
+}
+
+fn fuse_run(run: &[PhysicalExprRef], max_fields: u32) -> Option<(PhysicalExprRef, Vec<usize>)> {
+    let mut wrappers = Vec::new();
+    let mut indices = HashMap::new();
+    let mut ordinals = Vec::new();
+    for expr in run {
+        let wrapper = expr.downcast_ref::<SparkUDFWrapperExpr>()?;
+        let index = indices.entry(expr).or_insert_with(|| {
+            wrappers.push(wrapper);
+            wrappers.len() - 1
+        });
+        if wrappers.len() > max_fields as usize {
+            return None;
+        }
+        ordinals.push(*index);
+    }
+    Some((SparkUDFWrapperExpr::fuse(&wrappers)?, ordinals))
+}
+
 fn transform_to_cached_exprs(exprs: &[PhysicalExprRef]) -> Result<(Vec<PhysicalExprRef>, Cache)> {
     // count all children exprs
     fn count(expr: &PhysicalExprRef, expr_counts: &mut HashMap<ExprKey, usize>) {
@@ -325,11 +411,12 @@ fn transform_to_cached_exprs(exprs: &[PhysicalExprRef]) -> Result<(Vec<PhysicalE
     }
 
     // find all duplicated exprs (which count is larger than its parent)
-    fn collect_dups(
-        expr: &PhysicalExprRef,
+    fn collect_dups<'a>(
+        expr: &'a PhysicalExprRef,
         parent_count: usize,
         expr_counts: &HashMap<ExprKey, usize>,
         dups: &mut HashSet<ExprKey>,
+        json_paths: &mut HashMap<ExprKey, Vec<&'a str>>,
     ) {
         // ignore trivial leaf exprs
         if matches!(downcast_any_dyn!(expr, NoOp), Ok(_))
@@ -346,6 +433,20 @@ fn transform_to_cached_exprs(exprs: &[PhysicalExprRef]) -> Result<(Vec<PhysicalE
             dups.insert(expr_key);
         }
 
+        // A lookup in a short-circuited branch is evaluated on a different
+        // selection of rows. Only group lookups visited by this cache.
+        if let Some(extract) = expr.downcast_ref::<ScalarFunctionExpr>()
+            && extract.name() == "spark_ext_function_Spark_GetParsedJsonObject"
+            && let [parse, path] = extract.args()
+            && let Some(path) = path.downcast_ref::<Literal>()
+            && let ScalarValue::Utf8(Some(path)) = path.value()
+        {
+            json_paths
+                .entry(ExprKey(parse.clone()))
+                .or_default()
+                .push(path);
+        }
+
         // traverse children, excluding exprs with short circuiting evaluation
         if matches!(downcast_any_dyn!(expr, CaseExpr), Ok(_))
             || matches!(downcast_any_dyn!(expr, SCAndExpr), Ok(_))
@@ -355,26 +456,40 @@ fn transform_to_cached_exprs(exprs: &[PhysicalExprRef]) -> Result<(Vec<PhysicalE
         {
             // short circuiting expression - only first child can be cached
             // first `when` expr can also be cached
-            collect_dups(&expr.children()[0], current_count, expr_counts, dups);
+            collect_dups(
+                expr.children()[0],
+                current_count,
+                expr_counts,
+                dups,
+                json_paths,
+            );
             if let Ok(case_expr) = downcast_any_dyn!(expr, CaseExpr)
                 && case_expr.expr().is_some()
             {
                 let children = case_expr.children();
                 if children.len() >= 2 {
                     // cache first `when` expr
-                    collect_dups(&expr.children()[1], current_count, expr_counts, dups);
+                    collect_dups(
+                        expr.children()[1],
+                        current_count,
+                        expr_counts,
+                        dups,
+                        json_paths,
+                    );
                 }
             }
         } else {
             expr.children().iter().for_each(|child| {
-                collect_dups(child, current_count, expr_counts, dups);
+                collect_dups(child, current_count, expr_counts, dups, json_paths);
             });
         }
     }
     let mut dups = HashSet::new();
+    let mut json_paths = HashMap::new();
     for expr in exprs {
-        collect_dups(expr, 1, &expr_counts, &mut dups);
+        collect_dups(expr, 1, &expr_counts, &mut dups, &mut json_paths);
     }
+    let json_parsers = projected_json_parsers(&expr_counts, json_paths)?;
 
     // generate cached expr ids
     let cached_expr_ids: HashMap<ExprKey, usize> = dups
@@ -387,6 +502,7 @@ fn transform_to_cached_exprs(exprs: &[PhysicalExprRef]) -> Result<(Vec<PhysicalE
     fn transform(
         expr: PhysicalExprRef,
         cached_expr_ids: &HashMap<ExprKey, usize>,
+        json_parsers: &HashMap<ExprKey, PhysicalExprRef>,
         cache: &Cache,
     ) -> Result<PhysicalExprRef> {
         // ignore trivial leaf exprs
@@ -400,6 +516,7 @@ fn transform_to_cached_exprs(exprs: &[PhysicalExprRef]) -> Result<(Vec<PhysicalE
         // get cache id if exists of current expr
         let expr_key = ExprKey(expr.clone());
         let current_cache_id = cached_expr_ids.get(&expr_key).cloned();
+        let expr = json_parsers.get(&expr_key).cloned().unwrap_or(expr);
 
         // transform children
         let transformed_expr = if matches!(downcast_any_dyn!(expr, CaseExpr), Ok(_))
@@ -415,21 +532,21 @@ fn transform_to_cached_exprs(exprs: &[PhysicalExprRef]) -> Result<(Vec<PhysicalE
                 .iter()
                 .map(|&child| child.clone())
                 .collect::<Vec<_>>();
-            children[0] = transform(children[0].clone(), cached_expr_ids, cache)?;
+            children[0] = transform(children[0].clone(), cached_expr_ids, json_parsers, cache)?;
 
             if let Some(case_expr) = expr.downcast_ref::<CaseExpr>()
                 && children.len() >= 2
                 && case_expr.expr().is_some()
             {
                 // cache first `when` expr
-                children[1] = transform(children[1].clone(), cached_expr_ids, cache)?;
+                children[1] = transform(children[1].clone(), cached_expr_ids, json_parsers, cache)?;
             }
             expr.clone().with_new_children(children)?
         } else {
             expr.clone().with_new_children(
                 expr.children()
                     .into_iter()
-                    .map(|child| transform(child.clone(), cached_expr_ids, cache))
+                    .map(|child| transform(child.clone(), cached_expr_ids, json_parsers, cache))
                     .collect::<Result<_>>()?,
             )?
         };
@@ -448,9 +565,34 @@ fn transform_to_cached_exprs(exprs: &[PhysicalExprRef]) -> Result<(Vec<PhysicalE
     let cache = Cache::new(cached_expr_ids.len());
     let transformed_exprs = exprs
         .iter()
-        .map(|expr| transform(expr.clone(), &cached_expr_ids, &cache))
+        .map(|expr| transform(expr.clone(), &cached_expr_ids, &json_parsers, &cache))
         .collect::<Result<_>>()?;
     Ok((transformed_exprs, cache))
+}
+
+/// Specialize a shared parse only when every consumer supplies a known
+/// extraction path.
+fn projected_json_parsers(
+    expr_counts: &HashMap<ExprKey, usize>,
+    json_paths: HashMap<ExprKey, Vec<&str>>,
+) -> Result<HashMap<ExprKey, PhysicalExprRef>> {
+    let mut parsers = HashMap::new();
+    for (key, paths) in json_paths {
+        if paths.len() == expr_counts[&key]
+            && let Some(parse) = ScalarFunctionExpr::try_downcast_func::<SparkParseJson>(&*key.0)
+        {
+            let udf = SparkParseJson::with_paths(&paths);
+            let specialized: PhysicalExprRef = Arc::new(ScalarFunctionExpr::new(
+                parse.name(),
+                Arc::new(ScalarUDF::from(udf)),
+                parse.args().to_vec(),
+                parse.return_field(&Schema::empty())?,
+                Arc::new(parse.config_options().clone()),
+            ));
+            parsers.insert(key, specialized);
+        }
+    }
+    Ok(parsers)
 }
 
 /// A physical expr wrapper to use in HashSet/HashMap
@@ -710,8 +852,145 @@ fn filter_one_pred(batch: &RecordBatch, pruned_pred_expr: &PhysicalExprRef) -> R
 #[cfg(test)]
 mod tests {
     use super::*;
-    use arrow::{array::Int32Array, datatypes::Field};
+    use arrow::{
+        array::{Int32Array, StringArray},
+        datatypes::Field,
+    };
+    use datafusion::common::config::ConfigOptions;
+    use datafusion_ext_functions::create_auron_ext_udf;
     use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    fn function(
+        udf: Arc<ScalarUDF>,
+        args: Vec<PhysicalExprRef>,
+        result: DataType,
+    ) -> PhysicalExprRef {
+        Arc::new(ScalarFunctionExpr::new(
+            udf.name(),
+            udf.clone(),
+            args,
+            Arc::new(Field::new("result", result, true)),
+            Arc::new(ConfigOptions::default()),
+        ))
+    }
+
+    fn parse(name: &str, index: usize) -> PhysicalExprRef {
+        function(
+            Arc::new(ScalarUDF::from(SparkParseJson::default())),
+            vec![Arc::new(Column::new(name, index))],
+            DataType::Binary,
+        )
+    }
+
+    fn extract(parse: &PhysicalExprRef, path: &str) -> Result<PhysicalExprRef> {
+        let udf = create_auron_ext_udf(
+            "Spark_GetParsedJsonObject",
+            0,
+            vec![DataType::Binary, DataType::Utf8],
+            DataType::Utf8,
+        )?;
+        Ok(function(
+            udf,
+            vec![
+                parse.clone(),
+                Arc::new(Literal::new(ScalarValue::from(path))),
+            ],
+            DataType::Utf8,
+        ))
+    }
+
+    #[test]
+    fn shares_json_parser_for_known_paths_only() -> Result<()> {
+        let first = parse("first", 0);
+        let second = parse("second", 1);
+        let third = parse("third", 2);
+        let conditional = CaseExpr::try_new(
+            None,
+            vec![(
+                Arc::new(Column::new("flag", 3)),
+                extract(&third, "$.optional")?,
+            )],
+            None,
+        )?;
+        let exprs = [
+            extract(&first, "$.a")?,
+            extract(&first, "$.b")?,
+            extract(&second, "$.a")?,
+            second,
+            extract(&third, "$.a")?,
+            Arc::new(conditional),
+        ];
+        let (exprs, _) = transform_to_cached_exprs(&exprs)?;
+        let cached_parse = |expr: &PhysicalExprRef| {
+            let parse = expr.children()[0]
+                .downcast_ref::<CachedExpr>()
+                .expect("the JSON extraction should read from a cached parse");
+            let udf = parse
+                .orig_expr
+                .downcast_ref::<ScalarFunctionExpr>()
+                .expect("the cached expression should wrap the JSON parser UDF");
+            (parse.id, udf.fun().clone())
+        };
+        let (id_a, shared) = cached_parse(&exprs[0]);
+        let (id_b, _) = cached_parse(&exprs[1]);
+        assert_eq!(id_a, id_b);
+        assert_eq!(
+            shared,
+            ScalarUDF::from(SparkParseJson::with_paths(&["$.a", "$.b"]))
+        );
+
+        // The second parse also has a consumer of the complete document.
+        let (_, full) = cached_parse(&exprs[2]);
+        assert_eq!(full, ScalarUDF::from(SparkParseJson::default()));
+        // The conditional lookup uses a separate selection of rows.
+        let (_, full) = cached_parse(&exprs[4]);
+        assert_eq!(full, ScalarUDF::from(SparkParseJson::default()));
+        Ok(())
+    }
+
+    #[test]
+    fn shares_json_parser_across_filter_and_projection() -> Result<()> {
+        let padding = " ".repeat(300);
+        let rows = [
+            Some(r#"{"keep":false,"data":{"id":0,"name":"omit"}}"#),
+            Some(r#"{"keep":true,"data":{"id":1,"name":"first"}}"#),
+            Some(r#"{"keep":false,"data":{"id":2}}"#),
+            Some(r#"{"keep":true,"data":{"id":3,"name":null}}"#),
+            None,
+            Some(r#"{"keep":true,"data":{"id":5}}"#),
+        ];
+        let json = Arc::new(StringArray::from_iter(
+            rows.into_iter()
+                .map(|row| row.map(|s| format!("{s}{padding}"))),
+        ));
+        let input_schema = Arc::new(Schema::new(vec![Field::new("json", DataType::Utf8, true)]));
+        let batch = RecordBatch::try_new(input_schema, vec![json])?;
+        let parse = parse("json", 0);
+        let keep = Arc::new(BinaryExpr::new(
+            extract(&parse, "$.keep")?,
+            Operator::Eq,
+            Arc::new(Literal::new(ScalarValue::from("true"))),
+        ));
+        let project = vec![
+            extract(&parse, "$.data.id")?,
+            extract(&parse, "$.data.name")?,
+        ];
+        let output_schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Utf8, true),
+            Field::new("name", DataType::Utf8, true),
+        ]));
+        let evaluator = CachedExprsEvaluator::try_new(vec![keep], project.clone(), output_schema)?;
+        let result = evaluator.filter_project(&batch)?;
+
+        let selected = BooleanArray::from(vec![false, true, false, true, false, true]);
+        let retained = filter_record_batch(&batch, &selected)?;
+        assert_eq!(result.num_rows(), retained.num_rows());
+        for (expr, actual) in project.iter().zip(result.columns()) {
+            let eager = expr.evaluate(&retained)?.into_array(retained.num_rows())?;
+            assert_eq!(actual, &eager);
+        }
+        Ok(())
+    }
 
     fn batch() -> Result<RecordBatch> {
         Ok(RecordBatch::try_new(
@@ -1042,6 +1321,100 @@ mod tests {
             evaluator.filter_project(&batch)?.column(0).as_ref(),
             &Int32Array::from(vec![9, 9, 3, 4])
         );
+        Ok(())
+    }
+
+    #[test]
+    fn filtered_fused_fields_keep_output_order_and_nulls() -> Result<()> {
+        use arrow::array::{Int64Array, StructArray};
+
+        let x = Arc::new(Int32Array::from(vec![1, 2, 3])) as ArrayRef;
+        let y = Arc::new(Int32Array::from(vec![None, Some(4), Some(5)])) as ArrayRef;
+        // A struct input stands in for the Arrow batch returned by the JVM.
+        let returned = StructArray::from(vec![
+            (Arc::new(Field::new("x", DataType::Int32, false)), x.clone()),
+            (Arc::new(Field::new("y", DataType::Int32, true)), y),
+        ]);
+        let batch = RecordBatch::try_from_iter(vec![
+            ("direct", x),
+            ("returned", Arc::new(returned) as ArrayRef),
+            (
+                "keep",
+                Arc::new(BooleanArray::from(vec![true, false, true])) as ArrayRef,
+            ),
+        ])?;
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("direct", DataType::Int32, false),
+            Field::new("y", DataType::Int32, true),
+            Field::new("widened_x", DataType::Int64, false),
+            Field::new("y_again", DataType::Int32, true),
+        ]));
+        let mut evaluator = CachedExprsEvaluator::try_new(
+            vec![Arc::new(Column::new("keep", 2))],
+            vec![
+                Arc::new(Column::new("direct", 0)),
+                Arc::new(Column::new("returned", 1)),
+            ],
+            schema.clone(),
+        )?;
+        evaluator.fused_outputs = vec![FusedOutput {
+            expr_index: 1,
+            ordinals: vec![1, 0, 1],
+        }];
+        let out = evaluator.filter_project(&batch)?;
+        assert_eq!(out.schema(), schema);
+        assert_eq!(out.column(0).as_ref(), &Int32Array::from(vec![1, 3]));
+        assert_eq!(
+            out.column(1).as_ref(),
+            &Int32Array::from(vec![None, Some(5)])
+        );
+        assert_eq!(out.column(2).as_ref(), &Int64Array::from(vec![1, 3]));
+        assert!(Arc::ptr_eq(out.column(1), out.column(3)));
+        assert_eq!(evaluator.filter(&batch)?.num_columns(), 3);
+        Ok(())
+    }
+
+    fn fallback(id: u8, field_budget: u32) -> PhysicalExprRef {
+        Arc::new(
+            SparkUDFWrapperExpr::try_new(
+                vec![id],
+                DataType::Int64,
+                false,
+                vec![Arc::new(Column::new("x", 0))],
+                format!("f{id}(x)"),
+            )
+            .expect("scalar fallback")
+            .with_fusion_options(field_budget, true),
+        )
+    }
+
+    #[test]
+    fn eligible_outputs_share_one_kernel_in_requested_order() -> Result<()> {
+        let a = fallback(0, 3);
+        let b = fallback(1, 3);
+        let scalar_only = fallback(2, 0);
+        let schema = Arc::new(Schema::new(
+            (0..5)
+                .map(|i| arrow::datatypes::Field::new(i.to_string(), DataType::Int64, false))
+                .collect::<Vec<_>>(),
+        ));
+        let evaluator = CachedExprsEvaluator::try_new(
+            vec![],
+            vec![b.clone(), a.clone(), b, scalar_only.clone(), a],
+            schema,
+        )?;
+        let outputs = &evaluator.transformed_projection_exprs;
+        assert_eq!(outputs.len(), 3);
+        assert_eq!(evaluator.fused_outputs.len(), 1);
+        let group = &evaluator.fused_outputs[0];
+        assert_eq!(group.expr_index, 0);
+        assert_eq!(group.ordinals, [0, 1, 0]);
+        assert!(matches!(
+            outputs[0].0.data_type(&Schema::empty())?,
+            DataType::Struct(_)
+        ));
+        assert!(outputs[1].0.as_ref().eq(scalar_only.as_ref()));
+        assert!(outputs[2].0.downcast_ref::<SparkUDFWrapperExpr>().is_some());
         Ok(())
     }
 }

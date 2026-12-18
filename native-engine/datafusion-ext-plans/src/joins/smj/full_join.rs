@@ -26,7 +26,7 @@ use crate::{
         Idx, IdxRange, JoinParams,
         join_filter::RunBatch,
         product_blocks, ranges_iter, ranges_num_rows,
-        smj::group_merge::{GroupAction, GroupMerger},
+        smj::group_merge::{GroupAction, GroupMerger, Side},
         stream_cursor::StreamCursor,
     },
     sort_merge_join_exec::Joiner,
@@ -304,8 +304,8 @@ impl<const L_OUTER: bool, const R_OUTER: bool> FullJoiner<L_OUTER, R_OUTER> {
         }
         let chunk_size = self.join_params.batch_size.max(1);
 
-        // This group's rows enter the pending indexing scheme; condition results are
-        // back-filled using these indices.
+        // This group's rows enter the pending indexing scheme; condition
+        // results are back-filled using these indices.
         let lbase = self.lrows.len();
         let rbase = self.rrows.len();
         if L_OUTER {
@@ -351,6 +351,106 @@ impl<const L_OUTER: bool, const R_OUTER: bool> FullJoiner<L_OUTER, R_OUTER> {
         Ok(())
     }
 
+    async fn emit_stream(
+        mut self: Pin<&mut Self>,
+        cur1: &mut StreamCursor,
+        cur2: &mut StreamCursor,
+        groups: (&[IdxRange], &[IdxRange]),
+        fixed: Side,
+        fixed_matched: &mut [bool],
+    ) -> Result<()> {
+        let (lranges, rranges) = groups;
+        let Some(filter) = self.join_params.residual_filter.clone() else {
+            return self.emit_product(cur1, cur2, lranges, rranges).await;
+        };
+        let (stream_ranges, stream_side, stream_outer) = match fixed {
+            Side::Left => (rranges, Side::Right, R_OUTER),
+            Side::Right => (lranges, Side::Left, L_OUTER),
+        };
+        let chunk_size = self.join_params.batch_size.max(1);
+        let mut stream_matched = Vec::new();
+        let mut runs = RunBatch::default();
+        for range in stream_ranges {
+            for start in (range.start..range.end).step_by(chunk_size) {
+                let chunk = IdxRange {
+                    batch_idx: range.batch_idx,
+                    start,
+                    end: start + chunk_size.min(range.end - start),
+                };
+                let chunk_ranges = std::slice::from_ref(&chunk);
+                let (left, right) = match fixed {
+                    Side::Left => (lranges, chunk_ranges),
+                    Side::Right => (chunk_ranges, rranges),
+                };
+                if stream_outer {
+                    stream_matched.clear();
+                    stream_matched.resize(chunk.len(), false);
+                }
+                for block in product_blocks(left, right, chunk_size) {
+                    runs.push(&block, 0, 0);
+                    let this = self.as_mut().get_mut();
+                    let (lmatched, rmatched) = match fixed {
+                        Side::Left => (&mut *fixed_matched, stream_matched.as_mut_slice()),
+                        Side::Right => (stream_matched.as_mut_slice(), &mut *fixed_matched),
+                    };
+                    runs.evaluate(&filter, cur1.batches(), cur2.batches(), |run| {
+                        for (&l, &r) in run.lpos.iter().zip(run.rpos) {
+                            this.lindices
+                                .push((run.lbatch, l.wrapping_add(run.lrow) as usize));
+                            this.rindices
+                                .push((run.rbatch, r.wrapping_add(run.rrow) as usize));
+                            if L_OUTER {
+                                lmatched[block.loffset + l as usize] = true;
+                            }
+                            if R_OUTER {
+                                rmatched[block.roffset + r as usize] = true;
+                            }
+                        }
+                    })?;
+                    if self.should_flush() {
+                        self.as_mut().flush_output(cur1, cur2).await?;
+                    }
+                }
+                if stream_outer {
+                    self.as_mut()
+                        .emit_stream_unmatched(
+                            cur1,
+                            cur2,
+                            stream_side,
+                            chunk_ranges,
+                            &stream_matched,
+                        )
+                        .await?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn emit_stream_unmatched(
+        mut self: Pin<&mut Self>,
+        cur1: &mut StreamCursor,
+        cur2: &mut StreamCursor,
+        side: Side,
+        ranges: &[IdxRange],
+        matched: &[bool],
+    ) -> Result<()> {
+        for (idx, &matched) in ranges_iter(ranges).zip(matched) {
+            if !matched {
+                let (left, right) = match side {
+                    Side::Left => (idx, Idx::default()),
+                    Side::Right => (Idx::default(), idx),
+                };
+                self.lindices.push(left);
+                self.rindices.push(right);
+                if self.should_flush() {
+                    self.as_mut().flush_output(cur1, cur2).await?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     async fn emit_product(
         mut self: Pin<&mut Self>,
         cur1: &mut StreamCursor,
@@ -368,13 +468,24 @@ impl<const L_OUTER: bool, const R_OUTER: bool> FullJoiner<L_OUTER, R_OUTER> {
             return Ok(());
         }
 
-        let rnum = ranges_num_rows(rranges);
+        let chunk_size = self.join_params.batch_size.max(1);
+        if self.lindices.len() >= chunk_size {
+            self.as_mut().flush_output(cur1, cur2).await?;
+        }
         for lidx in ranges_iter(lranges) {
-            let len = self.lindices.len();
-            self.lindices.resize(len + rnum, lidx);
-            self.rindices.extend(ranges_iter(rranges));
-            if self.should_flush() {
-                self.as_mut().flush_output(cur1, cur2).await?;
+            for rrange in rranges {
+                let mut start = rrange.start;
+                while start < rrange.end {
+                    let len = self.lindices.len();
+                    let count = (chunk_size - len).min(rrange.end - start);
+                    self.lindices.resize(len + count, lidx);
+                    self.rindices
+                        .extend((start..start + count).map(|row| (rrange.batch_idx, row)));
+                    start += count;
+                    if self.lindices.len() == chunk_size {
+                        self.as_mut().flush_output(cur1, cur2).await?;
+                    }
+                }
             }
         }
         Ok(())
@@ -388,7 +499,9 @@ impl<const L_OUTER: bool, const R_OUTER: bool> Joiner for FullJoiner<L_OUTER, R_
         cur1: &mut StreamCursor,
         cur2: &mut StreamCursor,
     ) -> Result<()> {
-        let mut merger = GroupMerger::new();
+        let mut merger = GroupMerger::with_unmatched(L_OUTER, R_OUTER);
+        let mut fixed_side = None;
+        let mut fixed_matched = Vec::new();
 
         while let Some(action) = merger.next(cur1, cur2).await? {
             // Note: the group slices below live inside the merger and are
@@ -409,10 +522,54 @@ impl<const L_OUTER: bool, const R_OUTER: bool> Joiner for FullJoiner<L_OUTER, R_
                         .emit_matched(cur1, cur2, merger.lgroup(), merger.rgroup())
                         .await?
                 }
+                GroupAction::Stream(fixed) => {
+                    if fixed_side.is_none() {
+                        self.as_mut().flush(cur1, cur2).await?;
+                        fixed_side = Some(fixed);
+                        if self.join_params.residual_filter.is_some() {
+                            let rows = match fixed {
+                                Side::Left if L_OUTER => ranges_num_rows(merger.lgroup()),
+                                Side::Right if R_OUTER => ranges_num_rows(merger.rgroup()),
+                                _ => 0,
+                            };
+                            fixed_matched.resize(rows, false);
+                        }
+                    }
+                    debug_assert!(fixed_side == Some(fixed));
+                    self.as_mut()
+                        .emit_stream(
+                            cur1,
+                            cur2,
+                            (merger.lgroup(), merger.rgroup()),
+                            fixed,
+                            &mut fixed_matched,
+                        )
+                        .await?;
+                    self.as_mut().flush_output(cur1, cur2).await?;
+                    merger.release_batches(cur1, cur2);
+                    continue;
+                }
+                GroupAction::EndStream(fixed) => {
+                    debug_assert!(fixed_side == Some(fixed));
+                    if !fixed_matched.is_empty() {
+                        let ranges = match fixed {
+                            Side::Left => merger.lgroup(),
+                            Side::Right => merger.rgroup(),
+                        };
+                        self.as_mut()
+                            .emit_stream_unmatched(cur1, cur2, fixed, ranges, &fixed_matched)
+                            .await?;
+                        fixed_matched.clear();
+                    }
+                    fixed_side = None;
+                    self.as_mut().flush_output(cur1, cur2).await?;
+                    merger.release_batches(cur1, cur2);
+                    continue;
+                }
             }
 
-            // Batches addressed by accumulated state may be released now; group boundaries
-            // are the only place to finalize it.
+            // Batches addressed by accumulated state may be released now; group
+            // boundaries are the only place to finalize it.
             if self.should_flush()
                 || cur1.num_buffered_batches() > 2
                 || cur2.num_buffered_batches() > 2

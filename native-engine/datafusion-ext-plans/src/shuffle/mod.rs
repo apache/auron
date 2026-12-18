@@ -14,6 +14,7 @@
 // limitations under the License.
 
 use std::{
+    any::Any,
     fmt,
     fs::{File, OpenOptions},
     os::unix::fs::PermissionsExt,
@@ -31,12 +32,12 @@ use arrow::{
 use async_trait::async_trait;
 use bytesize::ByteSize;
 use datafusion::{
-    common::Result,
+    common::{Result, ScalarValue},
     error::DataFusionError,
-    physical_expr::{PhysicalExprRef, PhysicalSortExpr},
+    physical_expr::{PhysicalExprRef, PhysicalSortExpr, ScalarFunctionExpr, expressions::Literal},
     physical_plan::SendableRecordBatchStream,
 };
-use datafusion_ext_commons::df_execution_err;
+use datafusion_ext_commons::{df_execution_err, spark_hash::create_murmur3_hashes};
 use futures::StreamExt;
 use parking_lot::Mutex as SyncMutex;
 
@@ -177,6 +178,18 @@ fn evaluate_partition_ids(
     batch: &dyn LazyBatch,
     num_partitions: usize,
 ) -> Result<Vec<u32>> {
+    if let Ok(divisor) = i32::try_from(num_partitions)
+        && let Some(keys) = murmur3_partitioning_exprs(expr, divisor)
+    {
+        let arrays = evaluate_columns(batch, keys)?;
+        let mut hashes = create_murmur3_hashes(batch.num_rows(), &arrays, 42);
+        for hash in &mut hashes {
+            *hash = hash.rem_euclid(divisor);
+        }
+        let (ptr, len, capacity) = hashes.into_raw_parts();
+        return Ok(unsafe { Vec::from_raw_parts(ptr.cast::<u32>(), len, capacity) });
+    }
+
     let array = evaluate_columns(batch, std::slice::from_ref(expr))?.remove(0);
     let ids = array
         .as_any()
@@ -196,6 +209,23 @@ fn evaluate_partition_ids(
             Ok(id as u32)
         })
         .collect()
+}
+
+fn murmur3_partitioning_exprs(expr: &PhysicalExprRef, divisor: i32) -> Option<&[PhysicalExprRef]> {
+    let pmod = (expr.as_ref() as &dyn Any).downcast_ref::<ScalarFunctionExpr>()?;
+    let [hash, modulus] = pmod.args() else {
+        return None;
+    };
+    if pmod.fun().name() != "pmod" || divisor <= 0 {
+        return None;
+    }
+    let modulus = (modulus.as_ref() as &dyn Any).downcast_ref::<Literal>()?;
+    if modulus.value() != &ScalarValue::Int32(Some(divisor)) {
+        return None;
+    }
+    let hash = (hash.as_ref() as &dyn Any).downcast_ref::<ScalarFunctionExpr>()?;
+    (hash.fun().name() == "spark_ext_function_Spark_Murmur3Hash" && !hash.args().is_empty())
+        .then_some(hash.args())
 }
 
 fn evaluate_robin_partition_ids(
@@ -301,4 +331,47 @@ pub fn open_shuffle_file<P: AsRef<Path>>(path: P) -> std::io::Result<File> {
     std::fs::set_permissions(path_ref, std::fs::Permissions::from_mode(0o644))?;
 
     Ok(file)
+}
+
+#[cfg(test)]
+mod tests {
+    use arrow::{
+        datatypes::{DataType, Field, Schema},
+        record_batch::RecordBatch,
+    };
+    use datafusion::{common::config::ConfigOptions, physical_expr::expressions::Column};
+    use datafusion_ext_functions::create_auron_ext_udf;
+
+    use super::*;
+
+    #[test]
+    fn murmur3_partition_ids_match_generic_evaluation() -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![Field::new("key", DataType::Int32, true)]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![Arc::new(Int32Array::from(vec![Some(-5), None, Some(7)]))],
+        )?;
+        let call = |name: &str, args: Vec<PhysicalExprRef>| -> Result<PhysicalExprRef> {
+            let udf =
+                create_auron_ext_udf(name, 0, vec![DataType::Int32; args.len()], DataType::Int32)?;
+            Ok(Arc::new(ScalarFunctionExpr::new(
+                udf.name(),
+                udf.clone(),
+                args,
+                Arc::new(Field::new(name, DataType::Int32, true)),
+                Arc::new(ConfigOptions::default()),
+            )))
+        };
+        let hash = call("Spark_Murmur3Hash", vec![Arc::new(Column::new("key", 0))])?;
+        let divisor = Arc::new(Literal::new(ScalarValue::Int32(Some(3))));
+        let expr = call("Spark_Pmod", vec![hash, divisor])?;
+
+        assert!(murmur3_partitioning_exprs(&expr, 3).is_some());
+        assert!(murmur3_partitioning_exprs(&expr, 4).is_none());
+        assert_eq!(
+            evaluate_partition_ids(&expr, &batch, 3)?,
+            evaluate_partition_ids(&expr, &batch, 4)?,
+        );
+        Ok(())
+    }
 }

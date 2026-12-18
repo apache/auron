@@ -162,10 +162,12 @@ abstract class NativeShuffleExchangeBase(
             metricReporter)
           .asInstanceOf[AuronBlockStoreShuffleReaderBase[_, _]]
 
-        val ipcIterator = CompletionIterator[Object, Iterator[Object]](
-          reader.readIpc(),
-          taskContext.taskMetrics().mergeShuffleReadMetrics())
-        JniBridge.putResource(jniResourceId, () => ipcIterator)
+        JniBridge.putResource(
+          jniResourceId,
+          () =>
+            CompletionIterator[Object, Iterator[Object]](
+              reader.readIpc(),
+              taskContext.taskMetrics().mergeShuffleReadMetrics()))
 
         PhysicalPlanNode
           .newBuilder()

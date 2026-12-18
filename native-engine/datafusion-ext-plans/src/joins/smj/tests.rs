@@ -353,6 +353,40 @@ fn test_product_blocks_are_lazy_for_large_groups() {
 
 #[tokio::test]
 async fn test_compact_residual_filter_all_join_types_and_projections() -> Result<()> {
+    let lkeys = vec![None, Some(1), Some(1), Some(2), Some(3)];
+    let lvalues = vec![Some(5), Some(1), Some(20), None, Some(30)];
+    let rkeys = vec![None, Some(1), Some(1), Some(2), Some(4)];
+    let rvalues = vec![Some(5), Some(10), None, Some(0), Some(40)];
+    check_join_cases((lkeys, lvalues), (rkeys, rvalues), true).await
+}
+
+#[tokio::test]
+async fn test_hot_key_all_join_types() -> Result<()> {
+    let mut keys = vec![Some(1); 33];
+    keys.extend([Some(2), Some(2), Some(3)]);
+    for residual in [false, true] {
+        for hot_on_left in [false, true] {
+            let mut values = vec![Some(if hot_on_left { 0 } else { 10 }); 33];
+            values[32] = Some(if hot_on_left { 10 } else { 0 });
+            values.extend([None, Some(5), Some(5)]);
+            let long = (keys.clone(), values);
+            let short = (vec![Some(1), Some(2)], vec![Some(5), None]);
+            let (left, right) = if hot_on_left {
+                (long, short)
+            } else {
+                (short, long)
+            };
+            check_join_cases(left, right, residual).await?;
+        }
+    }
+    Ok(())
+}
+
+async fn check_join_cases(
+    (lkeys, lvalues): (Vec<Option<i32>>, Vec<Option<i32>>),
+    (rkeys, rvalues): (Vec<Option<i32>>, Vec<Option<i32>>),
+    residual: bool,
+) -> Result<()> {
     use arrow::array::BooleanArray;
     use datafusion::{
         common::JoinSide,
@@ -368,10 +402,6 @@ async fn test_compact_residual_filter_all_join_types_and_projections() -> Result
     };
 
     auron_memmgr::MemManager::init(1_000_000);
-    let lkeys = vec![None, Some(1), Some(1), Some(2), Some(3)];
-    let lvalues = vec![Some(5), Some(1), Some(20), None, Some(30)];
-    let rkeys = vec![None, Some(1), Some(1), Some(2), Some(4)];
-    let rvalues = vec![Some(5), Some(10), None, Some(0), Some(40)];
     let make_batch = |prefix: &str, keys: Vec<Option<i32>>, values: Vec<Option<i32>>| {
         RecordBatch::try_new(
             Arc::new(Schema::new(vec![
@@ -394,9 +424,10 @@ async fn test_compact_residual_filter_all_join_types_and_projections() -> Result
         for r in 0..rkeys.len() {
             if lkeys[l].is_some()
                 && lkeys[l] == rkeys[r]
-                && lvalues[l]
-                    .zip(rvalues[r])
-                    .is_some_and(|(lvalue, rvalue)| lvalue > rvalue)
+                && (!residual
+                    || lvalues[l]
+                        .zip(rvalues[r])
+                        .is_some_and(|(lvalue, rvalue)| lvalue > rvalue))
             {
                 matches.push((l, r));
                 lmatched[l] = true;
@@ -508,7 +539,8 @@ async fn test_compact_residual_filter_all_join_types_and_projections() -> Result
                     vec![0]
                 };
                 // The compact payload deliberately lists right before left and
-                // contains only values; neither value is in the output projection.
+                // contains only values; neither value is in the output
+                // projection.
                 let filter = CompactJoinFilter {
                     expression: Arc::new(BinaryExpr::new(
                         Arc::new(Column::new("lv", 1)),
@@ -539,7 +571,7 @@ async fn test_compact_residual_filter_all_join_types_and_projections() -> Result
                         Arc::new(Column::new("rk", 0)),
                     )],
                     join_type,
-                    Some(filter),
+                    residual.then_some(filter),
                     vec![SortOptions::default()],
                 )?);
                 let batches = collect(crate::joins::test::execute_projected(

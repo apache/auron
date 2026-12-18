@@ -1056,16 +1056,24 @@ impl PhysicalPlanner {
                     Arc::new(datafusion::common::config::ConfigOptions::default()),
                 ))
             }
-            ExprType::SparkUdfWrapperExpr(e) => Arc::new(SparkUDFWrapperExpr::try_new(
-                e.serialized.clone(),
-                convert_required!(e.return_type)?,
-                e.return_nullable,
-                e.params
-                    .iter()
-                    .map(|x| self.try_parse_physical_expr(x, input_schema))
-                    .collect::<Result<Vec<_>, _>>()?,
-                e.expr_string.clone(),
-            )?),
+            ExprType::SparkUdfWrapperExpr(e) => {
+                let expr = SparkUDFWrapperExpr::try_new(
+                    e.serialized.clone(),
+                    convert_required!(e.return_type)?,
+                    e.return_nullable,
+                    e.params
+                        .iter()
+                        .map(|x| self.try_parse_physical_expr(x, input_schema))
+                        .collect::<Result<Vec<_>, _>>()?,
+                    e.expr_string.clone(),
+                )?;
+                Arc::new(
+                    expr.with_fusion_options(
+                        e.fusion_max_fields,
+                        e.fusion_subexpression_elimination,
+                    ),
+                )
+            }
             ExprType::SparkScalarSubqueryWrapperExpr(e) => {
                 Arc::new(SparkScalarSubqueryWrapperExpr::try_new(
                     e.serialized.clone(),

@@ -18,8 +18,10 @@ package org.apache.auron
 
 import org.apache.spark.sql.AuronQueryTest
 import org.apache.spark.sql.auron.NativeConverters
-import org.apache.spark.sql.catalyst.expressions.{Add, Alias, AttributeReference, Cast, Expression, FromUnixTime, GreaterThan, LessThanOrEqual, Literal, Upper}
-import org.apache.spark.sql.execution.auron.plan.{NativeFilterExec, NativeProjectBase}
+import org.apache.spark.sql.catalyst.expressions.{Add, AttributeReference, Cast, Expression, FromUnixTime, GreaterThan, Literal, Stack, Upper}
+import org.apache.spark.sql.execution.{FilterExec, ProjectExec}
+import org.apache.spark.sql.execution.aggregate.BaseAggregateExec
+import org.apache.spark.sql.execution.auron.plan.NativeGenerateExec
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.{BooleanType, DataType, DoubleType, FloatType, IntegerType, StringType, StructType}
 
@@ -104,62 +106,62 @@ class NativeConvertersSuite
     }
   }
 
-  test("timestamp plus one day preserves local time across daylight saving transitions") {
+  test("timestamp interval expressions cannot cross a native conversion or pruning boundary") {
     if (AuronTestUtils.isSparkV32OrGreater) {
-      // Keep the timestamp addition above the shuffle so it is evaluated at runtime.
-      val query = """
-        |SELECT ts + INTERVAL '1' DAY AS ts
-        |FROM (
-        |  SELECT /*+ REPARTITION(1) */ ts
-        |  FROM VALUES
-        |    (TIMESTAMP '2024-03-09 12:00:00'),
-        |    (TIMESTAMP '2024-11-02 12:00:00')
-        |  AS t(ts)
-        |)
-        |""".stripMargin
-      for (zone <- Seq("UTC", "America/Los_Angeles"); fallbackEnabled <- Seq("false", "true")) {
-        withSQLConf(
-          SQLConf.SESSION_LOCAL_TIMEZONE.key -> zone,
-          "spark.auron.udf.singleChildFallback.enabled" -> fallbackEnabled) {
-          val df = checkSparkAnswer(query)
-          if (zone == "UTC") {
-            val plan = df.queryExecution.executedPlan
-            val project = collectFirst(plan) { case p: NativeProjectBase => p }
-              .getOrElse(fail(plan.toString))
-            val addition = project.expressions
-              .collectFirst { case alias: Alias => alias.child }
-              .getOrElse(fail(project.toString))
-            val native = NativeConverters.convertExpr(addition)
-            assert(native.getBinaryExpr.getOp == "Plus")
-            assert(!native.toString.contains("spark_udf_wrapper_expr"), native)
-          }
+      for (rhs <- Seq("INTERVAL '2' MINUTE", "CAST(s AS INTERVAL DAY TO SECOND)")) {
+        val expr = sql(s"""
+          |SELECT CAST(ts + $rhs AS STRING)
+          |FROM VALUES (TIMESTAMP '2026-01-01', '0 00:02:00') AS t(ts, s)
+          |""".stripMargin).queryExecution.analyzed.expressions.head.children.head
+        intercept[UnsupportedOperationException](NativeConverters.convertExpr(expr))
+        intercept[UnsupportedOperationException] {
+          NativeConverters.convertExprWithFallback(expr, false, e => fail(s"unexpected: $e"))
         }
+        val pruned = NativeConverters.convertScanPruningExpr(expr)
+        assert(pruned.getColumn.getName == "!__unsupported_pruning_expr__")
       }
     }
   }
 
-  test("filter evaluates a timestamp bound with a day-time interval literal natively") {
+  test("Spark evaluates the complete timestamp interval filter and projection") {
     if (AuronTestUtils.isSparkV32OrGreater) {
       withSQLConf(SQLConf.SESSION_LOCAL_TIMEZONE.key -> "UTC") {
-        val df = sql("""
-          |SELECT ts
-          |FROM VALUES (array(TIMESTAMP '2026-01-01 12:00:00',
-          |                   TIMESTAMP '2026-01-01 12:00:00.000001',
-          |                   CAST(NULL AS TIMESTAMP))) AS v(samples)
+        val df = checkSparkAnswer("""
+          |SELECT ts - INTERVAL '1' DAY FROM VALUES
+          |  (array(TIMESTAMP '2026-01-01 12:00:00', TIMESTAMP '2026-01-01 12:00:00.000001',
+          |    CAST(NULL AS TIMESTAMP))) AS v(samples)
           |LATERAL VIEW OUTER explode(samples) x AS ts
           |WHERE ts + INTERVAL '2' MINUTE <= TIMESTAMP '2026-01-01 12:02:00'
           |""".stripMargin)
-        checkAnswer(df, sql("SELECT TIMESTAMP '2026-01-01 12:00:00'"))
-
         val plan = df.queryExecution.executedPlan
-        val condition = collectFirst(plan) { case f: NativeFilterExec => f.condition }
-          .getOrElse(fail(plan.toString))
-        val bound = condition
-          .collectFirst { case e: LessThanOrEqual => e }
-          .getOrElse(fail(condition.toString))
-        val native = NativeConverters.convertExpr(bound)
-        assert(native.getBinaryExpr.getL.getBinaryExpr.getOp == "Plus", native)
-        assert(!native.toString.contains("spark_udf_wrapper_expr"), native)
+        assert(collectFirst(plan) { case f: FilterExec => f }.isDefined, plan)
+        assert(collectFirst(plan) { case p: ProjectExec => p }.isDefined, plan)
+      }
+    }
+  }
+
+  test("interval casts stay inside aggregate filters and conditional generator arguments") {
+    if (AuronTestUtils.isSparkV35OrGreater) {
+      withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
+        val input = """
+          |FROM VALUES (array('invalid', '2026-01-01')) AS v(samples)
+          |LATERAL VIEW OUTER explode(samples) x AS s
+          |""".stripMargin
+        val add = "CAST(s AS TIMESTAMP) + INTERVAL '1' DAY"
+        val aggregate = checkSparkAnswer(s"SELECT max($add) FILTER (WHERE s <> 'invalid') $input")
+        val plan = aggregate.queryExecution.executedPlan
+        assert(collectFirst(plan) { case a: BaseAggregateExec => a }.isDefined, plan)
+
+        val generated = checkSparkAnswer(s"""
+          |SELECT shifted $input
+          |LATERAL VIEW stack(2, IF(s = 'invalid', CAST(NULL AS TIMESTAMP), $add),
+          |  try_add(CAST(s AS TIMESTAMP), INTERVAL '1' DAY)) y AS shifted
+          |""".stripMargin).queryExecution.executedPlan
+        assert(
+          collectFirst(generated) {
+            case g: NativeGenerateExec if g.generator.isInstanceOf[Stack] => g
+          }.isDefined,
+          generated)
       }
     }
   }

@@ -24,31 +24,145 @@ use crate::{
     common::execution_context::WrappedRecordBatchSender,
     joins::{
         Idx, IdxRange, JoinParams,
-        join_filter::RunBatch,
-        product_blocks, ranges_iter,
-        smj::{
-            group_merge::{GroupAction, GroupMerger},
-            semi_join::SemiJoinSide::{L, R},
+        join_filter::{JoinFilter, RunBatch},
+        product_blocks, ranges_iter, ranges_num_rows,
+        smj::group_merge::{
+            GroupAction, GroupMerger, Side,
+            Side::{Left as L, Right as R},
         },
         stream_cursor::StreamCursor,
     },
     sort_merge_join_exec::Joiner,
 };
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum SemiJoinSide {
-    L,
-    R,
+#[derive(Default)]
+pub(super) struct StreamMatches {
+    fixed: Option<Side>,
+    matched: Vec<bool>,
+    remaining: usize,
+}
+
+impl StreamMatches {
+    pub(super) fn is_active(&self) -> bool {
+        self.fixed.is_some()
+    }
+
+    pub(super) fn rows<'a>(
+        &'a self,
+        ranges: &'a [IdxRange],
+    ) -> impl Iterator<Item = (Idx, bool)> + 'a {
+        let matched = (!self.matched.is_empty()).then_some(self.matched.as_slice());
+        ranges_iter(ranges)
+            .enumerate()
+            .map(move |(i, idx)| (idx, matched.is_none_or(|flags| flags[i])))
+    }
+
+    pub(super) fn advance(
+        &mut self,
+        action: GroupAction,
+        retained: Side,
+        merger: &GroupMerger,
+        (cur1, cur2): (&StreamCursor, &StreamCursor),
+        params: &JoinParams,
+        pending: &mut RunBatch,
+    ) -> Result<bool> {
+        let fixed = match action {
+            GroupAction::Stream(fixed) => fixed,
+            GroupAction::EndStream(fixed) => {
+                debug_assert!(self.fixed == Some(fixed));
+                self.fixed = None;
+                return Ok(fixed == retained);
+            }
+            _ => unreachable!(),
+        };
+        let first = self.fixed.is_none();
+        debug_assert!(first || self.fixed == Some(fixed));
+        self.fixed = Some(fixed);
+
+        if let Some(filter) = &params.residual_filter {
+            let (lranges, rranges) = (merger.lgroup(), merger.rgroup());
+            if first || fixed != retained {
+                self.remaining = ranges_num_rows(match retained {
+                    L => lranges,
+                    R => rranges,
+                });
+                self.matched.clear();
+                self.matched.resize(self.remaining, false);
+            }
+            if self.remaining != 0 {
+                self.evaluate(
+                    pending,
+                    filter,
+                    (cur1, cur2),
+                    (lranges, rranges),
+                    retained,
+                    params.batch_size.max(1),
+                )?;
+            }
+        }
+        Ok(fixed != retained)
+    }
+
+    fn evaluate(
+        &mut self,
+        pending: &mut RunBatch,
+        filter: &JoinFilter,
+        (cur1, cur2): (&StreamCursor, &StreamCursor),
+        (lranges, rranges): (&[IdxRange], &[IdxRange]),
+        retained: Side,
+        chunk_size: usize,
+    ) -> Result<()> {
+        debug_assert!(pending.is_empty());
+        let mut remaining = self.remaining;
+        let matched = &mut self.matched;
+        let evaluate = |pending: &mut RunBatch, matched: &mut [bool], remaining: &mut usize| {
+            pending.evaluate(filter, cur1.batches(), cur2.batches(), |run| {
+                let (positions, base) = match retained {
+                    L => (run.lpos, run.lbase),
+                    R => (run.rpos, run.rbase),
+                };
+                for &pos in positions {
+                    let flag = &mut matched[pos.wrapping_add(base) as usize];
+                    if !*flag {
+                        *flag = true;
+                        *remaining -= 1;
+                    }
+                }
+            })
+        };
+        for block in product_blocks(lranges, rranges, chunk_size) {
+            if !pending.accepts(block.lrange.batch_idx, block.rrange.batch_idx) {
+                evaluate(pending, matched, &mut remaining)?;
+            }
+            if remaining == 0 {
+                break;
+            }
+            let (offset, len) = match retained {
+                L => (block.loffset, block.lrange.len()),
+                R => (block.roffset, block.rrange.len()),
+            };
+            if matched[offset..offset + len].iter().all(|&flag| flag) {
+                continue;
+            }
+            pending.push(&block, 0, 0);
+            if pending.num_pairs() >= chunk_size {
+                evaluate(pending, matched, &mut remaining)?;
+            }
+        }
+        evaluate(pending, matched, &mut remaining)?;
+        self.remaining = remaining;
+        Ok(())
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct JoinerParams {
-    join_side: SemiJoinSide,
+    join_side: Side,
     semi: bool,
 }
 
 impl JoinerParams {
-    const fn new(join_side: SemiJoinSide, semi: bool) -> Self {
+    const fn new(join_side: Side, semi: bool) -> Self {
         Self { join_side, semi }
     }
 }
@@ -132,8 +246,8 @@ impl<const P: i32> SemiJoiner<P> {
         let mut pending = std::mem::take(&mut this.pending);
         let matched = &mut this.matched;
 
-        // Only this join's own side is queried, so the opposite side's position array
-        // is never read
+        // Only this join's own side is queried, so the opposite side's position
+        // array is never read
         let result = pending.evaluate(&join_filter, cur1.batches(), cur2.batches(), |run| {
             let (positions, shift) = match get_joiner(P).join_side {
                 L => (run.lpos, run.lbase),
@@ -282,9 +396,9 @@ impl<const P: i32> SemiJoiner<P> {
             }
         }
 
-        // The entire group is now accumulated into pending, so this is the earliest
-        // moment its rows can be finalized — but only worth actually evaluating
-        // once enough rows have been accumulated
+        // The entire group is now accumulated into pending, so this is the
+        // earliest moment its rows can be finalized — but only worth
+        // actually evaluating once enough rows have been accumulated
         if self.rows.len() >= chunk_size {
             self.as_mut().flush(cur1, cur2).await?;
         }
@@ -297,7 +411,7 @@ impl<const P: i32> SemiJoiner<P> {
         mut self: Pin<&mut Self>,
         cur1: &mut StreamCursor,
         cur2: &mut StreamCursor,
-        side: SemiJoinSide,
+        side: Side,
         ranges: &[IdxRange],
     ) -> Result<()> {
         if side != get_joiner(P).join_side || get_joiner(P).semi {
@@ -315,6 +429,28 @@ impl<const P: i32> SemiJoiner<P> {
         self.matched.resize(num_rows, false);
         if num_rows >= self.join_params.batch_size.max(1) {
             self.as_mut().flush(cur1, cur2).await?;
+        }
+        Ok(())
+    }
+
+    async fn emit_stream_rows(
+        mut self: Pin<&mut Self>,
+        cur1: &mut StreamCursor,
+        cur2: &mut StreamCursor,
+        ranges: &[IdxRange],
+        stream: &StreamMatches,
+    ) -> Result<()> {
+        let semi = get_joiner(P).semi;
+        if !semi && self.join_params.residual_filter.is_none() {
+            return Ok(());
+        }
+        for (idx, matched) in stream.rows(ranges) {
+            if matched == semi {
+                self.indices.push(idx);
+                if self.should_flush() {
+                    self.as_mut().flush_output(cur1, cur2).await?;
+                }
+            }
         }
         Ok(())
     }
@@ -344,11 +480,15 @@ impl<const P: i32> Joiner for SemiJoiner<P> {
         cur1: &mut StreamCursor,
         cur2: &mut StreamCursor,
     ) -> Result<()> {
-        let mut merger = GroupMerger::new();
+        let JoinerParams { join_side, semi } = get_joiner(P);
+        let mut merger =
+            GroupMerger::with_unmatched(!semi && join_side == L, !semi && join_side == R);
+        let mut stream = StreamMatches::default();
 
         while let Some(action) = merger.next(cur1, cur2).await? {
-            // Note: the group slices below live inside the merger and are invalidated by
-            // the next `next` / `release_batches` call
+            // Note: the group slices below live inside the merger and are
+            // invalidated by the next `next` / `release_batches`
+            // call
             match action {
                 GroupAction::LeftOnly => {
                     self.as_mut()
@@ -365,10 +505,35 @@ impl<const P: i32> Joiner for SemiJoiner<P> {
                         .emit_matched(cur1, cur2, merger.lgroup(), merger.rgroup())
                         .await?
                 }
+                GroupAction::Stream(_) | GroupAction::EndStream(_) => {
+                    if !stream.is_active() {
+                        self.as_mut().flush(cur1, cur2).await?;
+                    }
+                    let this = self.as_mut().get_mut();
+                    if stream.advance(
+                        action,
+                        join_side,
+                        &merger,
+                        (cur1, cur2),
+                        &this.join_params,
+                        &mut this.pending,
+                    )? {
+                        let ranges = match join_side {
+                            L => merger.lgroup(),
+                            R => merger.rgroup(),
+                        };
+                        self.as_mut()
+                            .emit_stream_rows(cur1, cur2, ranges, &stream)
+                            .await?;
+                    }
+                    self.as_mut().flush_output(cur1, cur2).await?;
+                    merger.release_batches(cur1, cur2);
+                    continue;
+                }
             }
 
-            // Batches addressed by accumulated data may be released now, and group
-            // boundaries are the only place to finalize it
+            // Batches addressed by accumulated data may be released now, and
+            // group boundaries are the only place to finalize it
             if self.should_flush()
                 || cur1.num_buffered_batches() > 2
                 || cur2.num_buffered_batches() > 2

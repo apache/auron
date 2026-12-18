@@ -47,7 +47,8 @@ fn left_then_right(
     left
 }
 
-/// The predicate can repeat a large column even if that column is absent from the output.
+/// The predicate can repeat a large column even if that column is absent from
+/// the output.
 pub(super) fn filter_candidates(
     filter: &JoinFilter,
     probe_left: bool,
@@ -155,7 +156,8 @@ async fn send(
     Ok(())
 }
 
-/// An unconditional singleton join repeats one build row and forwards contiguous probe columns.
+/// An unconditional singleton join repeats one build row and forwards
+/// contiguous probe columns.
 pub(super) async fn emit_singleton(
     params: &JoinParams,
     probe_left: bool,
@@ -258,7 +260,8 @@ pub(super) async fn emit_pairs(
     Ok(())
 }
 
-/// Emit rows from one input after its matches are known. Each input row occurs at most once.
+/// Emit rows from one input after its matches are known. Each input row occurs
+/// at most once.
 pub(super) async fn emit_selected(
     params: &JoinParams,
     side_left: bool,
