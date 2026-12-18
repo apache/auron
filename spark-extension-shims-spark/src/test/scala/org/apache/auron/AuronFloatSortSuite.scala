@@ -17,6 +17,8 @@
 package org.apache.auron
 
 import org.apache.spark.sql.AuronQueryTest
+import org.apache.spark.sql.catalyst.plans.physical.RangePartitioning
+import org.apache.spark.sql.execution.auron.plan.{NativeShuffleExchangeExec, NativeSortBase, NativeSortMergeJoinBase, NativeTakeOrderedBase, NativeWindowBase}
 
 class AuronFloatSortSuite extends AuronQueryTest with BaseAuronSQLSuite with AuronSQLTestHelper {
   import testImplicits._
@@ -61,11 +63,19 @@ class AuronFloatSortSuite extends AuronQueryTest with BaseAuronSQLSuite with Aur
         val d = sql("select d from v1 where id = 0").head().getDouble(0)
         assert(java.lang.Double.doubleToRawLongBits(d) == 0xfff8000000000000L)
       }
-      for (col <- Seq("d", "f")) {
-        checkSparkAnswerAndOperator(s"select id, $col from v1 order by $col asc nulls first, id")
-        checkSparkAnswerAndOperator(s"select id, $col from v1 order by $col asc nulls last, id")
-        checkSparkAnswerAndOperator(s"select id, $col from v1 order by $col desc nulls first, id")
-        checkSparkAnswerAndOperator(s"select id, $col from v1 order by $col desc nulls last, id")
+      for {
+        col <- Seq("d", "f")
+        direction <- Seq("asc", "desc")
+        nulls <- Seq("first", "last")
+      } {
+        val query = s"select id, $col from v1 order by $col $direction nulls $nulls, id"
+        var expected = Seq.empty[Int]
+        withSQLConf("spark.auron.enable" -> "false") {
+          expected = sql(query).collect().map(_.getInt(0)).toSeq
+        }
+        val df = checkSparkAnswerAndOperator(query)
+        assert(df.collect().map(_.getInt(0)).toSeq == expected)
+        assert(collect(df.queryExecution.executedPlan) { case e: NativeSortBase => e }.nonEmpty)
       }
     }
   }
@@ -95,13 +105,50 @@ class AuronFloatSortSuite extends AuronQueryTest with BaseAuronSQLSuite with Aur
     }
   }
 
+  test("range-partitioned sort of NaN and signed zero like Spark") {
+    val values = (10 until 210).map(i => (i, i % 2, Some(i - 110.0), false))
+    withSQLConf("spark.sql.shuffle.partitions" -> "4", "spark.sql.adaptive.enabled" -> "false") {
+      withFloatView(fileA ++ fileB ++ values) {
+        for {
+          col <- Seq("d", "f")
+          direction <- Seq("asc", "desc")
+          nulls <- Seq("first", "last")
+        } {
+          val query = s"select id, d, f from v1 order by $col $direction nulls $nulls, id"
+          var expectedIds = Seq.empty[Int]
+          withSQLConf("spark.auron.enable" -> "false") {
+            expectedIds = sql(query).collect().map(_.getInt(0)).toSeq
+          }
+          val df = checkSparkAnswerAndOperator(query)
+          assert(df.collect().map(_.getInt(0)).toSeq == expectedIds)
+          val exchanges = collect(df.queryExecution.executedPlan) {
+            case e: NativeShuffleExchangeExec
+                if e.outputPartitioning.isInstanceOf[RangePartitioning] =>
+              e
+          }
+          assert(exchanges.nonEmpty)
+          assert(exchanges.exists(_.numPartitions > 1))
+          val populatedPartitions = df.rdd
+            .mapPartitionsWithIndex { (index, rows) =>
+              if (rows.hasNext) Iterator(index) else Iterator.empty
+            }
+            .collect()
+          assert(populatedPartitions.length > 1)
+        }
+      }
+    }
+  }
+
   test("top-k of NaN and signed zero across partitions like Spark") {
     withFloatView(fileA, fileB) {
       withSQLConf("spark.auron.enable" -> "false") {
         assert(spark.table("t1").rdd.getNumPartitions == 2)
       }
       // A root limit merges partial results on the driver, and a nested limit merges natively.
-      checkSparkAnswerAndOperator("select id, d from v1 order by d, id limit 4")
+      val top = checkSparkAnswerAndOperator("select id, d from v1 order by d, id limit 4")
+      assert(collect(top.queryExecution.executedPlan) { case e: NativeTakeOrderedBase =>
+        e
+      }.nonEmpty)
       checkSparkAnswerAndOperator("select id, d from v1 order by d desc nulls last, id limit 4")
       checkSparkAnswerAndOperator("select id, f from v1 order by f, id limit 4")
       checkSparkAnswerAndOperator(
@@ -113,10 +160,45 @@ class AuronFloatSortSuite extends AuronQueryTest with BaseAuronSQLSuite with Aur
   }
 
   test("sort-merge join on NaN and signed zero keys like Spark") {
-    withSQLConf("spark.sql.autoBroadcastJoinThreshold" -> "-1") {
-      withFloatView(fileA, fileB) {
-        checkSparkAnswerAndOperator(
-          "select a.id, b.id from v1 a join v1 b on a.d = b.d where a.d is not null")
+    withSparkConf("spark.auron.forceShuffledHashJoin" -> "false") {
+      withSQLConf("spark.sql.autoBroadcastJoinThreshold" -> "-1") {
+        withFloatView(fileA, fileB) {
+          val df = checkSparkAnswerAndOperator(
+            "select a.id, b.id from v1 a join v1 b on a.d = b.d where a.d is not null")
+          assert(collect(df.queryExecution.executedPlan) { case e: NativeSortMergeJoinBase =>
+            e
+          }.nonEmpty)
+        }
+      }
+    }
+  }
+
+  test("floating-point window keys fall back after native sort") {
+    for (adaptive <- Seq("false", "true")) {
+      withSQLConf(
+        "spark.auron.enable.window" -> "true",
+        "spark.sql.adaptive.enabled" -> adaptive,
+        "spark.sql.shuffle.partitions" -> "2") {
+        withFloatView(fileA, fileB) {
+          val queries = Seq(
+            "select id, rank() over (order by d) as r from v1",
+            "select id, rank() over (partition by f order by id) as r from v1",
+            "select id, rank() over (order by named_struct('d', d)) as r from v1",
+            "select * from (select id, k, row_number() over " +
+              "(partition by k order by d, id) as r from v1) where r <= 2")
+          queries.foreach { query =>
+            val df = checkSparkAnswer(query)
+            val plan = stripAQEPlan(df.queryExecution.executedPlan)
+            assert(plan.collectFirst { case _: NativeWindowBase => true }.isEmpty, plan.toString)
+            assert(plan.collectFirst { case _: NativeSortBase => true }.nonEmpty, plan.toString)
+            assert(plan.collectFirst { case p if p.nodeName == "Window" => true }.nonEmpty)
+            if (query.contains("row_number()")) {
+              val limits = plan.collect { case p if p.nodeName == "WindowGroupLimit" => p }
+              assert(limits.exists(_.toString.contains("Partial")), plan.toString)
+              assert(limits.exists(_.toString.contains("Final")), plan.toString)
+            }
+          }
+        }
       }
     }
   }
