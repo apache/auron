@@ -17,7 +17,6 @@ use std::{any::Any, fmt::Formatter, mem, sync::Arc};
 
 use arrow::{
     array::{Array, ArrayRef, Int32Array},
-    compute::concat_batches,
     datatypes::SchemaRef,
     record_batch::{RecordBatch, RecordBatchOptions},
 };
@@ -328,12 +327,23 @@ async fn flush_window_batches(
 
     let _timer = elapsed_compute.timer();
     let input_batches = mem::take(staging_batches);
-    let batch = concat_batches(&window_ctx.input_schema, &input_batches)?;
-    let output_batch = process_window_batch(batch, window_ctx, processors)?;
-    exec_ctx
-        .baseline_metrics()
-        .record_output(output_batch.num_rows());
-    sender.send(output_batch).await;
+    let partition_size = input_batches.iter().map(|batch| batch.num_rows()).sum();
+    for processor in processors.iter_mut() {
+        processor.begin_partition(partition_size);
+        processor.prepare_partition(window_ctx, &input_batches)?;
+    }
+
+    for batch in input_batches {
+        let output_batch = process_window_batch(batch, window_ctx, processors)?;
+        exec_ctx
+            .baseline_metrics()
+            .record_output(output_batch.num_rows());
+        sender.send(output_batch).await;
+    }
+
+    for processor in processors.iter_mut() {
+        processor.end_partition()?;
+    }
     Ok(())
 }
 
@@ -751,6 +761,402 @@ mod test {
             "+-----+----+----+--------------+",
         ];
         assert_batches_eq!(expected, &batches);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_percent_rank_with_duplicates_and_other_rank_functions()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let task_ctx = SessionContext::new().task_ctx();
+
+        // One row per batch so the partition spans many batches.
+        let batches = [
+            build_table_i32(("grp", &vec![1]), ("id", &vec![1]), ("v", &vec![10]))?,
+            build_table_i32(("grp", &vec![1]), ("id", &vec![1]), ("v", &vec![20]))?,
+            build_table_i32(("grp", &vec![1]), ("id", &vec![2]), ("v", &vec![30]))?,
+            build_table_i32(("grp", &vec![2]), ("id", &vec![3]), ("v", &vec![40]))?,
+            build_table_i32(("grp", &vec![2]), ("id", &vec![4]), ("v", &vec![50]))?,
+        ];
+        let schema = batches[0].schema();
+        let input = Arc::new(TestMemoryExec::try_new(&[batches.to_vec()], schema, None)?);
+
+        let window_exprs = vec![
+            WindowExpr::new(
+                WindowFunction::PercentRank,
+                vec![],
+                Arc::new(Field::new("percent_rank", DataType::Float64, false)),
+                DataType::Float64,
+            ),
+            WindowExpr::new(
+                WindowFunction::RankLike(WindowRankType::RowNumber),
+                vec![],
+                Arc::new(Field::new("row_number", DataType::Int32, false)),
+                DataType::Int32,
+            ),
+            WindowExpr::new(
+                WindowFunction::RankLike(WindowRankType::Rank),
+                vec![],
+                Arc::new(Field::new("rank", DataType::Int32, false)),
+                DataType::Int32,
+            ),
+            WindowExpr::new(
+                WindowFunction::RankLike(WindowRankType::DenseRank),
+                vec![],
+                Arc::new(Field::new("dense_rank", DataType::Int32, false)),
+                DataType::Int32,
+            ),
+        ];
+        let window = Arc::new(WindowExec::try_new(
+            input,
+            window_exprs,
+            vec![Arc::new(Column::new("grp", 0))],
+            vec![PhysicalSortExpr {
+                expr: Arc::new(Column::new("id", 1)),
+                options: Default::default(),
+            }],
+            None,
+            true,
+        )?);
+
+        let batches =
+            datafusion::physical_plan::common::collect(window.execute(0, task_ctx)?).await?;
+        let expected = vec![
+            "+-----+----+----+--------------+------------+------+------------+",
+            "| grp | id | v  | percent_rank | row_number | rank | dense_rank |",
+            "+-----+----+----+--------------+------------+------+------------+",
+            "| 1   | 1  | 10 | 0.0          | 1          | 1    | 1          |",
+            "| 1   | 1  | 20 | 0.0          | 2          | 1    | 1          |",
+            "| 1   | 2  | 30 | 1.0          | 3          | 3    | 2          |",
+            "| 2   | 3  | 40 | 0.0          | 1          | 1    | 1          |",
+            "| 2   | 4  | 50 | 1.0          | 2          | 2    | 2          |",
+            "+-----+----+----+--------------+------------+------+------------+",
+        ];
+        assert_batches_eq!(expected, &batches);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_percent_rank_without_partition_by() -> Result<(), Box<dyn std::error::Error>> {
+        let task_ctx = SessionContext::new().task_ctx();
+
+        let batch1 = build_table_i32(
+            ("grp", &vec![1, 2]),
+            ("id", &vec![1, 1]),
+            ("v", &vec![10, 20]),
+        )?;
+        let batch2 = build_table_i32(
+            ("grp", &vec![2, 1]),
+            ("id", &vec![2, 3]),
+            ("v", &vec![30, 40]),
+        )?;
+        let schema = batch1.schema();
+        let input = Arc::new(TestMemoryExec::try_new(
+            &[vec![batch1, batch2]],
+            schema,
+            None,
+        )?);
+
+        let window_exprs = vec![WindowExpr::new(
+            WindowFunction::PercentRank,
+            vec![],
+            Arc::new(Field::new("percent_rank", DataType::Float64, false)),
+            DataType::Float64,
+        )];
+        let window = Arc::new(WindowExec::try_new(
+            input,
+            window_exprs,
+            vec![],
+            vec![PhysicalSortExpr {
+                expr: Arc::new(Column::new("id", 1)),
+                options: Default::default(),
+            }],
+            None,
+            true,
+        )?);
+
+        let batches =
+            datafusion::physical_plan::common::collect(window.execute(0, task_ctx)?).await?;
+        let expected = vec![
+            "+-----+----+----+--------------------+",
+            "| grp | id | v  | percent_rank       |",
+            "+-----+----+----+--------------------+",
+            "| 1   | 1  | 10 | 0.0                |",
+            "| 2   | 1  | 20 | 0.0                |",
+            "| 2   | 2  | 30 | 0.6666666666666666 |",
+            "| 1   | 3  | 40 | 1.0                |",
+            "+-----+----+----+--------------------+",
+        ];
+        assert_batches_eq!(expected, &batches);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_percent_rank_output_split_into_batches() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let task_ctx = SessionContext::new().task_ctx();
+
+        use datafusion_ext_commons::batch_size;
+        let rows = batch_size() * 2 + batch_size() / 2;
+        let grp = vec![1i32; rows];
+        let id: Vec<i32> = (0..rows as i32).collect();
+        let v: Vec<i32> = (0..rows as i32).collect();
+
+        // Feed many small batches so the partition spans more than one coalesced batch.
+        let mut batches = vec![];
+        for chunk_start in (0..rows).step_by(100) {
+            let chunk_end = (chunk_start + 100).min(rows);
+            batches.push(build_table_i32(
+                ("grp", &grp[chunk_start..chunk_end].to_vec()),
+                ("id", &id[chunk_start..chunk_end].to_vec()),
+                ("v", &v[chunk_start..chunk_end].to_vec()),
+            )?);
+        }
+        let schema = batches[0].schema();
+        let input = Arc::new(TestMemoryExec::try_new(&[batches], schema, None)?);
+
+        let window_exprs = vec![WindowExpr::new(
+            WindowFunction::PercentRank,
+            vec![],
+            Arc::new(Field::new("percent_rank", DataType::Float64, false)),
+            DataType::Float64,
+        )];
+        let window = Arc::new(WindowExec::try_new(
+            input,
+            window_exprs,
+            vec![Arc::new(Column::new("grp", 0))],
+            vec![PhysicalSortExpr {
+                expr: Arc::new(Column::new("id", 1)),
+                options: Default::default(),
+            }],
+            None,
+            true,
+        )?);
+
+        let batches =
+            datafusion::physical_plan::common::collect(window.execute(0, task_ctx)?).await?;
+        assert!(
+            batches.len() > 1,
+            "expected percent_rank output to be split across multiple batches, got {}",
+            batches.len()
+        );
+        assert!(
+            batches.len() <= 3,
+            "expected at most 3 batches, got {}",
+            batches.len()
+        );
+        let mut total_rows = 0usize;
+        let mut recovered = Vec::with_capacity(rows);
+        let mut cursor = 0usize;
+        for batch in &batches {
+            assert!(batch.num_rows() <= batch_size());
+            total_rows += batch.num_rows();
+            let out = batch
+                .column(3)
+                .as_any()
+                .downcast_ref::<arrow::array::Float64Array>()
+                .expect("percent_rank column should be a Float64Array");
+            for i in 0..batch.num_rows() {
+                let expected = cursor as f64 / (rows - 1) as f64;
+                assert!(
+                    (out.value(i) - expected).abs() < 1e-12,
+                    "row {}: got {}, expected {}",
+                    cursor,
+                    out.value(i),
+                    expected
+                );
+                recovered.push(cursor);
+                cursor += 1;
+            }
+        }
+        assert_eq!(total_rows, rows);
+        assert_eq!(recovered, (0..rows).collect::<Vec<_>>());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_lead_across_multiple_batches() -> Result<(), Box<dyn std::error::Error>> {
+        let task_ctx = SessionContext::new().task_ctx();
+        use datafusion_ext_commons::batch_size;
+        let rows = batch_size() + 5;
+        let grp = vec![1i32; rows];
+        let id: Vec<i32> = (0..rows as i32).collect();
+        let v: Vec<i32> = (0..rows as i32).collect();
+
+        let mut batches = vec![];
+        for chunk_start in (0..rows).step_by(100) {
+            let chunk_end = (chunk_start + 100).min(rows);
+            batches.push(build_table_i32(
+                ("grp", &grp[chunk_start..chunk_end].to_vec()),
+                ("id", &id[chunk_start..chunk_end].to_vec()),
+                ("v", &v[chunk_start..chunk_end].to_vec()),
+            )?);
+        }
+        let schema = batches[0].schema();
+        let input = Arc::new(TestMemoryExec::try_new(&[batches], schema, None)?);
+
+        let offset = 5i32;
+        let window_exprs = vec![WindowExpr::new(
+            WindowFunction::Lead,
+            vec![
+                Arc::new(Column::new("v", 2)),
+                Arc::new(Literal::new(ScalarValue::Int32(Some(offset)))),
+                Arc::new(Literal::new(ScalarValue::Int32(Some(-1)))),
+            ],
+            Arc::new(Field::new("v_lead", DataType::Int32, false)),
+            DataType::Int32,
+        )];
+        let window = Arc::new(WindowExec::try_new(
+            input,
+            window_exprs,
+            vec![Arc::new(Column::new("grp", 0))],
+            vec![PhysicalSortExpr {
+                expr: Arc::new(Column::new("id", 1)),
+                options: Default::default(),
+            }],
+            None,
+            true,
+        )?);
+
+        let batches =
+            datafusion::physical_plan::common::collect(window.execute(0, task_ctx)?).await?;
+        assert!(batches.len() > 1);
+        let mut cursor = 0usize;
+        for batch in &batches {
+            let out = batch
+                .column(3)
+                .as_any()
+                .downcast_ref::<arrow::array::Int32Array>()
+                .expect("lead column should be an Int32Array");
+            for i in 0..batch.num_rows() {
+                let expected = if cursor + (offset as usize) < rows {
+                    (cursor + offset as usize) as i32
+                } else {
+                    -1
+                };
+                assert_eq!(out.value(i), expected, "row {cursor}");
+                cursor += 1;
+            }
+        }
+        assert_eq!(cursor, rows);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_lead_with_negative_offset_and_partitions()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let task_ctx = SessionContext::new().task_ctx();
+        let input = build_table(
+            ("grp", &vec![1, 1, 1, 2, 2]),
+            ("id", &vec![1, 2, 3, 1, 2]),
+            ("v", &vec![10, 20, 30, 40, 50]),
+        )?;
+        let window_exprs = vec![WindowExpr::new(
+            WindowFunction::Lead,
+            vec![
+                Arc::new(Column::new("v", 2)),
+                Arc::new(Literal::new(ScalarValue::Int32(Some(-1)))),
+                Arc::new(Literal::new(ScalarValue::Int32(Some(-1)))),
+            ],
+            Arc::new(Field::new("v_lead", DataType::Int32, false)),
+            DataType::Int32,
+        )];
+        let window = Arc::new(WindowExec::try_new(
+            input,
+            window_exprs,
+            vec![Arc::new(Column::new("grp", 0))],
+            vec![PhysicalSortExpr {
+                expr: Arc::new(Column::new("id", 1)),
+                options: Default::default(),
+            }],
+            None,
+            true,
+        )?);
+        let batches =
+            datafusion::physical_plan::common::collect(window.execute(0, task_ctx)?).await?;
+        assert_batches_eq!(
+            [
+                "+-----+----+----+--------+",
+                "| grp | id | v  | v_lead |",
+                "+-----+----+----+--------+",
+                "| 1   | 1  | 10 | -1     |",
+                "| 1   | 2  | 20 | 10     |",
+                "| 1   | 3  | 30 | 20     |",
+                "| 2   | 1  | 40 | -1     |",
+                "| 2   | 2  | 50 | 40     |",
+                "+-----+----+----+--------+",
+            ],
+            &batches
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_cume_dist_across_multiple_batches_peer_groups()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let task_ctx = SessionContext::new().task_ctx();
+        use datafusion_ext_commons::batch_size;
+        let rows = batch_size() + 5;
+        // group size 3000 so a peer group crosses the coalesced batch boundary
+        let group_size = 3000usize;
+        let grp = vec![1i32; rows];
+        let id: Vec<i32> = (0..rows as i32)
+            .map(|i| (i as usize / group_size) as i32)
+            .collect();
+        let v: Vec<i32> = (0..rows as i32).collect();
+
+        let mut batches = vec![];
+        for chunk_start in (0..rows).step_by(100) {
+            let chunk_end = (chunk_start + 100).min(rows);
+            batches.push(build_table_i32(
+                ("grp", &grp[chunk_start..chunk_end].to_vec()),
+                ("id", &id[chunk_start..chunk_end].to_vec()),
+                ("v", &v[chunk_start..chunk_end].to_vec()),
+            )?);
+        }
+        let schema = batches[0].schema();
+        let input = Arc::new(TestMemoryExec::try_new(&[batches], schema, None)?);
+
+        let window_exprs = vec![WindowExpr::new(
+            WindowFunction::CumeDist,
+            vec![],
+            Arc::new(Field::new("cume_dist", DataType::Float64, false)),
+            DataType::Float64,
+        )];
+        let window = Arc::new(WindowExec::try_new(
+            input,
+            window_exprs,
+            vec![Arc::new(Column::new("grp", 0))],
+            vec![PhysicalSortExpr {
+                expr: Arc::new(Column::new("id", 1)),
+                options: Default::default(),
+            }],
+            None,
+            true,
+        )?);
+
+        let batches =
+            datafusion::physical_plan::common::collect(window.execute(0, task_ctx)?).await?;
+        assert!(batches.len() > 1);
+        let mut cursor = 0usize;
+        for batch in &batches {
+            let out = batch
+                .column(3)
+                .as_any()
+                .downcast_ref::<arrow::array::Float64Array>()
+                .expect("cume_dist column should be a Float64Array");
+            let out = out.clone();
+            for i in 0..batch.num_rows() {
+                let group_end = ((cursor / group_size + 1) * group_size).min(rows);
+                let expected = group_end as f64 / rows as f64;
+                assert!(
+                    (out.value(i) - expected).abs() < 1e-12,
+                    "row {cursor}: got {}, expected {expected}",
+                    out.value(i)
+                );
+                cursor += 1;
+            }
+        }
+        assert_eq!(cursor, rows);
         Ok(())
     }
 
