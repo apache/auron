@@ -24,10 +24,13 @@ import java.util.concurrent.TimeUnit
 import scala.collection.JavaConverters._
 import scala.util.control.NonFatal
 
+import org.apache.commons.lang3.reflect.MethodUtils
 import org.apache.hadoop.fs.Path
 import org.apache.iceberg.{AddedRowsScanTask, ChangelogScanTask, DataFiles, DeletedDataFileScanTask, FileFormat, FileScanTask, MetadataColumns, PartitionData, ScanTask, Table, TableProperties}
 import org.apache.iceberg.data.{GenericAppenderFactory, GenericRecord, Record}
 import org.apache.iceberg.deletes.PositionDelete
+import org.apache.iceberg.expressions.{And => IcebergAnd, Expression => IcebergExpression}
+import org.apache.iceberg.expressions.Expression.Operation
 import org.apache.iceberg.mapping.{MappingUtil, NameMappingParser}
 import org.apache.iceberg.spark.Spark3Util
 import org.apache.parquet.column.ParquetProperties.WriterVersion
@@ -1039,6 +1042,8 @@ class AuronIcebergIntegrationSuite
             checkSparkAnswerAndOperator(
               s"SELECT * FROM local.db.t_decimal_pruning WHERE d IN (${decimalLiteral(100)}, ${decimalLiteral(500)})")
             checkSparkAnswerAndOperator(
+              s"SELECT * FROM local.db.t_decimal_pruning WHERE d NOT IN (${decimalLiteral(100)}, ${decimalLiteral(500)})")
+            checkSparkAnswerAndOperator(
               s"SELECT * FROM local.db.t_decimal_pruning WHERE d = ${decimalLiteral(100)} OR id < 10")
             checkSparkAnswerAndOperator(
               s"SELECT * FROM local.db.t_decimal_pruning.changes WHERE d = ${decimalLiteral(100)}")
@@ -1121,6 +1126,101 @@ class AuronIcebergIntegrationSuite
       val plan = df.queryExecution.executedPlan.toString()
       assert(plan.contains("NativeIcebergTableScan"))
       assert(plan.contains("NativeFilter"))
+    }
+  }
+
+  test("iceberg string NOT IN prunes all-null Parquet row groups") {
+    val tableName = "local.db.t_not_in_pruning"
+    withTable(tableName) {
+      sql(s"CREATE TABLE $tableName (id INT, v STRING) USING iceberg")
+      val table = Spark3Util.loadIcebergTable(spark, tableName)
+      val path = new Path(table.locationProvider().newDataLocation("not-in.parquet"))
+      val schema = MessageTypeParser.parseMessageType("""
+        |message not_in {
+        |  required int32 id = 1;
+        |  optional binary v (UTF8) = 2;
+        |}
+        |""".stripMargin)
+      val groups = new SimpleGroupFactory(schema)
+      val conf = spark.sessionState.newHadoopConf()
+      val writer = ExampleParquetWriter
+        .builder(path)
+        .withConf(conf)
+        .withType(schema)
+        .withDictionaryEncoding(false)
+        .withRowGroupSize(1024L)
+        .withMinRowCountForPageSizeCheck(100)
+        .withMaxRowCountForPageSizeCheck(100)
+        .build()
+      val values = Seq(None, Some("x"), Some("y"), Some("keep"))
+      val rowsPerValue = 500
+      try {
+        values.zipWithIndex.foreach { case (value, index) =>
+          (0 until rowsPerValue).foreach { offset =>
+            val group = groups.newGroup().append("id", index * rowsPerValue + offset)
+            value.foreach(v => group.append("v", v))
+            writer.write(group)
+          }
+        }
+      } finally {
+        writer.close()
+      }
+      val reader = ParquetFileReader.open(HadoopInputFile.fromPath(path, conf))
+      val blocks =
+        try reader.getFooter.getBlocks.asScala.toSeq
+        finally reader.close()
+      val nullBlocks = blocks.filter { block =>
+        val column = block.getColumns.get(1)
+        column.getStatistics.isNumNullsSet && column.getStatistics.getNumNulls == block.getRowCount
+      }
+      assert(nullBlocks.nonEmpty && nullBlocks.size < blocks.size)
+      val rowCount = values.size * rowsPerValue
+      val file = DataFiles
+        .builder(table.spec())
+        .withInputFile(table.io().newInputFile(path.toString))
+        .withRecordCount(rowCount)
+        .build()
+      table.newAppend().appendFile(file).commit()
+
+      withSQLConf(
+        "spark.sql.adaptive.enabled" -> "false",
+        "spark.auron.parquet.enable.pageFiltering" -> "false",
+        "spark.auron.parquet.enable.bloomFilter" -> "false") {
+        def scanWhere(condition: String): NativeIcebergTableScanExec = {
+          val df = checkSparkAnswerAndOperator(s"SELECT id, v FROM $tableName WHERE $condition")
+          assert(df.queryExecution.executedPlan.toString.contains("NativeFilter"))
+          val scan = executedNativeIcebergTableScanExec(df)
+          assert(scan.staticPlan.scanTasks.size == 1)
+          scan
+        }
+
+        val condition = "v NOT IN ('x', 'y')"
+        val original = scanWhere(condition)
+        val explicit = scanWhere(s"$condition AND v IS NOT NULL")
+        // Keep statistics pruning active even if the entire NOT IN expression is dropped.
+        val ranged = scanWhere(s"$condition AND id >= 0")
+        val filters = MethodUtils
+          .invokeMethod(original.basedScan.scan, true, "filterExpressions")
+          .asInstanceOf[java.util.List[IcebergExpression]]
+          .asScala
+        assert(filters.size == 1 && filters.head.isInstanceOf[IcebergAnd], filters)
+        val and = filters.head.asInstanceOf[IcebergAnd]
+        assert(and.left().op() == Operation.NOT_NULL && and.right().op() == Operation.NOT_IN)
+        Seq(explicit, original, ranged).foreach { scan =>
+          assert(scan.metrics("row_groups_pruned_statistics").value == nullBlocks.size)
+          assert(
+            scan.metrics("row_groups_matched_statistics").value == blocks.size - nullBlocks.size)
+          assert(
+            scan.metrics("output_rows").value == rowCount - nullBlocks.map(_.getRowCount).sum)
+        }
+        val pruning = original.staticPlan.pruningPredicates
+        assert(
+          pruning.size == 1 && pruning.head.getIsNotNullExpr.getExpr.getColumn.getName == "v")
+        // A null row can still match the other branch of the OR.
+        val disjunction = scanWhere(s"$condition OR id = 0")
+        assert(disjunction.metrics("row_groups_pruned_statistics").value == 0)
+        scanWhere("NOT (id >= 100 AND v = 'x')")
+      }
     }
   }
 

@@ -801,15 +801,26 @@ object IcebergScanSupport extends Logging {
       scan: AnyRef,
       readSchema: StructType,
       format: FileFormat): Seq[pb.PhysicalExprNode] = {
-    scanFilterExpressions(scan).flatMap { expr =>
-      convertIcebergFilterExpression(expr, readSchema, format) match {
-        case Some(converted) =>
-          Some(NativeConverters.convertScanPruningExpr(converted))
-        case None =>
-          logDebug(s"Skip unsupported Iceberg pruning expression: $expr")
-          None
+    scanFilterExpressions(scan)
+      .flatMap(convertPruningConjuncts(_, readSchema, format))
+      .map(NativeConverters.convertScanPruningExpr)
+  }
+
+  private[iceberg] def convertPruningConjuncts(
+      expr: IcebergExpression,
+      readSchema: StructType,
+      format: FileFormat): Iterator[SparkExpression] = expr match {
+    // Iceberg can introduce ANDs after Spark splits filters, e.g. NOT NULL AND NOT IN.
+    // Keep OR and NOT intact: their children need not hold for every matching row.
+    case and: IcebergAnd =>
+      convertPruningConjuncts(and.left(), readSchema, format) ++
+        convertPruningConjuncts(and.right(), readSchema, format)
+    case _ =>
+      val converted = convertIcebergFilterExpression(expr, readSchema, format)
+      if (converted.isEmpty) {
+        logDebug(s"Skip unsupported Iceberg pruning expression: $expr")
       }
-    }
+      converted.iterator
   }
 
   private def scanFilterExpressions(scan: AnyRef): Seq[IcebergExpression] = {
