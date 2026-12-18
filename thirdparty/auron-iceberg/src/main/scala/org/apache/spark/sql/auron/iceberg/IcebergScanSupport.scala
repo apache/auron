@@ -73,7 +73,9 @@ object IcebergScanSupport extends Logging {
   private val ChangelogMetadataColumnNames = Set(
     MetadataColumns.CHANGE_TYPE.name(),
     MetadataColumns.CHANGE_ORDINAL.name(),
-    MetadataColumns.COMMIT_SNAPSHOT_ID.name())
+    MetadataColumns.COMMIT_SNAPSHOT_ID.name(),
+    MetadataColumns.FILE_PATH.name(),
+    MetadataColumns.SPEC_ID.name())
 
   def isIcebergScan(scan: Scan): Boolean =
     scan.getClass.getName == SparkChangelogScanClassName ||

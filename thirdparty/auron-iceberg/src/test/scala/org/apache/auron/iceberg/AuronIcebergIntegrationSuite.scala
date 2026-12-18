@@ -42,7 +42,7 @@ import org.apache.spark.sql.{DataFrame, Row}
 import org.apache.spark.sql.auron.AuronColumnarOverrides
 import org.apache.spark.sql.auron.iceberg.{IcebergConvertProvider, IcebergScanSupport}
 import org.apache.spark.sql.catalyst.CatalystTypeConverters
-import org.apache.spark.sql.catalyst.expressions.{Add, Alias, And, Attribute, EqualTo, Expression, GreaterThan, In, Literal, Not, Or, Rand}
+import org.apache.spark.sql.catalyst.expressions.{Add, Alias, And, Attribute, Cast, EqualTo, Expression, GreaterThan, In, InSet, IsNotNull, Literal, Not, Or, Rand}
 import org.apache.spark.sql.catalyst.trees.TreeNodeTag
 import org.apache.spark.sql.execution.{FilterExec, FormattedMode, ProjectExec, SparkPlan}
 import org.apache.spark.sql.execution.ExplainUtils.collectFirst
@@ -50,7 +50,8 @@ import org.apache.spark.sql.execution.adaptive.{AdaptiveSparkPlanExec, QueryStag
 import org.apache.spark.sql.execution.auron.plan.NativeIcebergTableScanExec
 import org.apache.spark.sql.execution.datasources.v2.BatchScanExec
 import org.apache.spark.sql.execution.ui.SparkListenerDriverAccumUpdates
-import org.apache.spark.sql.types.{DecimalType, DoubleType, FloatType, IntegerType, LongType}
+import org.apache.spark.sql.types.{DecimalType, DoubleType, FloatType, IntegerType, LongType, StringType}
+import org.apache.spark.unsafe.types.UTF8String
 
 class AuronIcebergIntegrationSuite
     extends org.apache.spark.sql.QueryTest
@@ -1530,6 +1531,134 @@ class AuronIcebergIntegrationSuite
     }
   }
 
+  test("iceberg native changelog scan prunes tasks by _file and _spec_id") {
+    val tableName = "local.db.t_changelog_file_spec_pruning"
+    withTable(tableName) {
+      sql(s"""
+             |create table $tableName (id int, p int)
+             |using iceberg
+             |partitioned by (p)
+             |tblproperties ('format-version' = '2')
+             |""".stripMargin)
+      sql(s"insert into $tableName values (1, 1)")
+      val startSnapshotId = currentSnapshotId(tableName)
+      sql(s"delete from $tableName where p = 1")
+      sql(s"insert into $tableName values (2, 2)")
+      sql(s"alter table $tableName add partition field bucket(4, id)")
+      sql(s"insert into $tableName values (3, 3)")
+      val endSnapshotId = currentSnapshotId(tableName)
+
+      def collectChanges(columns: String*): Seq[Row] = {
+        var rows: Seq[Row] = Nil
+        withSQLConf("spark.auron.enabled" -> "false") {
+          rows = spark.read
+            .option("start-snapshot-id", startSnapshotId)
+            .option("end-snapshot-id", endSnapshotId)
+            .table(s"$tableName.changes")
+            .select(columns.head, columns.tail: _*)
+            .collect()
+            .toSeq
+        }
+        rows
+      }
+      val changeById = collectChanges("id", "_change_type", "_change_ordinal")
+        .map(r => r.getInt(0) -> ((r.getString(1), r.getInt(2))))
+        .toMap
+      val fileSpecRows = collectChanges("id", "_spec_id", "_file")
+      val specById = fileSpecRows.map(r => r.getInt(0) -> r.getInt(1)).toMap
+      val fileById = fileSpecRows.map(r => r.getInt(0) -> r.getString(2)).toMap
+      assert(
+        changeById.keys.toSeq.sorted.map(id =>
+          (id, changeById(id)._1, changeById(id)._2, specById(id))) ==
+          Seq((1, "DELETE", 0, 0), (2, "INSERT", 1, 0), (3, "INSERT", 2, 1)))
+
+      def checkPlan(
+          condition: Map[String, Attribute] => Expression,
+          expectedTaskCount: Int): Unit = {
+        val scan = rawChangelogScan(
+          tableName,
+          startSnapshotId,
+          endSnapshotId,
+          Seq("id", "_change_type", "_spec_id", "_file"))
+        val attributes = scan.output.map(attribute => attribute.name -> attribute).toMap
+        val predicate = condition(attributes)
+        new IcebergConvertProvider().prepare(FilterExec(predicate, scan))
+        assert(IcebergScanSupport.plan(scan).get.scanTasks.size == expectedTaskCount, predicate)
+      }
+
+      checkPlan(a => EqualTo(a("_spec_id"), Literal(1)), 1)
+      checkPlan(a => EqualTo(Literal(0), a("_spec_id")), 2)
+      checkPlan(a => In(a("_spec_id"), Seq(Literal(1), Literal(99))), 1)
+      checkPlan(a => EqualTo(a("_spec_id"), Literal(99)), 0)
+      checkPlan(a => EqualTo(a("_file"), Literal(fileById(1))), 1)
+      checkPlan(
+        a => In(a("_file"), Seq(Literal(fileById(2)), Literal.create(null, StringType))),
+        1)
+      checkPlan(a => InSet(a("_file"), Set(UTF8String.fromString(fileById(3)))), 1)
+      checkPlan(a => EqualTo(a("_file"), Literal("missing")), 0)
+      checkPlan(
+        a =>
+          And(EqualTo(a("_spec_id"), Literal(0)), EqualTo(a("_change_type"), Literal("INSERT"))),
+        1)
+      checkPlan(a => IsNotNull(a("_file")), 3)
+      checkPlan(a => EqualTo(a("_spec_id").newInstance(), Literal(1)), 3)
+      checkPlan(a => EqualTo(Cast(a("_spec_id"), LongType), Literal(1L)), 3)
+      checkPlan(a => Not(EqualTo(a("_spec_id"), Literal(0))), 3)
+    }
+  }
+
+  test("iceberg native changelog scan prunes _file and _spec_id predicates from subqueries") {
+    val tableName = "local.db.t_changelog_file_spec_sql"
+    val viewName = "t_changelog_file_spec_events"
+    withTable(tableName) {
+      withTempView(viewName) {
+        sql(s"""
+               |create table $tableName (id int, p int)
+               |using iceberg
+               |partitioned by (p)
+               |tblproperties ('format-version' = '2')
+               |""".stripMargin)
+        sql(s"insert into $tableName values (1, 1)")
+        val startSnapshotId = currentSnapshotId(tableName)
+        sql(s"delete from $tableName where p = 1")
+        sql(s"insert into $tableName values (2, 2)")
+        sql(s"alter table $tableName add partition field bucket(4, id)")
+        sql(s"insert into $tableName values (3, 3)")
+        val endSnapshotId = currentSnapshotId(tableName)
+        spark.read
+          .option("start-snapshot-id", startSnapshotId)
+          .option("end-snapshot-id", endSnapshotId)
+          .table(s"$tableName.changes")
+          .select("id", "_change_type", "_change_ordinal", "_spec_id", "_file")
+          .createOrReplaceTempView(viewName)
+
+        var fileOfId2 = ""
+        withSQLConf("spark.auron.enabled" -> "false") {
+          fileOfId2 = sql(s"select _file from $viewName where id = 2").head().getString(0)
+        }
+
+        def checkPruned(predicate: String, expectedId: Int): Unit = {
+          val df = checkSparkAnswerAndOperator(s"""
+               |select c.id
+               |from $viewName c
+               |where exists (
+               |  select 1
+               |  from values (1), (2), (3), (4) as w(id)
+               |  where w.id = c.id and $predicate
+               |)
+               |""".stripMargin)
+          val scan = executedNativeIcebergTableScanExec(df, "t_changelog_file_spec_sql")
+          assert(scan.staticPlan.scanTasks.size == 1, predicate)
+          assert(scan.metrics("numFiles").value == 1L, predicate)
+          checkAnswer(df, Seq(Row(expectedId)))
+        }
+
+        checkPruned("c._spec_id = 1", 3)
+        checkPruned(s"c._file = '$fileOfId2'", 2)
+      }
+    }
+  }
+
   test("iceberg native scan supports full-data-file delete changelog scan") {
     withTable("local.db.t_changelog_full_file_delete") {
       withTempView("t_changelog_full_file_delete_changes") {
@@ -2133,13 +2262,14 @@ class AuronIcebergIntegrationSuite
   private def rawChangelogScan(
       tableName: String,
       startSnapshotId: Long,
-      endSnapshotId: Long): BatchScanExec = {
-    spark.read
+      endSnapshotId: Long,
+      columns: Seq[String] = Nil): BatchScanExec = {
+    val changes = spark.read
       .option("start-snapshot-id", startSnapshotId)
       .option("end-snapshot-id", endSnapshotId)
       .table(s"$tableName.changes")
-      .queryExecution
-      .sparkPlan
+    val df = if (columns.isEmpty) changes else changes.selectExpr(columns: _*)
+    df.queryExecution.sparkPlan
       .collectFirst {
         case scan: BatchScanExec if isChangelogScan(scan.scan) => scan
       }
