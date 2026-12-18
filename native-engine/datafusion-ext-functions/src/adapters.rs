@@ -16,13 +16,15 @@
 //! Thin `ScalarUDF` adapters that reconcile Auron's ext-function calling
 //! convention with the `datafusion-spark` UDFs they delegate to.
 //!
-//! Adapters supply Spark's planned array types, SHA-2 width, and session timezone.
+//! Adapters supply Spark's planned array types, SHA-2 width, session timezone,
+//! and `size` null mode.
 
 use std::sync::Arc;
 
 use arrow::{
-    array::{ArrayRef, Int32Array, make_array},
-    datatypes::{DataType, Field, TimeUnit},
+    array::{Array, ArrayRef, AsArray, Int32Array, make_array},
+    buffer::NullBuffer,
+    datatypes::{DataType, Field, Int32Type, TimeUnit},
 };
 use datafusion::{
     common::{DataFusionError, Result, ScalarValue, config::ConfigOptions, exec_err},
@@ -421,4 +423,78 @@ impl ScalarUDFImpl for DatePartTzUdf {
             Ok(out)
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// SizeUdf — Spark_Size(child, legacySizeOfNull) -> size(child)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, PartialEq, Eq, Hash)]
+pub struct SizeUdf {
+    inner: Arc<ScalarUDF>,
+    sig: Signature,
+}
+
+impl SizeUdf {
+    pub fn new(inner: Arc<ScalarUDF>) -> Self {
+        Self {
+            inner,
+            sig: Signature::variadic_any(Volatility::Immutable),
+        }
+    }
+}
+
+impl ScalarUDFImpl for SizeUdf {
+    fn name(&self) -> &str {
+        "Spark_Size"
+    }
+    fn signature(&self) -> &Signature {
+        &self.sig
+    }
+    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
+        Ok(DataType::Int32)
+    }
+    fn invoke_with_args(&self, mut args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        let legacy_size_of_null = match args.args.as_slice() {
+            [_, ColumnarValue::Scalar(ScalarValue::Boolean(Some(legacy)))] => *legacy,
+            _ => {
+                return exec_err!(
+                    "Spark_Size: expected (collection, non-null boolean legacySizeOfNull)"
+                );
+            }
+        };
+        args.args.truncate(1);
+        args.arg_fields.truncate(1);
+        let input = args.args[0].clone();
+        let size = self.inner.invoke_with_args(args)?;
+        if legacy_size_of_null {
+            Ok(size)
+        } else {
+            size_null_on_null(input, size)
+        }
+    }
+}
+
+fn size_null_on_null(input: ColumnarValue, size: ColumnarValue) -> Result<ColumnarValue> {
+    Ok(match (input, size) {
+        (ColumnarValue::Scalar(input), _) if input.is_null() => {
+            ColumnarValue::Scalar(ScalarValue::Int32(None))
+        }
+        (ColumnarValue::Array(input), ColumnarValue::Array(size)) => {
+            // NullArray has no physical null buffer, so use logical nulls.
+            let Some(input_nulls) = input.logical_nulls().filter(|nulls| nulls.null_count() > 0)
+            else {
+                return Ok(ColumnarValue::Array(size));
+            };
+            let Some(size) = size.as_primitive_opt::<Int32Type>() else {
+                return exec_err!(
+                    "Spark_Size: expected Int32 size result, got {}",
+                    size.data_type()
+                );
+            };
+            let nulls = NullBuffer::union(size.nulls(), Some(&input_nulls));
+            ColumnarValue::Array(Arc::new(Int32Array::new(size.values().clone(), nulls)))
+        }
+        (_, size) => size,
+    })
 }

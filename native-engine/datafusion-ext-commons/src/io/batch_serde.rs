@@ -18,14 +18,14 @@ use std::{
     sync::Arc,
 };
 
-use arrow::{array::*, buffer::Buffer, datatypes::*};
+use arrow::{array::*, buffer::Buffer, datatypes::*, util::bit_util};
 use datafusion::common::Result;
 
 use crate::{
     SliceAsRawBytes, UninitializedInit, df_unimplemented_err,
     io::{
         read_bytes_slice, read_len,
-        transpose::{Lanes, inverse_transpose, transpose},
+        transpose::{Lanes, inverse_transpose, transpose, transpose_into},
         write_len,
     },
 };
@@ -80,6 +80,276 @@ pub fn write_batch(num_rows: usize, cols: &[ArrayRef], mut output: impl Write) -
         write_array(col, &mut output, &mut transpose_opt)?;
     }
     Ok(())
+}
+
+/// One part of a logical record batch serialized by
+/// [`write_batches_coalesced`]; `cols` are usually slices of larger arrays.
+pub struct WriteBatchRequest {
+    pub num_rows: usize,
+    pub cols: Vec<ArrayRef>,
+}
+
+/// Fused concat + serialize: writes `batches` as one logical record batch of
+/// `sum(batches.num_rows)` rows without materializing the concatenation. The
+/// stream layout is identical to [`write_batch`] of the concatenated batch, so
+/// [`read_batch`] decodes it back into one coalesced batch. Columns of nested
+/// types fall back to a physical concat of just that column.
+pub fn write_batches_coalesced<W: Write>(
+    batches: &[WriteBatchRequest],
+    mut output: W,
+) -> Result<()> {
+    if batches.is_empty() {
+        return Ok(());
+    }
+    let total_rows: usize = batches.iter().map(|b| b.num_rows).sum();
+    let num_cols = batches[0].cols.len();
+    write_len(total_rows, &mut output)?;
+
+    let mut transpose_opt = TransposeOpt::with_transpose(
+        total_rows,
+        batches[0].cols.iter().map(|col| col.data_type()),
+    );
+    for col_idx in 0..num_cols {
+        let parts = batches
+            .iter()
+            .map(|batch| batch.cols[col_idx].as_ref())
+            .collect::<Vec<_>>();
+        write_column_coalesced(&parts, total_rows, &mut output, &mut transpose_opt)?;
+    }
+    Ok(())
+}
+
+/// Writes one logical column assembled from `parts` in row concatenation
+/// order, mirroring [`write_array`]'s per-type stream layout.
+fn write_column_coalesced<W: Write>(
+    parts: &[&dyn Array],
+    total_rows: usize,
+    output: &mut W,
+    transpose_opt: &mut TransposeOpt,
+) -> Result<()> {
+    macro_rules! write_primitive_coalesced {
+        ($ty:ident) => {{
+            write_primitive_coalesced_impl::<paste::paste! {[<$ty Type>]}, _>(
+                parts,
+                total_rows,
+                output,
+                transpose_opt,
+            )?
+        }};
+    }
+    match parts[0].data_type() {
+        DataType::Null => {}
+        DataType::Boolean => {
+            write_nulls_coalesced(parts, total_rows, output)?;
+            let values_bits = combine_bits(
+                parts.iter().map(|col| {
+                    let data = col.to_data();
+                    (data.buffers()[0].clone(), col.offset(), col.len())
+                }),
+                total_rows,
+            );
+            output.write_all(&values_bits)?;
+        }
+        DataType::Int8 => write_primitive_coalesced!(Int8),
+        DataType::Int16 => write_primitive_coalesced!(Int16),
+        DataType::Int32 => write_primitive_coalesced!(Int32),
+        DataType::Int64 => write_primitive_coalesced!(Int64),
+        DataType::UInt8 => write_primitive_coalesced!(UInt8),
+        DataType::UInt16 => write_primitive_coalesced!(UInt16),
+        DataType::UInt32 => write_primitive_coalesced!(UInt32),
+        DataType::UInt64 => write_primitive_coalesced!(UInt64),
+        DataType::Float32 => write_primitive_coalesced!(Float32),
+        DataType::Float64 => write_primitive_coalesced!(Float64),
+        DataType::Decimal128(..) => write_primitive_coalesced!(Decimal128),
+        DataType::Date32 => write_primitive_coalesced!(Date32),
+        DataType::Date64 => write_primitive_coalesced!(Date64),
+        DataType::Timestamp(TimeUnit::Second, _) => write_primitive_coalesced!(TimestampSecond),
+        DataType::Timestamp(TimeUnit::Millisecond, _) => {
+            write_primitive_coalesced!(TimestampMillisecond)
+        }
+        DataType::Timestamp(TimeUnit::Microsecond, _) => {
+            write_primitive_coalesced!(TimestampMicrosecond)
+        }
+        DataType::Timestamp(TimeUnit::Nanosecond, _) => {
+            write_primitive_coalesced!(TimestampNanosecond)
+        }
+        DataType::Utf8 => write_bytes_coalesced::<GenericStringType<i32>, _>(
+            parts,
+            total_rows,
+            output,
+            transpose_opt,
+        )?,
+        DataType::Binary => write_bytes_coalesced::<GenericBinaryType<i32>, _>(
+            parts,
+            total_rows,
+            output,
+            transpose_opt,
+        )?,
+        // nested/unsupported types: concat just this column and reuse the
+        // single-array writer
+        _ => {
+            let concat = arrow::compute::concat(&parts.iter().copied().collect::<Vec<_>>())?;
+            write_array(concat.as_ref(), output, transpose_opt)?;
+        }
+    }
+    Ok(())
+}
+
+fn write_primitive_coalesced_impl<PT: ArrowPrimitiveType, W: Write>(
+    parts: &[&dyn Array],
+    total_rows: usize,
+    output: &mut W,
+    transpose_opt: &mut TransposeOpt,
+) -> Result<()>
+where
+    PT::Native: Lanes,
+{
+    write_nulls_coalesced(parts, total_rows, output)?;
+    let byte_width = PT::Native::get_byte_width();
+    if let TransposeOpt::Transpose(buffer) = transpose_opt
+        && byte_width > 1
+    {
+        // transpose every part straight into its row range of the logical
+        // block, so no concatenated copy of the values is needed
+        let buffer = &mut buffer[..byte_width * total_rows];
+        let mut row_offset = 0;
+        for col in parts {
+            let array = as_primitive_array::<PT>(*col);
+            transpose_into(&array.values()[..], buffer, total_rows, row_offset);
+            row_offset += array.len();
+        }
+        output.write_all(buffer)?;
+    } else {
+        for col in parts {
+            let array = as_primitive_array::<PT>(*col);
+            output.write_all(array.values().as_raw_bytes())?;
+        }
+    }
+    Ok(())
+}
+
+fn write_bytes_coalesced<T: ByteArrayType<Offset = i32>, W: Write>(
+    parts: &[&dyn Array],
+    total_rows: usize,
+    output: &mut W,
+    transpose_opt: &mut TransposeOpt,
+) -> Result<()> {
+    write_nulls_coalesced(parts, total_rows, output)?;
+
+    // one logical offsets array: per-row value lengths of all parts in row
+    // concatenation order
+    let mut lens = Vec::with_capacity(total_rows);
+    for col in parts {
+        let array = col
+            .as_any()
+            .downcast_ref::<GenericByteArray<T>>()
+            .expect("expected a byte array");
+        lens.extend(
+            array
+                .value_offsets()
+                .windows(2)
+                .map(|bounds| bounds[1] - bounds[0]),
+        );
+    }
+    write_lens(&lens, output, transpose_opt)?;
+
+    // value bytes concatenate as-is in row order
+    for col in parts {
+        let array = col
+            .as_any()
+            .downcast_ref::<GenericByteArray<T>>()
+            .expect("expected a byte array");
+        let offsets = array.value_offsets();
+        let first = offsets[0] as usize;
+        let last = offsets[offsets.len() - 1] as usize;
+        output.write_all(&array.value_data()[first..last])?;
+    }
+    Ok(())
+}
+
+/// Writes the combined null bitmap of a logical column assembled from `parts`:
+/// one `has_nulls` marker followed by the concatenated bitmap, with rows of
+/// null-free parts counted as valid.
+fn write_nulls_coalesced<W: Write>(
+    parts: &[&dyn Array],
+    total_rows: usize,
+    output: &mut W,
+) -> Result<()> {
+    if !parts.iter().any(|col| col.nulls().is_some()) {
+        write_len(0, output)?;
+        return Ok(());
+    }
+    write_len(1, output)?;
+    let mut bitmap = vec![0u8; total_rows.div_ceil(8)];
+    let mut row_offset = 0;
+    for col in parts {
+        match col.nulls() {
+            Some(nulls) => copy_bits(
+                &mut bitmap,
+                row_offset,
+                nulls.buffer(),
+                nulls.offset(),
+                col.len(),
+            ),
+            None => set_bits(&mut bitmap, row_offset, col.len()),
+        }
+        row_offset += col.len();
+    }
+    output.write_all(&bitmap)?;
+    Ok(())
+}
+
+/// Concatenates per-part bit ranges into one bit-packed buffer.
+fn combine_bits(parts: impl Iterator<Item = (Buffer, usize, usize)>, total_bits: usize) -> Vec<u8> {
+    let mut bits = vec![0u8; total_bits.div_ceil(8)];
+    let mut bit_offset = 0;
+    for (buffer, offset, len) in parts {
+        copy_bits(&mut bits, bit_offset, &buffer, offset, len);
+        bit_offset += len;
+    }
+    bits
+}
+
+/// Copies `len` bits starting at bit `src_offset` of `src` to bit `dst_offset`
+/// of `dst`; trailing padding bits of `dst` are left 0.
+fn copy_bits(dst: &mut [u8], dst_offset: usize, src: &Buffer, src_offset: usize, len: usize) {
+    if len == 0 {
+        return;
+    }
+    if dst_offset.is_multiple_of(8) && src_offset.is_multiple_of(8) {
+        let (dst_byte, src_byte) = (dst_offset / 8, src_offset / 8);
+        let full_bytes = len / 8;
+        dst[dst_byte..dst_byte + full_bytes].copy_from_slice(&src[src_byte..src_byte + full_bytes]);
+        let remainder = len % 8;
+        if remainder != 0 {
+            dst[dst_byte + full_bytes] |= src[src_byte + full_bytes] & ((1u8 << remainder) - 1);
+        }
+    } else {
+        bit_util::apply_bitwise_binary_op(dst, dst_offset, src, src_offset, len, |a, b| a | b);
+    }
+}
+
+/// Sets `len` bits of `dst` starting at bit `dst_offset`.
+fn set_bits(dst: &mut [u8], dst_offset: usize, len: usize) {
+    if len == 0 {
+        return;
+    }
+    let mut offset = dst_offset;
+    let mut remaining = len;
+    let bit_offset = offset % 8;
+    if bit_offset != 0 {
+        let head_len = remaining.min(8 - bit_offset);
+        dst[offset / 8] |= ((1u8 << head_len) - 1) << bit_offset;
+        offset += head_len;
+        remaining -= head_len;
+    }
+    let full_bytes = remaining / 8;
+    let byte_offset = offset / 8;
+    dst[byte_offset..byte_offset + full_bytes].fill(0xff);
+    let remainder = remaining % 8;
+    if remainder != 0 {
+        dst[byte_offset + full_bytes] |= (1u8 << remainder) - 1;
+    }
 }
 
 pub fn read_batch(
@@ -230,9 +500,16 @@ fn write_offsets<W: Write>(
         .zip(&offsets[1..])
         .map(|(beg, end)| end - beg)
         .collect::<Vec<_>>();
+    write_lens(&lens, output, transpose_opt)
+}
 
+fn write_lens<W: Write>(
+    lens: &[i32],
+    output: &mut W,
+    transpose_opt: &mut TransposeOpt,
+) -> Result<()> {
     if let TransposeOpt::Transpose(buffer) = transpose_opt {
-        transpose(&lens, &mut buffer[..4 * lens.len()]);
+        transpose(lens, &mut buffer[..4 * lens.len()]);
         output.write_all(buffer[..4 * lens.len()].as_ref())?;
     } else {
         output.write_all(lens.as_raw_bytes())?;
@@ -661,10 +938,248 @@ mod test {
     use arrow::{array::*, datatypes::*, record_batch::RecordBatch};
     use datafusion::{assert_batches_eq, common::Result};
 
+    use super::{combine_bits, copy_bits, set_bits};
     use crate::io::{
-        batch_serde::{read_batch, write_batch},
+        batch_serde::{WriteBatchRequest, read_batch, write_batch, write_batches_coalesced},
         recover_named_batch,
     };
+
+    #[test]
+    fn test_copy_bits_offsets_and_boundaries() {
+        for pattern in [0u8, 0xff, 0xa5] {
+            let source = arrow::buffer::Buffer::from(
+                (0..34)
+                    .map(|i| pattern.rotate_left(i % 8))
+                    .collect::<Vec<_>>(),
+            )
+            .slice(1);
+            for src_offset in 0..16 {
+                for dst_offset in 0usize..16 {
+                    for len in 0..=160 {
+                        let mut expected = vec![0u8; (dst_offset + len).div_ceil(8) + 2];
+                        for bit in 0..dst_offset {
+                            arrow::util::bit_util::set_bit(&mut expected, bit);
+                        }
+                        let mut actual = expected.clone();
+                        for bit in 0..len {
+                            if arrow::util::bit_util::get_bit(&source, src_offset + bit) {
+                                arrow::util::bit_util::set_bit(&mut expected, dst_offset + bit);
+                            }
+                        }
+                        copy_bits(&mut actual, dst_offset, &source, src_offset, len);
+                        assert_eq!(actual, expected, "{src_offset}, {dst_offset}, {len}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_set_bits_offsets_and_boundaries() {
+        for dst_offset in 0usize..16 {
+            for len in 0..=160 {
+                let mut expected = vec![0u8; (dst_offset + len).div_ceil(8) + 2];
+                for bit in 0..dst_offset {
+                    if bit % 2 == 0 {
+                        arrow::util::bit_util::set_bit(&mut expected, bit);
+                    }
+                }
+                let mut actual = expected.clone();
+                for bit in dst_offset..dst_offset + len {
+                    arrow::util::bit_util::set_bit(&mut expected, bit);
+                }
+                set_bits(&mut actual, dst_offset, len);
+                assert_eq!(actual, expected, "{dst_offset}, {len}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_combine_bits_fragmented_ranges() {
+        let source = arrow::buffer::Buffer::from(vec![0xa5u8; 64]);
+        for offset in 0..8 {
+            for lengths in [vec![0, 1, 7, 64, 0, 3, 65], vec![1; 128], vec![0; 8]] {
+                let total_bits = lengths.iter().sum::<usize>();
+                let mut expected = vec![0u8; total_bits.div_ceil(8)];
+                let mut dst_offset = 0;
+                for &len in &lengths {
+                    for bit in 0..len {
+                        if arrow::util::bit_util::get_bit(&source, offset + bit) {
+                            arrow::util::bit_util::set_bit(&mut expected, dst_offset + bit);
+                        }
+                    }
+                    dst_offset += len;
+                }
+                let actual = combine_bits(
+                    lengths.into_iter().map(|len| (source.clone(), offset, len)),
+                    total_bits,
+                );
+                assert_eq!(actual, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn test_coalesced_bitmaps_with_mixed_nulls() -> Result<()> {
+        let nullable: ArrayRef = Arc::new(Int32Array::from(
+            (0..96)
+                .map(|i| if i % 3 == 0 { None } else { Some(i) })
+                .collect::<Vec<_>>(),
+        ));
+        let non_nullable: ArrayRef = Arc::new(Int32Array::from((0..96).collect::<Vec<_>>()));
+        let boolean: ArrayRef = Arc::new(BooleanArray::from(
+            (0..96).map(|i| i % 3 == 0).collect::<Vec<_>>(),
+        ));
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("int", DataType::Int32, true),
+            Field::new("bool", DataType::Boolean, false),
+        ]));
+        for offset in 0..8 {
+            for len in [0usize, 1, 7, 8, 9, 63, 64, 65] {
+                let requests = [
+                    (nullable.clone(), len),
+                    (non_nullable.clone(), 3),
+                    (nullable.clone(), 9),
+                ]
+                .into_iter()
+                .map(|(array, num_rows)| WriteBatchRequest {
+                    num_rows,
+                    cols: vec![
+                        array.slice(offset, num_rows),
+                        boolean.slice(offset, num_rows),
+                    ],
+                })
+                .collect::<Vec<_>>();
+                let columns = (0..2)
+                    .map(|index| {
+                        let parts = requests
+                            .iter()
+                            .map(|request| request.cols[index].as_ref())
+                            .collect::<Vec<_>>();
+                        Ok(arrow::compute::concat(&parts)?)
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                let expected_batch = RecordBatch::try_new(schema.clone(), columns)?;
+                let mut expected = vec![];
+                write_batch(
+                    expected_batch.num_rows(),
+                    expected_batch.columns(),
+                    &mut expected,
+                )?;
+                let mut actual = vec![];
+                write_batches_coalesced(&requests, &mut actual)?;
+                assert_eq!(actual, expected);
+                let (num_rows, cols) =
+                    read_batch(&mut Cursor::new(actual), &schema)?.expect("non-empty");
+                assert_eq!(num_rows, expected_batch.num_rows());
+                assert_eq!(RecordBatch::try_new(schema.clone(), cols)?, expected_batch);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_write_batches_coalesced_matches_concat() -> Result<()> {
+        let int64: ArrayRef = Arc::new(Int64Array::from(vec![
+            Some(1),
+            None,
+            Some(3),
+            Some(4),
+            None,
+            Some(6),
+            Some(7),
+            Some(8),
+            None,
+            Some(10),
+        ]));
+        let int8: ArrayRef = Arc::new(Int8Array::from(vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10]));
+        let uint32: ArrayRef = Arc::new(UInt32Array::from(vec![
+            10, 20, 30, 40, 50, 60, 70, 80, 90, 100,
+        ]));
+        let s: ArrayRef = Arc::new(StringArray::from(vec![
+            Some("hello"),
+            None,
+            Some(""),
+            Some("世界"),
+            Some("x"),
+            None,
+            Some("yy"),
+            Some("zzz"),
+            None,
+            Some(""),
+        ]));
+        let b: ArrayRef = Arc::new(BooleanArray::from(vec![
+            Some(true),
+            None,
+            Some(false),
+            Some(true),
+            Some(false),
+            None,
+            Some(true),
+            Some(true),
+            None,
+            Some(false),
+        ]));
+        let list: ArrayRef = Arc::new(ListArray::from_iter_primitive::<Int32Type, _, _>(
+            (0..10).map(|i| {
+                if i % 3 == 0 {
+                    None
+                } else {
+                    Some(vec![Some(i), Some(i * 2)])
+                }
+            }),
+        ));
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("int64", DataType::Int64, true),
+            Field::new("int8", DataType::Int8, true),
+            Field::new("uint32", DataType::UInt32, true),
+            Field::new("s", DataType::Utf8, true),
+            Field::new("b", DataType::Boolean, true),
+            Field::new(
+                "list",
+                DataType::List(Arc::new(Field::new("item", DataType::Int32, true))),
+                true,
+            ),
+        ]));
+        let source = RecordBatch::try_new(schema.clone(), vec![int64, int8, uint32, s, b, list])?;
+
+        // cut into slices with non-zero offsets, including one empty part
+        let cuts = [(0, 3), (3, 0), (3, 4), (7, 3)];
+        let requests = cuts
+            .iter()
+            .map(|&(offset, len)| {
+                let sliced = source.slice(offset, len);
+                WriteBatchRequest {
+                    num_rows: len,
+                    cols: sliced.columns().to_vec(),
+                }
+            })
+            .collect::<Vec<_>>();
+
+        // expected: serialize the physically concatenated batch
+        let mut concated_cols = Vec::new();
+        for col_idx in 0..source.num_columns() {
+            let parts = requests
+                .iter()
+                .map(|batch| batch.cols[col_idx].as_ref())
+                .collect::<Vec<_>>();
+            concated_cols.push(arrow::compute::concat(&parts)?);
+        }
+        let concated = RecordBatch::try_new(schema.clone(), concated_cols)?;
+        assert_eq!(concated, source);
+
+        let mut expected = vec![];
+        write_batch(concated.num_rows(), concated.columns(), &mut expected)?;
+        let mut actual = vec![];
+        write_batches_coalesced(&requests, &mut actual)?;
+        assert_eq!(actual, expected);
+
+        // the stream decodes back into one coalesced batch
+        let (num_rows, cols) = read_batch(&mut Cursor::new(actual), &schema)?.expect("non-empty");
+        assert_eq!(num_rows, source.num_rows());
+        assert_eq!(RecordBatch::try_new(schema, cols)?, concated);
+        Ok(())
+    }
 
     #[test]
     fn test_write_and_read_batch() -> Result<()> {

@@ -35,7 +35,7 @@ use datafusion::{
 use crate::{
     common::{
         execution_context::{ExecutionContext, WrappedRecordBatchSender},
-        key_rows_output::{RecordBatchWithKeyRows, RecordBatchWithKeyRowsStreamAdapter},
+        optimized_batch::{KeyRows, OptimizedBatch, OptimizedBatchStreamAdapter},
     },
     cur_forward,
     joins::{
@@ -67,36 +67,75 @@ fn batch(prefix: &str, keys: &[i32], values: &[i32]) -> RecordBatch {
 
 fn cursor(batch: RecordBatch, input_batch_size: usize, read: &[usize]) -> StreamCursor {
     let schema = batch.schema();
-    let converter = Arc::new(parking_lot::Mutex::new(
+    let converter = Arc::new(
         RowConverter::new(vec![SortField::new(DataType::Int32)]).expect("valid test sort fields"),
-    ));
+    );
     let batches = (0..batch.num_rows())
         .step_by(input_batch_size)
         .map(|start| {
             let batch = batch.slice(start, input_batch_size.min(batch.num_rows() - start));
             let rows = Arc::new(
                 converter
-                    .lock()
                     .convert_columns(&[batch.column(0).clone()])
                     .expect("valid test key columns"),
             );
-            Ok(RecordBatchWithKeyRows::new(
-                batch.project(read).expect("valid test projection"),
-                rows,
-                converter.clone(),
+            Ok(OptimizedBatch::new(
+                Arc::new(batch.project(read).expect("valid test projection")),
+                Some(KeyRows {
+                    rows,
+                    rows_converter: converter.clone(),
+                }),
             ))
         })
         .collect::<Vec<_>>();
-    let stream = RecordBatchWithKeyRowsStreamAdapter::new(
+    let stream = OptimizedBatchStreamAdapter::new(
         futures::stream::iter(batches),
         Arc::new(schema.project(read).expect("valid test projection")),
-        vec![PhysicalSortExpr::new(
+        Some(vec![PhysicalSortExpr::new(
             Arc::new(Column::new(schema.field(0).name(), 0)),
             SortOptions::default(),
-        )],
+        )]),
     );
     StreamCursor::try_new(Box::pin(stream), Time::default(), &[DataType::Int32])
         .expect("valid test cursor")
+}
+
+#[test]
+fn test_cursor_rejects_stream_without_keys() {
+    let schema = batch("l", &[1], &[10]).schema();
+    let stream = OptimizedBatchStreamAdapter::new(
+        futures::stream::empty::<Result<OptimizedBatch>>(),
+        schema,
+        None,
+    );
+    let result = StreamCursor::try_new(Box::pin(stream), Time::default(), &[DataType::Int32]);
+    assert!(matches!(
+        result,
+        Err(datafusion::common::DataFusionError::Execution(message))
+            if message == "sort-merge join input has no keys"
+    ));
+}
+
+#[tokio::test]
+async fn test_cursor_rejects_batch_without_key_rows() -> Result<()> {
+    let batch = batch("l", &[1], &[10]);
+    let schema = batch.schema();
+    let stream = OptimizedBatchStreamAdapter::new(
+        futures::stream::iter(vec![Ok(OptimizedBatch::new(Arc::new(batch), None))]),
+        schema,
+        Some(vec![PhysicalSortExpr::new(
+            Arc::new(Column::new("lk", 0)),
+            SortOptions::default(),
+        )]),
+    );
+    let mut cursor = StreamCursor::try_new(Box::pin(stream), Time::default(), &[DataType::Int32])?;
+    let result = cursor.next().expect("first batch requires polling").await;
+    assert!(matches!(
+        result,
+        Err(datafusion::common::DataFusionError::Execution(message))
+            if message == "sort-merge join input batch has no key rows"
+    ));
+    Ok(())
 }
 
 async fn run(
@@ -314,6 +353,40 @@ fn test_product_blocks_are_lazy_for_large_groups() {
 
 #[tokio::test]
 async fn test_compact_residual_filter_all_join_types_and_projections() -> Result<()> {
+    let lkeys = vec![None, Some(1), Some(1), Some(2), Some(3)];
+    let lvalues = vec![Some(5), Some(1), Some(20), None, Some(30)];
+    let rkeys = vec![None, Some(1), Some(1), Some(2), Some(4)];
+    let rvalues = vec![Some(5), Some(10), None, Some(0), Some(40)];
+    check_join_cases((lkeys, lvalues), (rkeys, rvalues), true).await
+}
+
+#[tokio::test]
+async fn test_hot_key_all_join_types() -> Result<()> {
+    let mut keys = vec![Some(1); 33];
+    keys.extend([Some(2), Some(2), Some(3)]);
+    for residual in [false, true] {
+        for hot_on_left in [false, true] {
+            let mut values = vec![Some(if hot_on_left { 0 } else { 10 }); 33];
+            values[32] = Some(if hot_on_left { 10 } else { 0 });
+            values.extend([None, Some(5), Some(5)]);
+            let long = (keys.clone(), values);
+            let short = (vec![Some(1), Some(2)], vec![Some(5), None]);
+            let (left, right) = if hot_on_left {
+                (long, short)
+            } else {
+                (short, long)
+            };
+            check_join_cases(left, right, residual).await?;
+        }
+    }
+    Ok(())
+}
+
+async fn check_join_cases(
+    (lkeys, lvalues): (Vec<Option<i32>>, Vec<Option<i32>>),
+    (rkeys, rvalues): (Vec<Option<i32>>, Vec<Option<i32>>),
+    residual: bool,
+) -> Result<()> {
     use arrow::array::BooleanArray;
     use datafusion::{
         common::JoinSide,
@@ -324,16 +397,11 @@ async fn test_compact_residual_filter_all_join_types_and_projections() -> Result
     };
 
     use crate::{
-        common::column_pruning::ExecuteWithColumnPruning,
         joins::{ColumnIndex, JoinFilter as CompactJoinFilter},
         sort_merge_join_exec::SortMergeJoinExec,
     };
 
     auron_memmgr::MemManager::init(1_000_000);
-    let lkeys = vec![None, Some(1), Some(1), Some(2), Some(3)];
-    let lvalues = vec![Some(5), Some(1), Some(20), None, Some(30)];
-    let rkeys = vec![None, Some(1), Some(1), Some(2), Some(4)];
-    let rvalues = vec![Some(5), Some(10), None, Some(0), Some(40)];
     let make_batch = |prefix: &str, keys: Vec<Option<i32>>, values: Vec<Option<i32>>| {
         RecordBatch::try_new(
             Arc::new(Schema::new(vec![
@@ -356,9 +424,10 @@ async fn test_compact_residual_filter_all_join_types_and_projections() -> Result
         for r in 0..rkeys.len() {
             if lkeys[l].is_some()
                 && lkeys[l] == rkeys[r]
-                && lvalues[l]
-                    .zip(rvalues[r])
-                    .is_some_and(|(lvalue, rvalue)| lvalue > rvalue)
+                && (!residual
+                    || lvalues[l]
+                        .zip(rvalues[r])
+                        .is_some_and(|(lvalue, rvalue)| lvalue > rvalue))
             {
                 matches.push((l, r));
                 lmatched[l] = true;
@@ -470,7 +539,8 @@ async fn test_compact_residual_filter_all_join_types_and_projections() -> Result
                     vec![0]
                 };
                 // The compact payload deliberately lists right before left and
-                // contains only values; neither value is in the output projection.
+                // contains only values; neither value is in the output
+                // projection.
                 let filter = CompactJoinFilter {
                     expression: Arc::new(BinaryExpr::new(
                         Arc::new(Column::new("lv", 1)),
@@ -492,7 +562,7 @@ async fn test_compact_residual_filter_all_join_types_and_projections() -> Result
                         Field::new("lv", DataType::Int32, true),
                     ])),
                 };
-                let join = SortMergeJoinExec::try_new(
+                let join: Arc<dyn ExecutionPlan> = Arc::new(SortMergeJoinExec::try_new(
                     schema,
                     left,
                     right,
@@ -501,10 +571,11 @@ async fn test_compact_residual_filter_all_join_types_and_projections() -> Result
                         Arc::new(Column::new("rk", 0)),
                     )],
                     join_type,
-                    Some(filter),
+                    residual.then_some(filter),
                     vec![SortOptions::default()],
-                )?;
-                let batches = collect(join.execute_projected(
+                )?);
+                let batches = collect(crate::joins::test::execute_projected(
+                    &join,
                     0,
                     SessionContext::new().task_ctx(),
                     &projection,

@@ -31,6 +31,7 @@ on:
       - '.github/workflows/build-amd64-releases.yml'
       - 'auron-build.sh'
       - 'dev/docker-build/centos7/Dockerfile'
+      - 'dev/docker-build/rockylinux8/**'
 
 jobs:
   build-snapshot:

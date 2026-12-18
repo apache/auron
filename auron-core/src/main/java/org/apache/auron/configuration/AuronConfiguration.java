@@ -43,9 +43,11 @@ public abstract class AuronConfiguration {
             .withKey("auron.tokio.worker.threads.per.cpu")
             .withCategory("Runtime Configuration")
             .withDescription(
-                    "Number of Tokio worker threads to create per CPU core (spark.task.cpus). Set to 0 for automatic detection "
-                            + "based on available CPU cores. This setting controls the thread pool size for Tokio-based asynchronous operations.")
-            .withDefaultValue(0);
+                    "Number of Tokio worker threads to create per CPU core (spark.task.cpus). Each task creates its own "
+                            + "Tokio runtime, so the default of 1 sizes it to the task's CPU allocation. Set to 0 to use "
+                            + "all available CPU cores of the host for every task, which can create a very large number "
+                            + "of threads on many-core machines.")
+            .withDefaultValue(1);
 
     public static final ConfigOption<Integer> SUGGESTED_BATCH_MEM_SIZE = new ConfigOption<>(Integer.class)
             .withKey("auron.suggested.batch.memSize")
@@ -64,6 +66,14 @@ public abstract class AuronConfiguration {
                             + "In Spark, the value is retrieved from SparkEnv via the 'spark.task.cpus' option; "
                             + "if not configured, the default value of 1 is used.")
             .withDefaultValue(1);
+
+    public static final ConfigOption<Integer> SPILL_NUM_BUCKETS = new ConfigOption<>(Integer.class)
+            .withKey("auron.spill.numBuckets")
+            .withCategory("Runtime Configuration")
+            .withDescription("Number of spill buckets used by native hash aggregation and hybrid hash joins. "
+                    + "Set before starting the application. Must be between 1 and 65536.")
+            .withDefaultValue(4096)
+            .checkValue(value -> value >= 1 && value <= 65536, "must be between 1 and 65536");
 
     public static final ConfigOption<Integer> NUM_MAX_SPILLING_CONSUMERS = new ConfigOption<>(Integer.class)
             .withKey("auron.memory.spill.maxSpillingConsumers")

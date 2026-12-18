@@ -146,6 +146,22 @@ impl AccBooleanColumn {
         }
     }
 
+    pub fn raw_valid(&self, idx: usize) -> bool {
+        unsafe { *self.valids.get_unchecked(idx) }
+    }
+
+    pub fn set_raw_valid(&mut self, idx: usize, valid: bool) {
+        unsafe { *self.valids.get_unchecked_mut(idx) = valid }
+    }
+
+    pub fn raw_value(&self, idx: usize) -> bool {
+        unsafe { *self.values.get_unchecked(idx) }
+    }
+
+    pub fn set_raw_value(&mut self, idx: usize, value: bool) {
+        unsafe { *self.values.get_unchecked_mut(idx) = value }
+    }
+
     pub fn to_array(&self, idx: IdxSelection<'_>) -> Result<ArrayRef> {
         idx_with_iter!((idx @ idx) => {
             Ok(Arc::new(BooleanArray::from_iter(
@@ -260,6 +276,22 @@ impl<T: ArrowNativeType> AccPrimColumn<T> {
         } else {
             None
         }
+    }
+
+    pub fn raw_valid(&self, idx: usize) -> bool {
+        unsafe { *self.valids.get_unchecked(idx) }
+    }
+
+    pub fn set_raw_valid(&mut self, idx: usize, valid: bool) {
+        unsafe { *self.valids.get_unchecked_mut(idx) = valid }
+    }
+
+    pub fn raw_value(&self, idx: usize) -> T {
+        unsafe { *self.values.get_unchecked(idx) }
+    }
+
+    pub fn raw_value_mut(&mut self, idx: usize) -> &mut T {
+        unsafe { self.values.get_unchecked_mut(idx) }
     }
 
     pub fn set_value(&mut self, idx: usize, value: Option<T>) {

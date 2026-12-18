@@ -15,7 +15,7 @@
 
 //! Building blocks for "hybrid join" (bucketed hash join): partitioning both
 //! build/probe sides of a broadcast/shuffled hash join by
-//! `hash(key) % NUM_BUCKETS` so that an otherwise too-large build side can be
+//! `hash(key) % num_buckets` so that an otherwise too-large build side can be
 //! processed group by group instead of as a single huge in-memory
 //! [`crate::joins::join_hash_map::JoinHashMap`].
 
@@ -29,11 +29,7 @@ use datafusion::{common::Result, physical_expr::PhysicalExprRef};
 use datafusion_ext_commons::arrow::{array_size::BatchSize, coalesce::coalesce_batches_unchecked};
 use once_cell::sync::OnceCell;
 
-use crate::joins::join_hash_map::{JoinHashMap, join_create_hashes};
-
-/// Number of buckets used to partition hybrid join build/probe sides.
-/// Fixed at compile time for now; could be made configurable later.
-pub const NUM_BUCKETS: u32 = 4096;
+use crate::joins::join_hash_map::{create_join_hash_map_from_data_batch, join_create_hashes};
 
 const BUCKET_COLUMN_NAME: &str = "~BUCKET";
 
@@ -58,11 +54,12 @@ pub fn bucket_schema(data_schema: &SchemaRef) -> SchemaRef {
     ))
 }
 
-/// Compute `hash(key_columns) % NUM_BUCKETS` for every row of `batch` and
+/// Compute `hash(key_columns) % num_buckets` for every row of `batch` and
 /// append it as a trailing `~BUCKET` `Int32` column.
 pub fn append_bucket_id_column(
     batch: RecordBatch,
     key_exprs: &[PhysicalExprRef],
+    num_buckets: usize,
 ) -> Result<RecordBatch> {
     let num_rows = batch.num_rows();
     let key_columns: Vec<ArrayRef> = key_exprs
@@ -72,7 +69,7 @@ pub fn append_bucket_id_column(
     let hashes = join_create_hashes(num_rows, &key_columns);
     let buckets: Int32Array = hashes
         .into_iter()
-        .map(|h| (h % NUM_BUCKETS) as i32)
+        .map(|h| ((h & 0x7fff_ffff) % num_buckets as u32) as i32)
         .collect();
 
     let schema = bucket_schema(&batch.schema());
@@ -119,6 +116,17 @@ pub fn split_batch_by_bucket_threshold(
     Ok((lo, hi))
 }
 
+/// Row offset at which the accumulated size is expected to reach
+/// `threshold_mem_size`, i.e. the earliest row where a cut may be made.
+fn estimate_cut_point(
+    total_mem_size: usize,
+    total_rows: usize,
+    threshold_mem_size: usize,
+) -> usize {
+    let avg_row_size = (total_mem_size as f64 / total_rows as f64).max(1.0);
+    ((threshold_mem_size as f64 / avg_row_size).ceil() as usize).clamp(1, total_rows)
+}
+
 /// Given a sequence of per-row bucket ids (ascending) and the total memory
 /// size of those rows, find a "safe" cut point at or after the row where the
 /// accumulated size is expected to reach `threshold_mem_size`, such that the
@@ -138,18 +146,30 @@ fn find_safe_cut_point(
     if total_rows == 0 {
         return None;
     }
-    let avg_row_size = (total_mem_size as f64 / total_rows as f64).max(1.0);
-    let mut cut = ((threshold_mem_size as f64 / avg_row_size).ceil() as usize).clamp(1, total_rows);
+    let mut cut = estimate_cut_point(total_mem_size, total_rows, threshold_mem_size);
     while cut < total_rows && buckets[cut] == buckets[cut - 1] {
         cut += 1;
     }
     if cut >= total_rows { None } else { Some(cut) }
 }
 
+/// Whether the failure of a previous cut search still applies: the estimated
+/// cut point has not moved back into rows that were already scanned, and the
+/// newly appended rows all keep the bucket id at the end of the staging, so
+/// no new bucket boundary can have appeared.
+fn cut_search_still_uncut(
+    prev_scan_from: usize,
+    prev_tail_bucket: i32,
+    new_cut: usize,
+    new_batch_tail_bucket: Option<i32>,
+) -> bool {
+    new_cut >= prev_scan_from && new_batch_tail_bucket.is_none_or(|b| b == prev_tail_bucket)
+}
+
 /// Incrementally consumes bucket-sorted build-side batches (`data columns +
 /// ~BUCKET`) and emits bucketed-group hash-map-batches (`data columns +
 /// ~TABLE`, with the bucket group id packed into each batch's `~TABLE`
-/// metadata - see [`JoinHashMap::into_hash_map_batches`]), each bounded to
+/// metadata - see [`JoinHashMap::to_hash_map_batches`]), each bounded to
 /// roughly `threshold_mem_size` bytes (except under extreme single-bucket
 /// data skew, where correctness takes priority over the memory bound).
 pub struct BucketGroupBuilder {
@@ -157,7 +177,15 @@ pub struct BucketGroupBuilder {
     keys: Vec<PhysicalExprRef>,
     data_schema: SchemaRef,
     staging: Vec<RecordBatch>,
+    staging_rows: usize,
     staging_mem_size: usize,
+    /// Estimated cut row of the last cut search that found no bucket
+    /// boundary. As long as the staging only grows with rows of the same
+    /// bucket id and the estimate stays at or after this row, re-running the
+    /// search would scan the same rows again and fail again.
+    last_uncut_scan_from: Option<usize>,
+    /// Bucket id at the end of the staging when that search failed.
+    last_uncut_tail_bucket: Option<i32>,
 }
 
 impl BucketGroupBuilder {
@@ -171,7 +199,10 @@ impl BucketGroupBuilder {
             keys,
             data_schema,
             staging: vec![],
+            staging_rows: 0,
             staging_mem_size: 0,
+            last_uncut_scan_from: None,
+            last_uncut_tail_bucket: None,
         }
     }
 
@@ -179,11 +210,43 @@ impl BucketGroupBuilder {
     /// column being the last column). May return zero or more fully-formed
     /// bucketed-group batches.
     pub fn push(&mut self, batch_with_bucket: RecordBatch) -> Result<Vec<RecordBatch>> {
+        let new_tail_bucket = batch_with_bucket
+            .column(batch_with_bucket.num_columns() - 1)
+            .as_primitive::<Int32Type>()
+            .values()
+            .last()
+            .copied();
+        self.staging_rows += batch_with_bucket.num_rows();
         self.staging_mem_size += batch_with_bucket.get_batch_mem_size();
         self.staging.push(batch_with_bucket);
 
         let mut outputs = vec![];
         while self.staging_mem_size > self.threshold_mem_size {
+            if self.staging_rows == 0 {
+                break;
+            }
+            let cut_estimate = estimate_cut_point(
+                self.staging_mem_size,
+                self.staging_rows,
+                self.threshold_mem_size,
+            );
+            // Extreme skew: everything from the estimated cut on belongs to a
+            // single bucket and no boundary exists, so the whole staging has
+            // to be kept. Rebuilding the bucket column of the staging and
+            // scanning it again on every input batch would make the build side
+            // quadratic and effectively hang the task; keep the previous
+            // "nothing to cut" conclusion for as long as it still holds.
+            if let (Some(prev_scan_from), Some(prev_tail_bucket)) =
+                (self.last_uncut_scan_from, self.last_uncut_tail_bucket)
+                && cut_search_still_uncut(
+                    prev_scan_from,
+                    prev_tail_bucket,
+                    cut_estimate,
+                    new_tail_bucket,
+                )
+            {
+                break;
+            }
             let bucket_col_idx = self.staging[0].num_columns() - 1;
             let buckets: Vec<i32> = self
                 .staging
@@ -200,9 +263,12 @@ impl BucketGroupBuilder {
 
             match find_safe_cut_point(&buckets, self.staging_mem_size, self.threshold_mem_size) {
                 Some(cut) => {
+                    self.last_uncut_scan_from = None;
+                    self.last_uncut_tail_bucket = None;
                     let (group, remainder) =
                         Self::split_staging_at(std::mem::take(&mut self.staging), cut);
                     self.staging = remainder;
+                    self.staging_rows -= cut;
                     self.staging_mem_size =
                         self.staging.iter().map(|b| b.get_batch_mem_size()).sum();
                     outputs.extend(self.build_group_batches(group)?);
@@ -213,6 +279,8 @@ impl BucketGroupBuilder {
                     // accumulating without coalescing (avoids repeated
                     // O(n^2) merges and avoids prematurely overflowing a
                     // bucket that may still be split by a later batch).
+                    self.last_uncut_scan_from = Some(cut_estimate);
+                    self.last_uncut_tail_bucket = new_tail_bucket;
                     break;
                 }
             }
@@ -249,6 +317,9 @@ impl BucketGroupBuilder {
     /// Flush the last (possibly undersized) group once the input is
     /// exhausted.
     pub fn finish(&mut self) -> Result<Vec<RecordBatch>> {
+        self.staging_rows = 0;
+        self.last_uncut_scan_from = None;
+        self.last_uncut_tail_bucket = None;
         if self.staging.is_empty() {
             return Ok(vec![]);
         }
@@ -286,9 +357,9 @@ impl BucketGroupBuilder {
             coalesce_batches_unchecked(bucket_schema(&self.data_schema), &group_with_bucket);
         let data_batch = remove_last_column(coalesced);
 
-        let hash_map = JoinHashMap::create_from_data_batch(data_batch, &self.keys)?;
+        let hash_map = create_join_hash_map_from_data_batch(data_batch, &self.keys)?;
         Ok(hash_map
-            .into_hash_map_batches(Some(group_max_bucket))?
+            .to_hash_map_batches(Some(group_max_bucket))?
             .into_iter()
             .filter(|b| b.num_rows() > 0)
             .collect())
@@ -301,7 +372,7 @@ mod tests {
     use datafusion::physical_expr::expressions::Column;
 
     use super::*;
-    use crate::joins::join_hash_map::peek_group_max_bucket;
+    use crate::joins::join_hash_map::{load_join_hash_map_batches, peek_group_max_bucket};
 
     fn int32_batch(schema: SchemaRef, values: Vec<i32>) -> RecordBatch {
         RecordBatch::try_new(schema, vec![Arc::new(Int32Array::from(values)) as ArrayRef])
@@ -314,18 +385,30 @@ mod tests {
 
     #[test]
     fn same_key_maps_to_same_bucket() -> Result<()> {
-        let schema = data_schema();
-        let batch = int32_batch(schema.clone(), vec![1, 2, 1, 3, 2]);
+        let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int32, true)]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![Arc::new(Int32Array::from(vec![
+                Some(1),
+                Some(2),
+                Some(1),
+                Some(3),
+                Some(2),
+                None,
+            ]))],
+        )?;
         let key: PhysicalExprRef = Arc::new(Column::new("k", 0));
-        let bucketed = append_bucket_id_column(batch, &[key])?;
+        let num_buckets = 7;
+        let bucketed = append_bucket_id_column(batch, &[key], num_buckets)?;
         let buckets = bucketed
             .column(bucketed.num_columns() - 1)
             .as_primitive::<Int32Type>()
             .values();
         assert_eq!(buckets[0], buckets[2]); // both key=1
         assert_eq!(buckets[1], buckets[4]); // both key=2
+        assert_eq!(buckets[5], 0);
         for &b in buckets {
-            assert!(b >= 0 && (b as u32) < NUM_BUCKETS);
+            assert!(b >= 0 && (b as usize) < num_buckets);
         }
         Ok(())
     }
@@ -423,8 +506,56 @@ mod tests {
             Some(0)
         );
 
-        let map = JoinHashMap::load_from_hash_map_batches(all_groups, &keys)?;
+        let map = load_join_hash_map_batches(all_groups, &keys)?;
         assert_eq!(map.num_rows(), total_pushed_rows);
+        Ok(())
+    }
+
+    #[test]
+    fn cut_search_is_skipped_only_when_nothing_can_have_changed() {
+        // same bucket id at the tail and the estimate did not move back
+        assert!(cut_search_still_uncut(100, 7, 100, Some(7)));
+        assert!(cut_search_still_uncut(100, 7, 150, Some(7)));
+        // nothing appended
+        assert!(cut_search_still_uncut(100, 7, 100, None));
+        // a new bucket id at the tail may introduce a boundary
+        assert!(!cut_search_still_uncut(100, 7, 100, Some(8)));
+        // the estimate moved back into rows that were already scanned
+        assert!(!cut_search_still_uncut(100, 7, 99, Some(7)));
+    }
+
+    #[test]
+    fn skewed_pushes_remember_that_the_staging_can_not_be_cut() -> Result<()> {
+        fn push_hot(
+            builder: &mut BucketGroupBuilder,
+            schema: &SchemaRef,
+            rows: usize,
+        ) -> Result<Vec<RecordBatch>> {
+            let data = int32_batch(schema.clone(), vec![1; rows]);
+            let batch_with_bucket = RecordBatch::try_new(
+                bucket_schema(schema),
+                vec![
+                    data.column(0).clone(),
+                    Arc::new(Int32Array::from(vec![0; rows])),
+                ],
+            )?;
+            builder.push(batch_with_bucket)
+        }
+
+        let schema = data_schema();
+        let keys: Vec<PhysicalExprRef> = vec![Arc::new(Column::new("k", 0))];
+        let mut builder = BucketGroupBuilder::new(1, keys, schema.clone());
+
+        assert!(push_hot(&mut builder, &schema, 4)?.is_empty());
+        let first_scan = builder.last_uncut_scan_from;
+        assert!(first_scan.is_some());
+        assert_eq!(builder.last_uncut_tail_bucket, Some(0));
+
+        // more rows of the same bucket: nothing can have changed, so the
+        // previous "no boundary" conclusion is kept instead of searched again
+        assert!(push_hot(&mut builder, &schema, 4)?.is_empty());
+        assert_eq!(builder.last_uncut_scan_from, first_scan);
+        assert_eq!(builder.last_uncut_tail_bucket, Some(0));
         Ok(())
     }
 

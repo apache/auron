@@ -19,8 +19,9 @@ use std::{
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
-        mpsc::Receiver,
+        mpsc::{Receiver, RecvTimeoutError},
     },
+    time::Duration,
 };
 
 use arrow::{
@@ -46,7 +47,10 @@ use datafusion_ext_commons::{
     arrow::ffi::export_ffi_array, df_execution_err, downcast_any, downcast_any_dyn,
 };
 use datafusion_ext_plans::{
-    common::execution_context::{ExecutionContext, cancel_all_tasks},
+    common::{
+        execution_context::{ExecutionContext, cancel_all_tasks},
+        optimized_batch::{ExecuteOptimizedProps, materialize_optimized_stream},
+    },
     ipc_writer_exec::IpcWriterExec,
     orc_sink_exec::OrcSinkExec,
     parquet_sink_exec::ParquetSinkExec,
@@ -107,8 +111,8 @@ impl NativeExecutionRuntime {
         );
 
         let num_worker_threads = {
-            let worker_threads_per_cpu = TOKIO_WORKER_THREADS_PER_CPU.value().unwrap_or(0);
-            let task_cpus = TASK_CPUS.value().unwrap_or(0);
+            let worker_threads_per_cpu = TOKIO_WORKER_THREADS_PER_CPU.value().unwrap_or(1);
+            let task_cpus = TASK_CPUS.value().unwrap_or(1);
             worker_threads_per_cpu * task_cpus
         };
 
@@ -155,7 +159,10 @@ impl NativeExecutionRuntime {
                 .indent(true)
                 .to_string();
             log::info!("start executing plan:\n{displayable}");
-            let mut stream = exec_ctx_cloned.execute(&execution_plan_cloned)?;
+            let mut stream = materialize_optimized_stream(
+                exec_ctx_cloned
+                    .execute_optimized(&execution_plan_cloned, &ExecuteOptimizedProps::default())?,
+            );
 
             // coalesce output stream if necessary
             if downcast_any_dyn!(execution_plan_cloned, EmptyExec).is_err()
@@ -254,11 +261,7 @@ impl NativeExecutionRuntime {
 
     pub fn next_batch(&self) -> bool {
         let next_batch = || -> Result<bool> {
-            match self
-                .batch_receiver
-                .recv()
-                .or_else(|err| df_execution_err!("receive batch error: {err}"))??
-            {
+            match receive_batch(&self.batch_receiver, is_task_running)? {
                 Some(batch) => {
                     let struct_array = StructArray::from(batch);
                     let ffi_array = export_ffi_array(&struct_array);
@@ -315,6 +318,29 @@ impl NativeExecutionRuntime {
     }
 }
 
+fn receive_batch(
+    receiver: &Receiver<Result<Option<RecordBatch>>>,
+    mut task_running: impl FnMut() -> bool,
+) -> Result<Option<RecordBatch>> {
+    if task_running() {
+        loop {
+            match receiver.recv_timeout(Duration::from_millis(100)) {
+                Ok(result) => return result,
+                Err(RecvTimeoutError::Timeout) => {
+                    if !task_running() {
+                        log::warn!(
+                            "native batch receive timed out and task is no longer running; exiting nextBatch"
+                        );
+                        break;
+                    }
+                }
+                Err(err) => return df_execution_err!("receive batch error: {err}"),
+            }
+        }
+    }
+    df_execution_err!("task completed/cancelled while waiting for a native batch")
+}
+
 fn set_error(native_wrapper: &GlobalRef, message: &str, cause: Option<JObject>) -> Result<()> {
     let message = jni_new_string!(message.to_owned())?;
     let e = jni_new_object!(JavaRuntimeException(
@@ -324,4 +350,35 @@ fn set_error(native_wrapper: &GlobalRef, message: &str, cause: Option<JObject>) 
     jni_call!(AuronCallNativeWrapper(native_wrapper.as_obj())
         .setError(e.as_obj()) -> ())?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn receive_batch_rechecks_task_status_with_sender_still_connected() {
+        let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+        let mut checks = 0;
+        let result = receive_batch(&receiver, || {
+            checks += 1;
+            checks == 1
+        });
+        assert_eq!(checks, 2);
+        let err = result.expect_err("cancelled receive should fail");
+        assert!(err.to_string().contains("task completed/cancelled"));
+        assert!(sender.send(Ok(None)).is_ok());
+    }
+
+    #[test]
+    fn receive_batch_preserves_eof_and_disconnection() -> Result<()> {
+        let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+        assert!(sender.send(Ok(None)).is_ok());
+        assert!(receive_batch(&receiver, || true)?.is_none());
+        drop(sender);
+        let result = receive_batch(&receiver, || true);
+        let err = result.expect_err("disconnected receive should fail");
+        assert!(err.to_string().contains("receive batch error"));
+        Ok(())
+    }
 }

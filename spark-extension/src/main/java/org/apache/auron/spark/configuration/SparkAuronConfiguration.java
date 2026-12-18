@@ -16,6 +16,7 @@
  */
 package org.apache.auron.spark.configuration;
 
+import java.util.Arrays;
 import java.util.List;
 import java.util.Optional;
 import java.util.function.Supplier;
@@ -262,9 +263,9 @@ public class SparkAuronConfiguration extends AuronConfiguration {
             .withDescription(
                     "Enable falling back from a single in-memory hash join to hybrid (bucketed hash) join when the hash "
                             + "table becomes too large to fit in memory. Both build and probe side rows are partitioned by "
-                            + "hash(key) % 4096 and processed group by group, bounding memory usage while still reusing the "
-                            + "vectorized hash join implementation for each group. This prevents out-of-memory errors without "
-                            + "paying the cost of a full sort-merge join.")
+                            + "hash(key) % auron.spill.numBuckets and processed group by group, bounding memory usage "
+                            + "while still reusing the vectorized hash join implementation for each group. This prevents "
+                            + "out-of-memory errors without paying the cost of a full sort-merge join.")
             .withDefaultValue(true);
 
     public static final ConfigOption<Integer> HYBRID_JOIN_ROWS_THRESHOLD = new ConfigOption<>(Integer.class)
@@ -289,9 +290,19 @@ public class SparkAuronConfiguration extends AuronConfiguration {
             .withCategory("Operator Supports")
             .withDescription("Target memory size (bytes) of each bucket group when a hash join build "
                     + "side is too large and falls back to hybrid (bucketed hash) join: both build and "
-                    + "probe side rows are partitioned by hash(key) % 4096 and processed group by group "
-                    + "to bound memory usage. Default 16MB.")
+                    + "probe side rows are partitioned by hash(key) % auron.spill.numBuckets and processed "
+                    + "group by group to bound memory usage. Default 16MB.")
             .withDefaultValue(16 * 1024 * 1024);
+
+    public static final ConfigOption<Boolean> HYBRID_JOIN_SKEW_AWARE_BUILD_SIDE = new ConfigOption<>(Boolean.class)
+            .withKey("auron.hybrid.join.skewAwareBuildSide")
+            .withCategory("Operator Supports")
+            .withDescription(
+                    "Pick the build side of an inner shuffled hash join by the largest single shuffle partition "
+                            + "instead of the total size of the two sides. Spark only compares total sizes, so it can "
+                            + "build a side whose data is tiny in total but concentrated in one hot partition, which a "
+                            + "bucketed (hybrid) hash join can not split and therefore can not group.")
+            .withDefaultValue(true);
 
     public static final ConfigOption<Double> ON_HEAP_SPILL_MEM_FRACTION = new ConfigOption<>(Double.class)
             .withKey("auron.onHeapSpill.memoryFraction")
@@ -595,6 +606,16 @@ public class SparkAuronConfiguration extends AuronConfiguration {
             .withCategory("Expression/Function Supports")
             .withDescription("Enable falling-back UDF/expression with single child.")
             .withDefaultValue(true);
+
+    public static final ConfigOption<String> UDF_FALLBACK_EVALUATION_MODE = new SQLConfOption<>(String.class)
+            .withKey("auron.udf.fallback.evalMode")
+            .withCategory("Expression/Function Supports")
+            .withDescription(
+                    "Use interpreted for row-by-row expression evaluation or grouped_fused for direct Arrow codegen. "
+                            + "Adjacent eligible fallback outputs share one JVM callback and row loop in grouped_fused.")
+            .withDefaultValue("interpreted")
+            .checkValue(
+                    Arrays.asList("interpreted", "grouped_fused")::contains, "Expected interpreted or grouped_fused");
 
     @Override
     public <T> Optional<T> getOptional(ConfigOption<T> option) {

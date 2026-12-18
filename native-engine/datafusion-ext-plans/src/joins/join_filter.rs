@@ -55,7 +55,10 @@ use datafusion::{
 };
 use datafusion_ext_commons::{df_execution_err, downcast_any, downcast_any_dyn};
 
-use crate::joins::{Idx, IdxRange, ProductBlock, ranges_num_rows};
+use crate::{
+    common::lazy::LazyColumnRef,
+    joins::{Idx, IdxRange, ProductBlock, ranges_num_rows},
+};
 
 fn as_boolean(array: &ArrayRef) -> Result<&BooleanArray> {
     match array.as_any().downcast_ref::<BooleanArray>() {
@@ -198,6 +201,9 @@ pub struct JoinFilter {
     /// Condition-column indices within each input schema, in evaluation order.
     left_read: Vec<usize>,
     right_read: Vec<usize>,
+    /// Set when the whole filter is a recognized comparison with a column
+    /// operand; see [`Self::apply_rows_indexed`].
+    indexed_compare: Option<IndexedCompare>,
     post_filter_time: Time,
 }
 
@@ -213,6 +219,11 @@ impl JoinFilter {
         let num_right_cols = filter_schema.fields().len() - num_left_cols;
         Ok(Self {
             analyzed_filter_expr: AnalyzedPhysicalExpr::analyze(&filter_expr, &filter_schema)?,
+            indexed_compare: IndexedCompare::try_recognize(
+                &filter_expr,
+                num_left_cols,
+                &filter_schema,
+            ),
             filter_expr,
             filter_schema,
             num_left_cols,
@@ -224,6 +235,12 @@ impl JoinFilter {
 
     pub fn filter_expr(&self) -> &PhysicalExprRef {
         &self.filter_expr
+    }
+
+    /// The recognized comparison with a column operand, if the whole filter
+    /// is one; see [`Self::apply_rows_indexed`].
+    pub fn indexed_compare(&self) -> Option<&IndexedCompare> {
+        self.indexed_compare.as_ref()
     }
 
     /// Remap full left/right expression indices to the columns in `left_read` /
@@ -333,6 +350,29 @@ impl JoinFilter {
         )?;
         let result = self.filter_expr.evaluate(&batch)?.into_array(num_rows)?;
         Ok(set_positions(as_boolean(&result)?))
+    }
+
+    /// Evaluate the residual condition directly over candidate index pairs:
+    /// pair `k` compares the two [`OperandInput`] values. At least one operand
+    /// is a bare source column read at its side's row index (no gather); the
+    /// other may be a broadcast constant or an expression over pair-aligned
+    /// gathered inputs. A null operand value never matches, exactly like
+    /// [`Self::apply_rows`].
+    ///
+    /// Returns `Ok(None)` when the filter is not a recognized comparison with
+    /// a column operand or when the comparison type is not covered by the
+    /// indexed kernels; the caller must then use the generic [`Self::apply_rows`]
+    /// path.
+    pub fn apply_rows_indexed(
+        &self,
+        a: OperandInput<'_>,
+        b: OperandInput<'_>,
+    ) -> Result<Option<Vec<u32>>> {
+        let Some(cmp) = &self.indexed_compare else {
+            return Ok(None);
+        };
+        let _timer = self.post_filter_time.timer();
+        cmp.evaluate(&a, &b)
     }
 }
 
@@ -1019,10 +1059,503 @@ fn comparison_op(op: &Operator, swapped: bool) -> Option<Operator> {
     })
 }
 
+/// Negate a comparison for the `NOT` form. Join filters treat a null
+/// comparison result as not matched, so `NOT (a < b)` matches exactly the
+/// pairs `a >= b` matches (nulls rejected either way).
+fn negate_comparison_op(op: Operator) -> Option<Operator> {
+    Some(match op {
+        Operator::Eq => Operator::NotEq,
+        Operator::NotEq => Operator::Eq,
+        Operator::Lt => Operator::GtEq,
+        Operator::LtEq => Operator::Gt,
+        Operator::Gt => Operator::LtEq,
+        Operator::GtEq => Operator::Lt,
+        _ => return None,
+    })
+}
+
+/// Per-pair value source for one operand of a recognized comparison.
+pub enum OperandInput<'a> {
+    /// `values[k] = array[indices[k]]`: a source column read directly at its
+    /// side's row index, with no gather.
+    Indexed { array: ArrayRef, indices: &'a [u32] },
+    /// `values[k] = array[k]`: pair-aligned values, either a broadcast
+    /// constant or an expression evaluated over gathered inputs.
+    Dense(ArrayRef),
+}
+
+/// One operand of a recognized comparison.
+#[derive(Debug, Clone)]
+pub enum CompareOperand {
+    /// A source column at the given filter-schema position
+    Column(usize),
+    /// A constant value
+    Scalar(ScalarValue),
+    /// An expression over gathered inputs: `expr` addresses the input arrays
+    /// in `inputs` order (filter-schema positions), so it evaluates on a
+    /// pair-aligned batch without touching the other operand's columns.
+    Expr {
+        expr: PhysicalExprRef,
+        inputs: Vec<usize>,
+        data_type: DataType,
+    },
+}
+
+impl CompareOperand {
+    /// The filter-schema position of a `Column` operand.
+    pub fn column(&self) -> Option<usize> {
+        match self {
+            Self::Column(pos) => Some(*pos),
+            _ => None,
+        }
+    }
+
+    /// The constant of a `Scalar` operand.
+    pub fn scalar(&self) -> Option<&ScalarValue> {
+        match self {
+            Self::Scalar(value) => Some(value),
+            _ => None,
+        }
+    }
+
+    /// The expression and gathered input positions of an `Expr` operand.
+    pub fn expr_inputs(&self) -> Option<(&PhysicalExprRef, &[usize])> {
+        match self {
+            Self::Expr { expr, inputs, .. } => Some((expr, inputs)),
+            _ => None,
+        }
+    }
+
+    fn data_type(&self) -> DataType {
+        match self {
+            Self::Column(_) => unreachable!("column operand type comes from the filter schema"),
+            Self::Scalar(value) => value.data_type(),
+            Self::Expr { data_type, .. } => data_type.clone(),
+        }
+    }
+
+    fn classify(expr: &PhysicalExprRef, filter_schema: &Schema) -> Option<Self> {
+        if let Ok(column) = downcast_any_dyn!(expr, Column) {
+            return (column.index() < filter_schema.fields().len())
+                .then(|| Self::Column(column.index()));
+        }
+        if let Ok(literal) = downcast_any_dyn!(expr, Literal) {
+            return Some(Self::Scalar(literal.value().clone()));
+        }
+        // any other expression: gather its input columns at the candidate
+        // rows and evaluate it per pair
+        let data_type = expr.data_type(filter_schema).ok()?;
+        let mut inputs = collect_columns(expr)
+            .into_iter()
+            .map(|column| column.index())
+            .collect::<Vec<_>>();
+        inputs.sort_unstable();
+        inputs.dedup();
+        if inputs
+            .iter()
+            .any(|&index| index >= filter_schema.fields().len())
+        {
+            return None;
+        }
+        let remapped = inputs
+            .iter()
+            .enumerate()
+            .map(|(new_index, &index)| (index, new_index))
+            .collect::<HashMap<_, _>>();
+        let expr = expr
+            .clone()
+            .transform_up(|expr| {
+                let Ok(column) = downcast_any_dyn!(expr, Column) else {
+                    return Ok(Transformed::no(expr));
+                };
+                Ok(Transformed::yes(Arc::new(Column::new(
+                    column.name(),
+                    remapped[&column.index()],
+                ))))
+            })
+            .data()
+            .ok()?;
+        Some(Self::Expr {
+            expr,
+            inputs,
+            data_type,
+        })
+    }
+}
+
+/// A recognized residual filter that is just one comparison
+/// `a <op> b` (or `NOT (a <op> b)`) with at least one bare column operand;
+/// the other operand may be a constant or an arbitrary expression evaluated
+/// over pair-aligned gathered inputs. Recognized structurally, never by
+/// textual form: [`comparison_op`] restricts `op` to ordinary comparisons
+/// (null-safe equality is not recognized and keeps its null-matching
+/// semantics on the generic path) and `NOT` is normalized with
+/// [`negate_comparison_op`].
+#[derive(Debug, Clone)]
+pub struct IndexedCompare {
+    a: CompareOperand,
+    b: CompareOperand,
+    /// Comparison over the original operand order
+    op: Operator,
+}
+
+impl IndexedCompare {
+    /// `expr` addresses `filter_schema` (left columns then right). `None`
+    /// when the expression is not a recognized comparison with a column
+    /// operand.
+    fn try_recognize(
+        expr: &PhysicalExprRef,
+        _num_left_cols: usize,
+        filter_schema: &Schema,
+    ) -> Option<Self> {
+        let (inner, negated) = match downcast_any_dyn!(expr, NotExpr) {
+            Ok(not) => (not.arg(), true),
+            Err(_) => (expr, false),
+        };
+        let Ok(binary) = downcast_any_dyn!(inner, BinaryExpr) else {
+            return None;
+        };
+        let op = comparison_op(binary.op(), false)?;
+        let op = if negated {
+            negate_comparison_op(op)?
+        } else {
+            op
+        };
+        let a = CompareOperand::classify(binary.left(), filter_schema)?;
+        let b = CompareOperand::classify(binary.right(), filter_schema)?;
+        if a.column().is_none() && b.column().is_none() {
+            return None;
+        }
+        // the kernels do not coerce operand types
+        let a_type = match a.column() {
+            Some(pos) => filter_schema.field(pos).data_type().clone(),
+            None => a.data_type(),
+        };
+        let b_type = match b.column() {
+            Some(pos) => filter_schema.field(pos).data_type().clone(),
+            None => b.data_type(),
+        };
+        if a_type != b_type {
+            return None;
+        }
+        Some(Self { a, b, op })
+    }
+
+    pub fn a(&self) -> &CompareOperand {
+        &self.a
+    }
+
+    pub fn b(&self) -> &CompareOperand {
+        &self.b
+    }
+
+    /// Evaluate an [`CompareOperand::Expr`] operand over its pair-aligned
+    /// gathered inputs (one array per [`CompareOperand::expr_inputs`]
+    /// position, in that order).
+    pub fn evaluate_expr(
+        &self,
+        operand: &CompareOperand,
+        gathered: Vec<ArrayRef>,
+        num_rows: usize,
+    ) -> Result<ArrayRef> {
+        let Some((expr, inputs)) = operand.expr_inputs() else {
+            return df_execution_err!("join filter: indexed operand is not an expression");
+        };
+        if gathered.len() != inputs.len() {
+            return df_execution_err!(
+                "join filter: indexed expression expects {} gathered inputs, got {}",
+                inputs.len(),
+                gathered.len()
+            );
+        }
+        let schema = Arc::new(Schema::new(
+            gathered
+                .iter()
+                .enumerate()
+                .map(|(index, array)| {
+                    Field::new(format!("c{index}"), array.data_type().clone(), true)
+                })
+                .collect::<Vec<_>>(),
+        ));
+        let batch = RecordBatch::try_new_with_options(
+            schema,
+            gathered,
+            &RecordBatchOptions::new().with_row_count(Some(num_rows)),
+        )?;
+        Ok(expr.evaluate(&batch)?.into_array(num_rows)?)
+    }
+
+    /// Matched pair positions: both operand values valid and `op` holding. A
+    /// null operand value makes the comparison null, which never matches.
+    /// `None` for comparison types without an indexed kernel.
+    fn evaluate(&self, a: &OperandInput<'_>, b: &OperandInput<'_>) -> Result<Option<Vec<u32>>> {
+        macro_rules! dispatch {
+            ($op:expr, $compare:ident, $t:ty, $($args:expr),+ $(,)?) => {
+                match $op {
+                    Operator::Eq => Ok(Some($compare::<$t>($($args),+, |x, y| x == y)?)),
+                    Operator::NotEq => Ok(Some($compare::<$t>($($args),+, |x, y| x != y)?)),
+                    Operator::Lt => Ok(Some($compare::<$t>($($args),+, |x, y| x < y)?)),
+                    Operator::LtEq => Ok(Some($compare::<$t>($($args),+, |x, y| x <= y)?)),
+                    Operator::Gt => Ok(Some($compare::<$t>($($args),+, |x, y| x > y)?)),
+                    Operator::GtEq => Ok(Some($compare::<$t>($($args),+, |x, y| x >= y)?)),
+                    _ => Ok(None),
+                }
+            };
+        }
+        // Keep floats on Arrow's path: `Ord` disagrees with its NaN semantics.
+        macro_rules! dispatch_type {
+            ($op:expr, $compare:ident, $compare_bytes:ident, $data_type:expr, $($args:expr),+ $(,)?) => {
+                match $data_type {
+                    DataType::Int8 => dispatch!($op, $compare, Int8Type, $($args),+),
+                    DataType::Int16 => dispatch!($op, $compare, Int16Type, $($args),+),
+                    DataType::Int32 => dispatch!($op, $compare, Int32Type, $($args),+),
+                    DataType::Int64 => dispatch!($op, $compare, Int64Type, $($args),+),
+                    DataType::UInt8 => dispatch!($op, $compare, UInt8Type, $($args),+),
+                    DataType::UInt16 => dispatch!($op, $compare, UInt16Type, $($args),+),
+                    DataType::UInt32 => dispatch!($op, $compare, UInt32Type, $($args),+),
+                    DataType::UInt64 => dispatch!($op, $compare, UInt64Type, $($args),+),
+                    DataType::Date32 => dispatch!($op, $compare, Date32Type, $($args),+),
+                    DataType::Date64 => dispatch!($op, $compare, Date64Type, $($args),+),
+                    DataType::Time32(TimeUnit::Second) => {
+                        dispatch!($op, $compare, Time32SecondType, $($args),+)
+                    }
+                    DataType::Time32(TimeUnit::Millisecond) => {
+                        dispatch!($op, $compare, Time32MillisecondType, $($args),+)
+                    }
+                    DataType::Time64(TimeUnit::Microsecond) => {
+                        dispatch!($op, $compare, Time64MicrosecondType, $($args),+)
+                    }
+                    DataType::Time64(TimeUnit::Nanosecond) => {
+                        dispatch!($op, $compare, Time64NanosecondType, $($args),+)
+                    }
+                    DataType::Timestamp(TimeUnit::Second, _) => {
+                        dispatch!($op, $compare, TimestampSecondType, $($args),+)
+                    }
+                    DataType::Timestamp(TimeUnit::Millisecond, _) => {
+                        dispatch!($op, $compare, TimestampMillisecondType, $($args),+)
+                    }
+                    DataType::Timestamp(TimeUnit::Microsecond, _) => {
+                        dispatch!($op, $compare, TimestampMicrosecondType, $($args),+)
+                    }
+                    DataType::Timestamp(TimeUnit::Nanosecond, _) => {
+                        dispatch!($op, $compare, TimestampNanosecondType, $($args),+)
+                    }
+                    DataType::Duration(TimeUnit::Second) => {
+                        dispatch!($op, $compare, DurationSecondType, $($args),+)
+                    }
+                    DataType::Duration(TimeUnit::Millisecond) => {
+                        dispatch!($op, $compare, DurationMillisecondType, $($args),+)
+                    }
+                    DataType::Duration(TimeUnit::Microsecond) => {
+                        dispatch!($op, $compare, DurationMicrosecondType, $($args),+)
+                    }
+                    DataType::Duration(TimeUnit::Nanosecond) => {
+                        dispatch!($op, $compare, DurationNanosecondType, $($args),+)
+                    }
+                    DataType::Decimal128(..) => dispatch!($op, $compare, Decimal128Type, $($args),+),
+                    DataType::Decimal256(..) => dispatch!($op, $compare, Decimal256Type, $($args),+),
+                    DataType::Utf8 => dispatch!($op, $compare_bytes, GenericStringType<i32>, $($args),+),
+                    DataType::LargeUtf8 => dispatch!($op, $compare_bytes, GenericStringType<i64>, $($args),+),
+                    DataType::Binary => dispatch!($op, $compare_bytes, GenericBinaryType<i32>, $($args),+),
+                    DataType::LargeBinary => dispatch!($op, $compare_bytes, GenericBinaryType<i64>, $($args),+),
+                    _ => Ok(None),
+                }
+            };
+        }
+
+        if let (
+            OperandInput::Indexed {
+                array: lhs,
+                indices: lhs_indices,
+            },
+            OperandInput::Indexed {
+                array: rhs,
+                indices: rhs_indices,
+            },
+        ) = (a, b)
+        {
+            return dispatch_type!(
+                self.op,
+                compare_indexed_primitives,
+                compare_indexed_bytes,
+                lhs.data_type(),
+                lhs,
+                rhs,
+                lhs_indices,
+                rhs_indices
+            );
+        }
+        // dense values always sit on the `? dense` side of the kernel, so a
+        // dense-first operand order reverses the comparison
+        let (op, column, column_indices, dense) = match (a, b) {
+            (
+                OperandInput::Indexed {
+                    array,
+                    indices: column_indices,
+                },
+                OperandInput::Dense(dense),
+            ) => (self.op, array, *column_indices, dense),
+            (
+                OperandInput::Dense(dense),
+                OperandInput::Indexed {
+                    array,
+                    indices: column_indices,
+                },
+            ) => (reverse_compare_op(self.op), array, *column_indices, dense),
+            _ => return Ok(None),
+        };
+        if dense.data_type() != column.data_type() {
+            return Ok(None);
+        }
+        dispatch_type!(
+            op,
+            compare_dense_primitives,
+            compare_dense_bytes,
+            column.data_type(),
+            column,
+            column_indices,
+            dense
+        )
+    }
+}
+
+/// Reverse a comparison for swapped operands: `dense <op> column` matches
+/// exactly the pairs `column <reverse(op)> dense` matches.
+fn reverse_compare_op(op: Operator) -> Operator {
+    match op {
+        Operator::Lt => Operator::Gt,
+        Operator::LtEq => Operator::GtEq,
+        Operator::Gt => Operator::Lt,
+        Operator::GtEq => Operator::LtEq,
+        other => other,
+    }
+}
+
+/// Pair-indexed comparison of two source columns; pair `k` matches when both
+/// operands are valid and `cmp` holds. A null operand makes the comparison
+/// null, which never matches.
+fn compare_indexed_primitives<T>(
+    lhs: &ArrayRef,
+    rhs: &ArrayRef,
+    lhs_indices: &[u32],
+    rhs_indices: &[u32],
+    cmp: impl Fn(T::Native, T::Native) -> bool,
+) -> Result<Vec<u32>>
+where
+    T: ArrowPrimitiveType,
+    T::Native: Ord,
+{
+    let lhs = downcast_any!(lhs, PrimitiveArray<T>)?;
+    let rhs = downcast_any!(rhs, PrimitiveArray<T>)?;
+    let lvalues = lhs.values();
+    let rvalues = rhs.values();
+    let mut out = Vec::with_capacity(lhs_indices.len());
+    if lhs.null_count() == 0 && rhs.null_count() == 0 {
+        for (k, (&li, &ri)) in lhs_indices.iter().zip(rhs_indices).enumerate() {
+            if cmp(lvalues[li as usize], rvalues[ri as usize]) {
+                out.push(k as u32);
+            }
+        }
+        return Ok(out);
+    }
+    for (k, (&li, &ri)) in lhs_indices.iter().zip(rhs_indices).enumerate() {
+        let (li, ri) = (li as usize, ri as usize);
+        if !lhs.is_valid(li) || !rhs.is_valid(ri) {
+            continue;
+        }
+        if cmp(lvalues[li], rvalues[ri]) {
+            out.push(k as u32);
+        }
+    }
+    Ok(out)
+}
+
+/// Pair-indexed comparison of a source column against pair-aligned dense
+/// values; pair `k` matches when both are valid and `cmp` holds.
+fn compare_dense_primitives<T>(
+    column: &ArrayRef,
+    column_indices: &[u32],
+    dense: &ArrayRef,
+    cmp: impl Fn(T::Native, T::Native) -> bool,
+) -> Result<Vec<u32>>
+where
+    T: ArrowPrimitiveType,
+    T::Native: Ord,
+{
+    let column = downcast_any!(column, PrimitiveArray<T>)?;
+    let dense = downcast_any!(dense, PrimitiveArray<T>)?;
+    let cvalues = column.values();
+    let dvalues = dense.values();
+    debug_assert!(dense.len() >= column_indices.len());
+    let mut out = Vec::with_capacity(column_indices.len());
+    if column.null_count() == 0 && dense.null_count() == 0 {
+        for (k, &ci) in column_indices.iter().enumerate() {
+            if cmp(cvalues[ci as usize], dvalues[k]) {
+                out.push(k as u32);
+            }
+        }
+        return Ok(out);
+    }
+    for (k, &ci) in column_indices.iter().enumerate() {
+        let ci = ci as usize;
+        if !column.is_valid(ci) || !dense.is_valid(k) {
+            continue;
+        }
+        if cmp(cvalues[ci], dvalues[k]) {
+            out.push(k as u32);
+        }
+    }
+    Ok(out)
+}
+
+fn compare_indexed_bytes<T: ByteArrayType>(
+    lhs: &ArrayRef,
+    rhs: &ArrayRef,
+    lhs_indices: &[u32],
+    rhs_indices: &[u32],
+    cmp: impl Fn(&[u8], &[u8]) -> bool,
+) -> Result<Vec<u32>> {
+    let lhs = downcast_any!(lhs, GenericByteArray<T>)?;
+    let rhs = downcast_any!(rhs, GenericByteArray<T>)?;
+    let mut out = Vec::with_capacity(lhs_indices.len());
+    for (k, (&li, &ri)) in lhs_indices.iter().zip(rhs_indices).enumerate() {
+        let (li, ri) = (li as usize, ri as usize);
+        if !lhs.is_valid(li) || !rhs.is_valid(ri) {
+            continue;
+        }
+        if cmp(lhs.value(li).as_ref(), rhs.value(ri).as_ref()) {
+            out.push(k as u32);
+        }
+    }
+    Ok(out)
+}
+
+fn compare_dense_bytes<T: ByteArrayType>(
+    column: &ArrayRef,
+    column_indices: &[u32],
+    dense: &ArrayRef,
+    cmp: impl Fn(&[u8], &[u8]) -> bool,
+) -> Result<Vec<u32>> {
+    let column = downcast_any!(column, GenericByteArray<T>)?;
+    let dense = downcast_any!(dense, GenericByteArray<T>)?;
+    debug_assert!(dense.len() >= column_indices.len());
+    let mut out = Vec::with_capacity(column_indices.len());
+    for (k, &ci) in column_indices.iter().enumerate() {
+        let ci = ci as usize;
+        if !column.is_valid(ci) || !dense.is_valid(k) {
+            continue;
+        }
+        if cmp(column.value(ci).as_ref(), dense.value(k).as_ref()) {
+            out.push(k as u32);
+        }
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use arrow::{
-        array::{BinaryArray, Int32Array, StringArray},
+        array::{BinaryArray, Float64Array, Int32Array, Int64Array, StringArray},
         datatypes::Field,
     };
     use datafusion::{
@@ -1032,7 +1565,10 @@ mod tests {
     use datafusion_ext_exprs::string_starts_with::StringStartsWithExpr;
 
     use super::*;
-    use crate::joins::{product_blocks, ranges_iter};
+    use crate::{
+        common::lazy::column,
+        joins::{product_blocks, ranges_iter},
+    };
 
     fn schema() -> SchemaRef {
         Arc::new(Schema::new(vec![
@@ -2004,5 +2540,338 @@ mod tests {
                 .collect::<Vec<_>>();
             assert_eq!(pairs, expected, "max_pairs = {max_pairs}");
         }
+    }
+
+    /// Pair-indexed evaluation must accept exactly the pairs the expression
+    /// accepts; compare against the naive expression result.
+    fn check_inputs(expr: PhysicalExprRef, a: OperandInput<'_>, b: OperandInput<'_>) -> Vec<u32> {
+        let filter = JoinFilter::try_new(expr.clone(), schema(), 2, Time::default())
+            .expect("valid test join filter");
+        let indexed = filter
+            .apply_rows_indexed(a, b)
+            .expect("indexed apply succeeds")
+            .expect("filter is a recognized comparison");
+        let expected = as_mask(&apply_naive(expr))
+            .iter()
+            .enumerate()
+            .filter(|(_, matched)| **matched)
+            .map(|(pair, _)| pair as u32)
+            .collect::<Vec<_>>();
+        assert_eq!(indexed, expected, "indexed != naive");
+        indexed
+    }
+
+    /// Column-vs-column shortcut over `cols()`: `a_col`/`b_col` are in
+    /// expression order, and each column's pair rows follow its side in
+    /// `schema()`. Also checked against the generic gather-and-evaluate path.
+    fn check_indexed(expr: PhysicalExprRef, a_col: usize, b_col: usize) -> Vec<u32> {
+        let cols = cols();
+        let left_indices = [0u32, 0, 1, 1, 2, 2];
+        let right_indices = [0u32, 1, 0, 1, 0, 1];
+        let indexed = check_inputs(
+            expr.clone(),
+            OperandInput::Indexed {
+                array: cols[a_col].clone(),
+                indices: if a_col < 2 {
+                    &left_indices
+                } else {
+                    &right_indices
+                },
+            },
+            OperandInput::Indexed {
+                array: cols[b_col].clone(),
+                indices: if b_col < 2 {
+                    &left_indices
+                } else {
+                    &right_indices
+                },
+            },
+        );
+        let filter = JoinFilter::try_new(expr, schema(), 2, Time::default())
+            .expect("valid test join filter");
+        let to_i32 = |indices: &[u32; 6]| {
+            Int32Array::from(indices.iter().map(|&i| i as i32).collect::<Vec<_>>())
+        };
+        let gathered = cols
+            .iter()
+            .enumerate()
+            .map(|(i, col)| {
+                let indices = to_i32(if i < 2 { &left_indices } else { &right_indices });
+                take(col.as_ref(), &indices, None).expect("valid test take indices")
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            filter
+                .apply_rows(gathered, 6)
+                .expect("generic apply succeeds"),
+            indexed,
+            "indexed != generic"
+        );
+        indexed
+    }
+
+    #[test]
+    fn test_apply_rows_indexed_compare_and_not_form() {
+        let col = |name: &str| phys_expr::col(name, &schema()).expect("test column exists");
+        // l_int = [1, 2, null], r_int = [2, 9]; pairs are left-major:
+        // (1,2) (1,9) (2,2) (2,9) (null,2) (null,9)
+        let direct: PhysicalExprRef =
+            Arc::new(BinaryExpr::new(col("l_int"), Operator::NotEq, col("r_int")));
+        assert_eq!(check_indexed(direct, 1, 3), vec![0, 1, 3]);
+        // `NOT (a = b)` normalizes to `a != b`, nulls rejected either way
+        let not_form: PhysicalExprRef = Arc::new(NotExpr::new(Arc::new(BinaryExpr::new(
+            col("l_int"),
+            Operator::Eq,
+            col("r_int"),
+        ))));
+        assert_eq!(check_indexed(not_form, 1, 3), vec![0, 1, 3]);
+    }
+
+    #[test]
+    fn test_apply_rows_indexed_swapped_operands() {
+        // `r_int > l_int` reads column values in the written order
+        let expr: PhysicalExprRef = Arc::new(BinaryExpr::new(
+            phys_expr::col("r_int", &schema()).expect("test column exists"),
+            Operator::Gt,
+            phys_expr::col("l_int", &schema()).expect("test column exists"),
+        ));
+        // `r_int > l_int`: pairs (1,2)T (1,9)T (2,2)F (2,9)T (null,*)F
+        assert_eq!(check_indexed(expr, 3, 1), vec![0, 1, 3]);
+    }
+
+    #[test]
+    fn test_apply_rows_indexed_same_side_columns() {
+        // both operands are bare columns on the same side: read both at the
+        // side's row indices
+        let expr: PhysicalExprRef = Arc::new(BinaryExpr::new(
+            phys_expr::col("l_str", &schema()).expect("test column exists"),
+            Operator::NotEq,
+            phys_expr::col("l_str", &schema()).expect("test column exists"),
+        ));
+        let l_str = cols().remove(0);
+        let indices = [0u32, 0, 1, 1, 2, 2];
+        let indexed = check_inputs(
+            expr,
+            OperandInput::Indexed {
+                array: l_str.clone(),
+                indices: &indices,
+            },
+            OperandInput::Indexed {
+                array: l_str,
+                indices: &indices,
+            },
+        );
+        // a value is never different from itself; null pairs reject
+        assert_eq!(indexed, Vec::<u32>::new());
+    }
+
+    #[test]
+    fn test_apply_rows_indexed_column_vs_expr() {
+        let col = |name: &str| phys_expr::col(name, &schema()).expect("test column exists");
+        // `l_int < r_int + 1`: operand a is a bare column, operand b is an
+        // expression evaluated over its gathered input (r_int)
+        let expr: PhysicalExprRef = Arc::new(BinaryExpr::new(
+            col("l_int"),
+            Operator::Lt,
+            Arc::new(BinaryExpr::new(
+                col("r_int"),
+                Operator::Plus,
+                Arc::new(phys_expr::Literal::new(ScalarValue::Int32(Some(1)))),
+            )),
+        ));
+        let cols = cols();
+        let left_indices = [0u32, 0, 1, 1, 2, 2];
+        let right_indices = [0u32, 1, 0, 1, 0, 1];
+        let filter = JoinFilter::try_new(expr.clone(), schema(), 2, Time::default())
+            .expect("valid test join filter");
+        let cmp = filter.indexed_compare().expect("recognized comparison");
+        let (b_expr, inputs) = cmp.b().expr_inputs().expect("operand b is the expression");
+        assert_eq!(inputs, [3]);
+        let gathered = inputs
+            .iter()
+            .map(|&pos| {
+                let indices = &right_indices; // r_int lives on the right side
+                let indices =
+                    Int32Array::from(indices.iter().map(|&i| i as i32).collect::<Vec<_>>());
+                take(cols[pos].as_ref(), &indices, None).expect("valid test take indices")
+            })
+            .collect::<Vec<_>>();
+        assert!(Arc::ptr_eq(
+            b_expr,
+            &cmp.b()
+                .expr_inputs()
+                .expect("operand b is the expression")
+                .0
+                .clone()
+        ));
+        let dense = cmp
+            .evaluate_expr(cmp.b(), gathered, 6)
+            .expect("expr operand evaluates");
+        // pairs: 1<(2+1)T 1<(9+1)T 2<(2+1)T 2<(9+1)T (null,*)F -> 0,1,2,3
+        assert_eq!(
+            check_inputs(
+                expr,
+                OperandInput::Indexed {
+                    array: cols[1].clone(),
+                    indices: &left_indices,
+                },
+                OperandInput::Dense(dense),
+            ),
+            vec![0, 1, 2, 3]
+        );
+    }
+
+    #[test]
+    fn test_apply_rows_indexed_literal_operand() {
+        // `2 > r_int`: dense-first order reverses to `r_int < 2`; no gathers
+        let expr: PhysicalExprRef = Arc::new(BinaryExpr::new(
+            Arc::new(phys_expr::Literal::new(ScalarValue::Int32(Some(2)))),
+            Operator::Gt,
+            phys_expr::col("r_int", &schema()).expect("test column exists"),
+        ));
+        let cols = cols();
+        let right_indices = [0u32, 1, 0, 1, 0, 1];
+        let dense = ScalarValue::Int32(Some(2))
+            .to_array_of_size(6)
+            .expect("broadcast constant");
+        check_inputs(
+            expr,
+            OperandInput::Dense(dense),
+            OperandInput::Indexed {
+                array: cols[3].clone(),
+                indices: &right_indices,
+            },
+        );
+    }
+
+    #[test]
+    fn test_apply_rows_indexed_int64() {
+        // TPCH q21-style Int64 columns with `NOT (a = b)`
+        let schema: SchemaRef = Arc::new(Schema::new(vec![
+            Field::new("l_k", DataType::Int64, true),
+            Field::new("r_k", DataType::Int64, true),
+        ]));
+        let expr: PhysicalExprRef = Arc::new(NotExpr::new(Arc::new(BinaryExpr::new(
+            Arc::new(Column::new("l_k", 0)),
+            Operator::Eq,
+            Arc::new(Column::new("r_k", 1)),
+        ))));
+        let filter =
+            JoinFilter::try_new(expr, schema, 1, Time::default()).expect("valid test join filter");
+        let l: ArrayRef = Arc::new(Int64Array::from(vec![Some(1i64), Some(2), None]));
+        let r: ArrayRef = Arc::new(Int64Array::from(vec![Some(1i64), Some(3), Some(4)]));
+        let l_indices = [0u32, 0, 1, 1, 2];
+        let r_indices = [0u32, 1, 0, 1, 0];
+        let matched = filter
+            .apply_rows_indexed(
+                OperandInput::Indexed {
+                    array: l,
+                    indices: &l_indices,
+                },
+                OperandInput::Indexed {
+                    array: r,
+                    indices: &r_indices,
+                },
+            )
+            .expect("indexed apply succeeds")
+            .expect("int64 not-eq is a recognized comparison");
+        // pairs: (1,1)F (1,3)T (2,1)T (2,3)T (null,*)F -> 1, 2, 3
+        assert_eq!(matched, vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn test_apply_rows_indexed_rejects_unrecognized_shapes() {
+        let col = |name: &str| -> PhysicalExprRef {
+            phys_expr::col(name, &schema()).expect("test column exists")
+        };
+        let l: ArrayRef = Arc::new(Int32Array::from(vec![Some(1), Some(2), None]));
+        let r: ArrayRef = Arc::new(Int32Array::from(vec![Some(2), Some(9)]));
+        let l_indices = [0u32, 1, 2];
+        let r_indices = [0u32, 1, 0];
+        let not_indexed = |expr: PhysicalExprRef| {
+            let filter =
+                JoinFilter::try_new(expr, schema(), 2, Time::default()).expect("valid test filter");
+            assert!(
+                filter
+                    .apply_rows_indexed(
+                        OperandInput::Indexed {
+                            array: l.clone(),
+                            indices: &l_indices,
+                        },
+                        OperandInput::Indexed {
+                            array: r.clone(),
+                            indices: &r_indices,
+                        },
+                    )
+                    .expect("indexed apply succeeds")
+                    .is_none(),
+                "expected generic-path fallback"
+            );
+        };
+        // operand types differ: the kernels do not coerce
+        not_indexed(Arc::new(BinaryExpr::new(
+            col("l_int"),
+            Operator::NotEq,
+            col("r_str"),
+        )));
+        // null-safe equality keeps its null-matching semantics on the
+        // generic path
+        not_indexed(Arc::new(BinaryExpr::new(
+            col("l_int"),
+            Operator::IsNotDistinctFrom,
+            col("r_int"),
+        )));
+        // compound predicates
+        not_indexed(Arc::new(BinaryExpr::new(
+            Arc::new(BinaryExpr::new(col("l_int"), Operator::NotEq, col("r_int"))),
+            Operator::And,
+            Arc::new(BinaryExpr::new(col("l_int"), Operator::NotEq, col("r_int"))),
+        )));
+        // nested negation is not normalized twice
+        not_indexed(Arc::new(NotExpr::new(Arc::new(NotExpr::new(Arc::new(
+            BinaryExpr::new(col("l_int"), Operator::NotEq, col("r_int")),
+        ))))));
+        // no bare column operand: expression vs expression
+        not_indexed(Arc::new(BinaryExpr::new(
+            Arc::new(BinaryExpr::new(col("l_int"), Operator::Plus, col("l_int"))),
+            Operator::Gt,
+            Arc::new(BinaryExpr::new(col("r_int"), Operator::Plus, col("r_int"))),
+        )));
+    }
+
+    #[test]
+    fn test_apply_rows_indexed_float_falls_back() {
+        // floats keep Arrow's NaN semantics on the generic path
+        let schema: SchemaRef = Arc::new(Schema::new(vec![
+            Field::new("l_f", DataType::Float64, true),
+            Field::new("r_f", DataType::Float64, true),
+        ]));
+        let expr: PhysicalExprRef = Arc::new(BinaryExpr::new(
+            Arc::new(Column::new("l_f", 0)),
+            Operator::Lt,
+            Arc::new(Column::new("r_f", 1)),
+        ));
+        let filter =
+            JoinFilter::try_new(expr, schema, 1, Time::default()).expect("valid test join filter");
+        let l: ArrayRef = Arc::new(Float64Array::from(vec![Some(1.0), Some(f64::NAN)]));
+        let r: ArrayRef = Arc::new(Float64Array::from(vec![Some(2.0)]));
+        let l_indices = [0u32, 1];
+        let r_indices = [0u32, 0];
+        assert!(
+            filter
+                .apply_rows_indexed(
+                    OperandInput::Indexed {
+                        array: l,
+                        indices: &l_indices,
+                    },
+                    OperandInput::Indexed {
+                        array: r,
+                        indices: &r_indices,
+                    },
+                )
+                .expect("indexed apply succeeds")
+                .is_none(),
+            "float comparisons must fall back to the generic path"
+        );
     }
 }

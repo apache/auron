@@ -24,13 +24,13 @@ use datafusion::{
     physical_plan::metrics::Time,
 };
 
-use super::gather::BuildChunk;
-use super::output::{
-    emit_pairs, emit_selected, emit_singleton, filter_candidates, filter_one_probe,
+use super::{
+    gather::BuildChunk,
+    output::{emit_pairs, emit_selected, emit_singleton, filter_candidates, filter_one_probe},
 };
 use crate::{
     broadcast_join_exec::Joiner,
-    common::execution_context::WrappedRecordBatchSender,
+    common::{execution_context::WrappedLazyBatchSender, lazy::LazyBatchRef},
     joins::{JoinParams, join_hash_map::JoinBuildRows, join_utils::JoinType},
 };
 
@@ -76,7 +76,7 @@ impl PairIndices {
 pub(crate) struct BnljJoiner {
     params: JoinParams,
     build: Arc<dyn Borrow<JoinBuildRows> + Send + Sync>,
-    sender: Arc<WrappedRecordBatchSender>,
+    sender: Arc<WrappedLazyBatchSender>,
     probe_left: bool,
     output: Output,
     can_match: bool,
@@ -89,7 +89,7 @@ impl BnljJoiner {
         broadcast_side: JoinSide,
         mut params: JoinParams,
         build: Arc<dyn Borrow<JoinBuildRows> + Send + Sync>,
-        sender: Arc<WrappedRecordBatchSender>,
+        sender: Arc<WrappedLazyBatchSender>,
     ) -> Self {
         let rows = build.as_ref().borrow();
         let probe_left = broadcast_side == JoinSide::Right;
@@ -169,8 +169,8 @@ impl BnljJoiner {
             probe_matched.resize(probe_rows, false);
         }
 
-        // Keep probe order. If one build range needs several evaluations, finish
-        // that probe row before starting the next one.
+        // Keep probe order. If one build range needs several evaluations,
+        // finish that probe row before starting the next one.
         let rows_per_block = (limit / build_rows).max(1);
         for first_probe in (0..probe_rows).step_by(rows_per_block) {
             let probe_range = first_probe..probe_rows.min(first_probe + rows_per_block);
@@ -179,8 +179,9 @@ impl BnljJoiner {
                 let mut count = limit.min(build_rows - next_build);
                 let mut local_start = next_build;
                 let mut chunk = BuildChunk::Whole(rows);
-                // For a single probe, emit large physical batches in their original
-                // order. Keep small adjacent fragments in a common candidate block.
+                // For a single probe, emit large physical batches in their
+                // original order. Keep small adjacent fragments
+                // in a common candidate block.
                 if rows_per_block == 1 && rows.data_batches().len() > 1 {
                     let (i, local) = rows.resolve_row(next_build as u32);
                     let batch = &rows.data_batches()[i];
@@ -264,7 +265,8 @@ impl BnljJoiner {
                     && next_build < build_rows
                     && probe_matched[first_probe]
                 {
-                    // A split build range has exactly one probe. Its existence is known.
+                    // A split build range has exactly one probe. Its existence
+                    // is known.
                     break;
                 }
             }
@@ -288,7 +290,7 @@ impl BnljJoiner {
 impl Joiner for BnljJoiner {
     async fn join(
         self: Pin<&mut Self>,
-        probe: RecordBatch,
+        probe: LazyBatchRef,
         _: &Time,
         _: &Time,
         _: &Time,
@@ -296,6 +298,7 @@ impl Joiner for BnljJoiner {
     ) -> Result<()> {
         let this = self.get_mut();
         let _output_timer = timer.timer();
+        let probe = probe.materialize()?;
         let probe_rows = probe.num_rows();
         if probe_rows == 0 {
             return Ok(());

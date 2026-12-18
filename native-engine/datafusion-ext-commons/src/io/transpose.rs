@@ -82,17 +82,26 @@ impl_lanes!(u128);
 impl_lanes!(i128);
 
 /// Transposes `input` (`input.len()` rows x `size_of::<T>()` cols, row-major)
-/// into `output` (`size_of::<T>()` rows x `input.len()` cols, row-major),
-/// where `output.len() == input.len() * size_of::<T>()`.
+/// into `output` (`out_rows` rows x `size_of::<T>()` cols, byte-plane-major),
+/// where `output.len() == out_rows * size_of::<T>()`. Byte `c` of input row
+/// `i` lands at `output[c * out_rows + row_offset + i]`, so several slices can
+/// build one logical transposed block in place.
 ///
 /// Full `BLOCK_BYTES`-sized blocks are transposed with a single SIMD load +
 /// shuffle, writing `size_of::<T>()` contiguous chunks into `output`; any
 /// remaining rows that don't fill a full block are handled by a scalar
 /// fallback loop.
 #[inline(always)]
-fn transpose_impl<S: Simd, T: Lanes>(simd: S, input: &[T], output: &mut [u8]) {
+fn transpose_impl<S: Simd, T: Lanes>(
+    simd: S,
+    input: &[T],
+    output: &mut [u8],
+    out_rows: usize,
+    row_offset: usize,
+) {
     let h = input.len();
-    assert_eq!(output.len(), h * T::W);
+    assert_eq!(output.len(), out_rows * T::W);
+    assert!(row_offset + h <= out_rows);
 
     let bytes = input.as_raw_bytes();
     let full_blocks = h / T::ROWS;
@@ -110,12 +119,12 @@ fn transpose_impl<S: Simd, T: Lanes>(simd: S, input: &[T], output: &mut [u8]) {
         let t = v.swizzle_dyn(fwd_idx);
         let arr: [u8; BLOCK_BYTES] = t.to_array();
 
-        let row0 = block_idx * T::ROWS;
+        let row0 = row_offset + block_idx * T::ROWS;
         for c in 0..T::W {
             unsafe {
                 std::ptr::copy_nonoverlapping(
                     arr.as_ptr().add(c * T::ROWS),
-                    out_ptr.add(c * h + row0),
+                    out_ptr.add(c * out_rows + row0),
                     T::ROWS,
                 );
             }
@@ -124,13 +133,26 @@ fn transpose_impl<S: Simd, T: Lanes>(simd: S, input: &[T], output: &mut [u8]) {
 
     for row in simd_rows..h {
         for c in 0..T::W {
-            output[c * h + row] = bytes[row * T::W + c];
+            output[c * out_rows + row_offset + row] = bytes[row * T::W + c];
         }
     }
 }
 
 pub fn transpose<T: Lanes>(input: &[T], output: &mut [u8]) {
-    dispatch!(Level::new(), simd => transpose_impl(simd, input, output));
+    dispatch!(Level::new(), simd => transpose_impl(simd, input, output, input.len(), 0));
+}
+
+/// Like [`transpose`], but writes `input` into the row range `[row_offset,
+/// row_offset + input.len())` of an `out_rows`-row output block, so several
+/// slices can be transposed into one logical block without concatenating them
+/// first.
+pub fn transpose_into<T: Lanes>(
+    input: &[T],
+    output: &mut [u8],
+    out_rows: usize,
+    row_offset: usize,
+) {
+    dispatch!(Level::new(), simd => transpose_impl(simd, input, output, out_rows, row_offset));
 }
 
 /// Inverse of `transpose`: reconstructs `output` (`output.len()` elements of
