@@ -783,6 +783,7 @@ Left keys [1]: [cs_ship_date_sk#2]
 Right keys [1]: [d_date_sk#27]
 Join type: Inner
 Join condition: (d_date#28 > date_add(d_date#22, 5))
+JVM expressions [1]: [date_add(d_date#22, 5)]
 
 (126) NativeProject
 Output [6]: [cs_item_sk#5, cs_promo_sk#6, cs_order_number#7, w_warehouse_name#14, i_item_desc#16, d_week_seq#23]

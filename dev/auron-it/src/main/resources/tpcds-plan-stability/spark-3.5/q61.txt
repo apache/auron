@@ -709,6 +709,7 @@ Input [3]: [ss_item_sk#2, ss_ext_sales_price#6, i_item_sk#20]
 (99) NativeProject
 Output [1]: [UnscaledValue(ss_ext_sales_price#6) AS _c0#22]
 Input [1]: [ss_ext_sales_price#6]
+JVM expressions [1]: [UnscaledValue(ss_ext_sales_price#6)]
 
 (100) NativeHashAggregate
 Input [1]: [_c0#22]
@@ -735,6 +736,7 @@ Results [1]: [sum(UnscaledValue(ss_ext_sales_price#6))#25]
 (104) NativeProject
 Output [1]: [MakeDecimal(sum(UnscaledValue(ss_ext_sales_price#6))#25,17,2) AS promotions#26]
 Input [1]: [sum(UnscaledValue(ss_ext_sales_price#6))#25]
+JVM expressions [1]: [MakeDecimal(sum(UnscaledValue(ss_ext_sales_price#6))#25,17,2)]
 
 (239) Scan parquet
 Output [5]: [ss_sold_date_sk#27, ss_item_sk#28, ss_customer_sk#29, ss_store_sk#30, ss_ext_sales_price#31]
@@ -1009,6 +1011,7 @@ Input [3]: [ss_item_sk#28, ss_ext_sales_price#31, #37#37]
 (173) NativeProject
 Output [1]: [UnscaledValue(ss_ext_sales_price#31) AS _c0#38]
 Input [1]: [ss_ext_sales_price#31]
+JVM expressions [1]: [UnscaledValue(ss_ext_sales_price#31)]
 
 (174) NativeHashAggregate
 Input [1]: [_c0#38]
@@ -1035,6 +1038,7 @@ Results [1]: [sum(UnscaledValue(ss_ext_sales_price#31))#40]
 (178) NativeProject
 Output [1]: [MakeDecimal(sum(UnscaledValue(ss_ext_sales_price#31))#40,17,2) AS total#41]
 Input [1]: [sum(UnscaledValue(ss_ext_sales_price#31))#40]
+JVM expressions [1]: [MakeDecimal(sum(UnscaledValue(ss_ext_sales_price#31))#40,17,2)]
 
 (179) CartesianProduct
 Join type: Inner

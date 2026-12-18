@@ -482,6 +482,7 @@ Input [9]: [ss_store_sk#7, ss_ext_sales_price#8, i_brand_id#10, i_brand#11, i_ma
 (81) NativeProject
 Output [5]: [i_brand#11 AS i_brand#11, i_brand_id#10 AS i_brand_id#10, i_manufact_id#12 AS i_manufact_id#12, i_manufact#13 AS i_manufact#13, UnscaledValue(ss_ext_sales_price#8) AS _c4#21]
 Input [5]: [ss_ext_sales_price#8, i_brand_id#10, i_brand#11, i_manufact_id#12, i_manufact#13]
+JVM expressions [1]: [UnscaledValue(ss_ext_sales_price#8)]
 
 (82) NativeHashAggregate
 Input [5]: [i_brand#11, i_brand_id#10, i_manufact_id#12, i_manufact#13, _c4#21]
@@ -515,6 +516,7 @@ Results [5]: [i_brand#11, i_brand_id#10, i_manufact_id#12, i_manufact#13, sum(Un
 (88) NativeProject
 Output [5]: [i_brand_id#10 AS brand_id#25, i_brand#11 AS brand#26, i_manufact_id#12, i_manufact#13, MakeDecimal(sum(UnscaledValue(ss_ext_sales_price#8))#24,17,2) AS ext_price#27]
 Input [5]: [i_brand#11, i_brand_id#10, i_manufact_id#12, i_manufact#13, sum(UnscaledValue(ss_ext_sales_price#8))#24]
+JVM expressions [1]: [MakeDecimal(sum(UnscaledValue(ss_ext_sales_price#8))#24,17,2)]
 
 (89) NativeTakeOrdered
 Input [5]: [brand_id#25, brand#26, i_manufact_id#12, i_manufact#13, ext_price#27]

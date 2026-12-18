@@ -327,6 +327,7 @@ Arguments: [[ss_quantity#4, ss_sales_price#5, i_category#16, i_class#15, i_brand
 (51) NativeProject
 Output [10]: [i_category#18 AS i_category#18, i_class#19 AS i_class#19, i_brand#20 AS i_brand#20, i_product_name#21 AS i_product_name#21, d_year#22 AS d_year#22, d_qoy#23 AS d_qoy#23, d_moy#24 AS d_moy#24, s_store_id#25 AS s_store_id#25, spark_grouping_id#26 AS spark_grouping_id#26, coalesce((ss_sales_price#5 * cast(ss_quantity#4 as decimal(10,0))), 0.00) AS _c9#27]
 Input [11]: [ss_quantity#4, ss_sales_price#5, i_category#18, i_class#19, i_brand#20, i_product_name#21, d_year#22, d_qoy#23, d_moy#24, s_store_id#25, spark_grouping_id#26]
+JVM expressions [1]: [(ss_sales_price#5 * cast(ss_quantity#4 as decimal(10,0)))]
 
 (52) NativeHashAggregate
 Input [10]: [i_category#18, i_class#19, i_brand#20, i_product_name#21, d_year#22, d_qoy#23, d_moy#24, s_store_id#25, spark_grouping_id#26, _c9#27]

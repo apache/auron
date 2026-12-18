@@ -399,6 +399,7 @@ Input [3]: [c_last_name#8, c_first_name#7, d_date#4]
 (42) NativeShuffleExchange
 Input [3]: [c_last_name#8, c_first_name#7, d_date#4]
 Arguments: hashpartitioning(coalesce(c_last_name#8, ), isnull(c_last_name#8), coalesce(c_first_name#7, ), isnull(c_first_name#7), coalesce(d_date#4, 1970-01-01), isnull(d_date#4), 100), ENSURE_REQUIREMENTS, [plan_id=6]
+JVM expressions [2]: [cast(d_date#4 as date), cast(1970-01-01 as date)]
 
 (43) ShuffleQueryStage
 Output [3]: [c_last_name#8, c_first_name#7, d_date#4]
@@ -414,6 +415,7 @@ Input [3]: [c_last_name#8, c_first_name#7, d_date#4]
 (46) NativeSort
 Input [3]: [c_last_name#8, c_first_name#7, d_date#4]
 Arguments: [coalesce(c_last_name#8, ) ASC NULLS FIRST, isnull(c_last_name#8) ASC NULLS FIRST, coalesce(c_first_name#7, ) ASC NULLS FIRST, isnull(c_first_name#7) ASC NULLS FIRST, coalesce(d_date#4, 1970-01-01) ASC NULLS FIRST, isnull(d_date#4) ASC NULLS FIRST], false
+JVM expressions [2]: [cast(d_date#4 as date), cast(1970-01-01 as date)]
 
 (161) Scan parquet
 Output [2]: [cs_sold_date_sk#9, cs_bill_customer_sk#10]
@@ -568,6 +570,7 @@ Input [3]: [c_last_name#15, c_first_name#14, d_date#12]
 (83) NativeShuffleExchange
 Input [3]: [c_last_name#15, c_first_name#14, d_date#12]
 Arguments: hashpartitioning(coalesce(c_last_name#15, ), isnull(c_last_name#15), coalesce(c_first_name#14, ), isnull(c_first_name#14), coalesce(d_date#12, 1970-01-01), isnull(d_date#12), 100), ENSURE_REQUIREMENTS, [plan_id=10]
+JVM expressions [2]: [cast(d_date#12 as date), cast(1970-01-01 as date)]
 
 (84) ShuffleQueryStage
 Output [3]: [c_last_name#15, c_first_name#14, d_date#12]
@@ -583,12 +586,14 @@ Input [3]: [c_last_name#15, c_first_name#14, d_date#12]
 (87) NativeSort
 Input [3]: [c_last_name#15, c_first_name#14, d_date#12]
 Arguments: [coalesce(c_last_name#15, ) ASC NULLS FIRST, isnull(c_last_name#15) ASC NULLS FIRST, coalesce(c_first_name#14, ) ASC NULLS FIRST, isnull(c_first_name#14) ASC NULLS FIRST, coalesce(d_date#12, 1970-01-01) ASC NULLS FIRST, isnull(d_date#12) ASC NULLS FIRST], false
+JVM expressions [2]: [cast(d_date#12 as date), cast(1970-01-01 as date)]
 
 (88) NativeSortMergeJoin
 Left keys [6]: [coalesce(c_last_name#8, ), isnull(c_last_name#8), coalesce(c_first_name#7, ), isnull(c_first_name#7), coalesce(d_date#4, 1970-01-01), isnull(d_date#4)]
 Right keys [6]: [coalesce(c_last_name#15, ), isnull(c_last_name#15), coalesce(c_first_name#14, ), isnull(c_first_name#14), coalesce(d_date#12, 1970-01-01), isnull(d_date#12)]
 Join type: LeftSemi
 Join condition: None
+JVM expressions [4]: [cast(d_date#4 as date), cast(1970-01-01 as date), cast(d_date#12 as date), cast(1970-01-01 as date)]
 
 (186) Scan parquet
 Output [2]: [ws_sold_date_sk#16, ws_bill_customer_sk#17]
@@ -743,6 +748,7 @@ Input [3]: [c_last_name#22, c_first_name#21, d_date#19]
 (125) NativeShuffleExchange
 Input [3]: [c_last_name#22, c_first_name#21, d_date#19]
 Arguments: hashpartitioning(coalesce(c_last_name#22, ), isnull(c_last_name#22), coalesce(c_first_name#21, ), isnull(c_first_name#21), coalesce(d_date#19, 1970-01-01), isnull(d_date#19), 100), ENSURE_REQUIREMENTS, [plan_id=14]
+JVM expressions [2]: [cast(d_date#19 as date), cast(1970-01-01 as date)]
 
 (126) ShuffleQueryStage
 Output [3]: [c_last_name#22, c_first_name#21, d_date#19]
@@ -758,12 +764,14 @@ Input [3]: [c_last_name#22, c_first_name#21, d_date#19]
 (129) NativeSort
 Input [3]: [c_last_name#22, c_first_name#21, d_date#19]
 Arguments: [coalesce(c_last_name#22, ) ASC NULLS FIRST, isnull(c_last_name#22) ASC NULLS FIRST, coalesce(c_first_name#21, ) ASC NULLS FIRST, isnull(c_first_name#21) ASC NULLS FIRST, coalesce(d_date#19, 1970-01-01) ASC NULLS FIRST, isnull(d_date#19) ASC NULLS FIRST], false
+JVM expressions [2]: [cast(d_date#19 as date), cast(1970-01-01 as date)]
 
 (130) NativeSortMergeJoin
 Left keys [6]: [coalesce(c_last_name#8, ), isnull(c_last_name#8), coalesce(c_first_name#7, ), isnull(c_first_name#7), coalesce(d_date#4, 1970-01-01), isnull(d_date#4)]
 Right keys [6]: [coalesce(c_last_name#22, ), isnull(c_last_name#22), coalesce(c_first_name#21, ), isnull(c_first_name#21), coalesce(d_date#19, 1970-01-01), isnull(d_date#19)]
 Join type: LeftSemi
 Join condition: None
+JVM expressions [4]: [cast(d_date#4 as date), cast(1970-01-01 as date), cast(d_date#19 as date), cast(1970-01-01 as date)]
 
 (131) NativeProject
 Output: []

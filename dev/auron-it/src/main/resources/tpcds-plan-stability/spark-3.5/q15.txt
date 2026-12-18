@@ -304,6 +304,7 @@ Input [4]: [cs_sold_date_sk#1, cs_sales_price#3, ca_zip#8, d_date_sk#9]
 (50) NativeProject
 Output [2]: [ca_zip#8 AS ca_zip#8, UnscaledValue(cs_sales_price#3) AS _c1#12]
 Input [2]: [cs_sales_price#3, ca_zip#8]
+JVM expressions [1]: [UnscaledValue(cs_sales_price#3)]
 
 (51) NativeHashAggregate
 Input [2]: [ca_zip#8, _c1#12]
@@ -337,6 +338,7 @@ Results [2]: [ca_zip#8, sum(UnscaledValue(cs_sales_price#3))#15]
 (57) NativeProject
 Output [2]: [ca_zip#8, MakeDecimal(sum(UnscaledValue(cs_sales_price#3))#15,17,2) AS sum(cs_sales_price)#16]
 Input [2]: [ca_zip#8, sum(UnscaledValue(cs_sales_price#3))#15]
+JVM expressions [1]: [MakeDecimal(sum(UnscaledValue(cs_sales_price#3))#15,17,2)]
 
 (58) NativeTakeOrdered
 Input [2]: [ca_zip#8, sum(cs_sales_price)#16]

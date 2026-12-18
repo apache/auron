@@ -149,6 +149,7 @@ Input [3]: [#1#1, #2#2, #3#3]
 (5) NativeProject
 Output [2]: [ss_item_sk#1 AS ss_item_sk#1, UnscaledValue(ss_net_profit#3) AS _c1#4]
 Input [2]: [ss_item_sk#1, ss_net_profit#3]
+JVM expressions [1]: [UnscaledValue(ss_net_profit#3)]
 
 (6) NativeHashAggregate
 Input [2]: [ss_item_sk#1, _c1#4]
@@ -186,6 +187,7 @@ Input [2]: [ss_item_sk#1, avg(UnscaledValue(ss_net_profit#3))#9]
 (13) NativeFilter
 Input [2]: [item_sk#10, rank_col#11]
 Condition : (isnotnull(rank_col#11) AND (cast(rank_col#11 as decimal(13,7)) > (0.9 * Subquery subquery#12, [id=#13])))
+JVM expressions [1]: [(0.9 * Subquery subquery#12, [id=#13])]
 
 (14) NativeSort
 Input [2]: [item_sk#10, rank_col#11]
@@ -259,6 +261,7 @@ Input [2]: [ss_item_sk#17, avg(UnscaledValue(ss_net_profit#21))#22]
 (31) NativeFilter
 Input [2]: [item_sk#23, rank_col#24]
 Condition : (isnotnull(rank_col#24) AND (cast(rank_col#24 as decimal(13,7)) > (0.9 * ReusedSubquery Subquery subquery#12, [id=#13])))
+JVM expressions [1]: [(0.9 * ReusedSubquery Subquery subquery#12, [id=#13])]
 
 (32) NativeSort
 Input [2]: [item_sk#23, rank_col#24]
@@ -714,6 +717,7 @@ Input [3]: [#41#41, #42#42, #43#43]
 (129) NativeProject
 Output [2]: [ss_store_sk#42 AS ss_store_sk#42, UnscaledValue(ss_net_profit#43) AS _c1#44]
 Input [2]: [ss_store_sk#42, ss_net_profit#43]
+JVM expressions [1]: [UnscaledValue(ss_net_profit#43)]
 
 (130) NativeHashAggregate
 Input [2]: [ss_store_sk#42, _c1#44]

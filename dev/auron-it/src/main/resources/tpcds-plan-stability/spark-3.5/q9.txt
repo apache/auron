@@ -97,6 +97,7 @@ Input [3]: [#37#37, #38#38, #39#39]
 (13) NativeProject
 Output [2]: [UnscaledValue(ss_ext_discount_amt#38) AS _c0#40, UnscaledValue(ss_net_paid#39) AS _c1#41]
 Input [2]: [ss_ext_discount_amt#38, ss_net_paid#39]
+JVM expressions [2]: [UnscaledValue(ss_ext_discount_amt#38), UnscaledValue(ss_net_paid#39)]
 
 (14) NativeHashAggregate
 Input [2]: [_c0#40, _c1#41]
@@ -219,6 +220,7 @@ Input [3]: [#61#61, #62#62, #63#63]
 (32) NativeProject
 Output [2]: [UnscaledValue(ss_ext_discount_amt#62) AS _c0#64, UnscaledValue(ss_net_paid#63) AS _c1#65]
 Input [2]: [ss_ext_discount_amt#62, ss_net_paid#63]
+JVM expressions [2]: [UnscaledValue(ss_ext_discount_amt#62), UnscaledValue(ss_net_paid#63)]
 
 (33) NativeHashAggregate
 Input [2]: [_c0#64, _c1#65]
@@ -341,6 +343,7 @@ Input [3]: [#83#83, #84#84, #85#85]
 (51) NativeProject
 Output [2]: [UnscaledValue(ss_ext_discount_amt#84) AS _c0#86, UnscaledValue(ss_net_paid#85) AS _c1#87]
 Input [2]: [ss_ext_discount_amt#84, ss_net_paid#85]
+JVM expressions [2]: [UnscaledValue(ss_ext_discount_amt#84), UnscaledValue(ss_net_paid#85)]
 
 (52) NativeHashAggregate
 Input [2]: [_c0#86, _c1#87]
@@ -463,6 +466,7 @@ Input [3]: [#105#105, #106#106, #107#107]
 (70) NativeProject
 Output [2]: [UnscaledValue(ss_ext_discount_amt#106) AS _c0#108, UnscaledValue(ss_net_paid#107) AS _c1#109]
 Input [2]: [ss_ext_discount_amt#106, ss_net_paid#107]
+JVM expressions [2]: [UnscaledValue(ss_ext_discount_amt#106), UnscaledValue(ss_net_paid#107)]
 
 (71) NativeHashAggregate
 Input [2]: [_c0#108, _c1#109]
@@ -585,6 +589,7 @@ Input [3]: [#127#127, #128#128, #129#129]
 (89) NativeProject
 Output [2]: [UnscaledValue(ss_ext_discount_amt#128) AS _c0#130, UnscaledValue(ss_net_paid#129) AS _c1#131]
 Input [2]: [ss_ext_discount_amt#128, ss_net_paid#129]
+JVM expressions [2]: [UnscaledValue(ss_ext_discount_amt#128), UnscaledValue(ss_net_paid#129)]
 
 (90) NativeHashAggregate
 Input [2]: [_c0#130, _c1#131]

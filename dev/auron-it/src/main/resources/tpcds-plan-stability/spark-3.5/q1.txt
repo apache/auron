@@ -238,6 +238,7 @@ Input [5]: [#1#1, #2#2, #3#3, #4#4, d_date_sk#5]
 (20) NativeProject
 Output [3]: [sr_customer_sk#2 AS sr_customer_sk#2, sr_store_sk#3 AS sr_store_sk#3, UnscaledValue(sr_return_amt#4) AS _c2#7]
 Input [3]: [sr_customer_sk#2, sr_store_sk#3, sr_return_amt#4]
+JVM expressions [1]: [UnscaledValue(sr_return_amt#4)]
 
 (21) NativeHashAggregate
 Input [3]: [sr_customer_sk#2, sr_store_sk#3, _c2#7]
@@ -271,6 +272,7 @@ Results [3]: [sr_customer_sk#2, sr_store_sk#3, sum(UnscaledValue(sr_return_amt#4
 (27) NativeProject
 Output [3]: [sr_customer_sk#2 AS ctr_customer_sk#11, sr_store_sk#3 AS ctr_store_sk#12, MakeDecimal(sum(UnscaledValue(sr_return_amt#4))#10,17,2) AS ctr_total_return#13]
 Input [3]: [sr_customer_sk#2, sr_store_sk#3, sum(UnscaledValue(sr_return_amt#4))#10]
+JVM expressions [1]: [MakeDecimal(sum(UnscaledValue(sr_return_amt#4))#10,17,2)]
 
 (28) NativeFilter
 Input [3]: [ctr_customer_sk#11, ctr_store_sk#12, ctr_total_return#13]
@@ -364,6 +366,7 @@ Input [5]: [#14#14, #15#15, #16#16, #17#17, #18#18]
 (50) NativeProject
 Output [3]: [sr_customer_sk#15 AS sr_customer_sk#15, sr_store_sk#16 AS sr_store_sk#16, UnscaledValue(sr_return_amt#17) AS _c2#19]
 Input [3]: [sr_customer_sk#15, sr_store_sk#16, sr_return_amt#17]
+JVM expressions [1]: [UnscaledValue(sr_return_amt#17)]
 
 (51) NativeHashAggregate
 Input [3]: [sr_customer_sk#15, sr_store_sk#16, _c2#19]
@@ -397,6 +400,7 @@ Results [3]: [sr_customer_sk#15, sr_store_sk#16, sum(UnscaledValue(sr_return_amt
 (57) NativeProject
 Output [2]: [sr_store_sk#16 AS ctr_store_sk#21, MakeDecimal(sum(UnscaledValue(sr_return_amt#17))#10,17,2) AS ctr_total_return#22]
 Input [3]: [sr_customer_sk#15, sr_store_sk#16, sum(UnscaledValue(sr_return_amt#17))#10]
+JVM expressions [1]: [MakeDecimal(sum(UnscaledValue(sr_return_amt#17))#10,17,2)]
 
 (58) NativeHashAggregate
 Input [2]: [ctr_store_sk#21, ctr_total_return#22]
@@ -430,6 +434,7 @@ Results [2]: [ctr_store_sk#21, avg(ctr_total_return#22)#26]
 (64) NativeProject
 Output [2]: [(avg(ctr_total_return#22)#26 * 1.2) AS (avg(ctr_total_return) * 1.2)#27, ctr_store_sk#21]
 Input [2]: [ctr_store_sk#21, avg(ctr_total_return#22)#26]
+JVM expressions [1]: [(avg(ctr_total_return#22)#26 * 1.2)]
 
 (65) NativeFilter
 Input [2]: [(avg(ctr_total_return) * 1.2)#27, ctr_store_sk#21]

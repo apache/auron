@@ -989,6 +989,7 @@ Input [8]: [#15#15, #16#16, #17#17, #18#18, #19#19, #20#20, #21#21, #22#22]
 (42) NativeProject
 Output [3]: [cs_item_sk#15 AS cs_item_sk#15, UnscaledValue(cs_ext_list_price#17) AS _c1#23, ((cr_refunded_cash#20 + cr_reversed_charge#21) + cr_store_credit#22) AS _c2#24]
 Input [5]: [cs_item_sk#15, cs_ext_list_price#17, cr_refunded_cash#20, cr_reversed_charge#21, cr_store_credit#22]
+JVM expressions [2]: [UnscaledValue(cs_ext_list_price#17), ((cr_refunded_cash#20 + cr_reversed_charge#21) + cr_store_credit#22)]
 
 (43) NativeHashAggregate
 Input [3]: [cs_item_sk#15, _c1#23, _c2#24]
@@ -1022,10 +1023,12 @@ Results [3]: [cs_item_sk#15, sum(UnscaledValue(cs_ext_list_price#17))#30, sum(((
 (49) NativeProject
 Output [3]: [cs_item_sk#15, MakeDecimal(sum(UnscaledValue(cs_ext_list_price#17))#30,17,2) AS sale#32, sum(((cr_refunded_cash#20 + cr_reversed_charge#21) + cr_store_credit#22))#31 AS refund#33]
 Input [3]: [cs_item_sk#15, sum(UnscaledValue(cs_ext_list_price#17))#30, sum(((cr_refunded_cash#20 + cr_reversed_charge#21) + cr_store_credit#22))#31]
+JVM expressions [1]: [MakeDecimal(sum(UnscaledValue(cs_ext_list_price#17))#30,17,2)]
 
 (50) NativeFilter
 Input [3]: [cs_item_sk#15, sale#32, refund#33]
 Condition : ((isnotnull(sale#32) AND isnotnull(refund#33)) AND (cast(sale#32 as decimal(21,2)) > (2 * refund#33)))
+JVM expressions [1]: [(2 * refund#33)]
 
 (51) NativeProject
 Output [1]: [cs_item_sk#15]
@@ -1937,6 +1940,7 @@ Input [19]: [ss_item_sk#2, ss_wholesale_cost#10, ss_list_price#11, ss_coupon_amt
 (271) NativeProject
 Output [18]: [i_product_name#73 AS i_product_name#73, i_item_sk#70 AS i_item_sk#70, s_store_name#37 AS s_store_name#37, s_zip#38 AS s_zip#38, ca_street_number#59 AS ca_street_number#59, ca_street_name#60 AS ca_street_name#60, ca_city#61 AS ca_city#61, ca_zip#62 AS ca_zip#62, ca_street_number#64 AS ca_street_number#64, ca_street_name#65 AS ca_street_name#65, ca_city#66 AS ca_city#66, ca_zip#67 AS ca_zip#67, d_year#35 AS d_year#35, d_year#46 AS d_year#46, d_year#48 AS d_year#48, UnscaledValue(ss_wholesale_cost#10) AS _c15#74, UnscaledValue(ss_list_price#11) AS _c16#75, UnscaledValue(ss_coupon_amt#12) AS _c17#76]
 Input [18]: [ss_wholesale_cost#10, ss_list_price#11, ss_coupon_amt#12, d_year#35, d_year#46, d_year#48, s_store_name#37, s_zip#38, ca_street_number#59, ca_street_name#60, ca_city#61, ca_zip#62, ca_street_number#64, ca_street_name#65, ca_city#66, ca_zip#67, i_item_sk#70, i_product_name#73]
+JVM expressions [3]: [UnscaledValue(ss_wholesale_cost#10), UnscaledValue(ss_list_price#11), UnscaledValue(ss_coupon_amt#12)]
 
 (272) NativeHashAggregate
 Input [18]: [i_product_name#73, i_item_sk#70, s_store_name#37, s_zip#38, ca_street_number#59, ca_street_name#60, ca_city#61, ca_zip#62, ca_street_number#64, ca_street_name#65, ca_city#66, ca_zip#67, d_year#35, d_year#46, d_year#48, _c15#74, _c16#75, _c17#76]
@@ -1955,6 +1959,7 @@ Results [19]: [i_product_name#73, i_item_sk#70, s_store_name#37, s_zip#38, ca_st
 (274) NativeProject
 Output [17]: [i_product_name#73 AS product_name#85, i_item_sk#70 AS item_sk#86, s_store_name#37 AS store_name#87, s_zip#38 AS store_zip#88, ca_street_number#59 AS b_street_number#89, ca_street_name#60 AS b_streen_name#90, ca_city#61 AS b_city#91, ca_zip#62 AS b_zip#92, ca_street_number#64 AS c_street_number#93, ca_street_name#65 AS c_street_name#94, ca_city#66 AS c_city#95, ca_zip#67 AS c_zip#96, d_year#35 AS syear#97, count(1)#81 AS cnt#98, MakeDecimal(sum(UnscaledValue(ss_wholesale_cost#10))#82,17,2) AS s1#99, MakeDecimal(sum(UnscaledValue(ss_list_price#11))#83,17,2) AS s2#100, MakeDecimal(sum(UnscaledValue(ss_coupon_amt#12))#84,17,2) AS s3#101]
 Input [19]: [i_product_name#73, i_item_sk#70, s_store_name#37, s_zip#38, ca_street_number#59, ca_street_name#60, ca_city#61, ca_zip#62, ca_street_number#64, ca_street_name#65, ca_city#66, ca_zip#67, d_year#35, d_year#46, d_year#48, count(1)#81, sum(UnscaledValue(ss_wholesale_cost#10))#82, sum(UnscaledValue(ss_list_price#11))#83, sum(UnscaledValue(ss_coupon_amt#12))#84]
+JVM expressions [3]: [MakeDecimal(sum(UnscaledValue(ss_wholesale_cost#10))#82,17,2), MakeDecimal(sum(UnscaledValue(ss_list_price#11))#83,17,2), MakeDecimal(sum(UnscaledValue(ss_coupon_amt#12))#84,17,2)]
 
 (275) NativeShuffleExchange
 Input [17]: [product_name#85, item_sk#86, store_name#87, store_zip#88, b_street_number#89, b_streen_name#90, b_city#91, b_zip#92, c_street_number#93, c_street_name#94, c_city#95, c_zip#96, syear#97, cnt#98, s1#99, s2#100, s3#101]
@@ -2758,6 +2763,7 @@ Input [19]: [ss_item_sk#103, ss_wholesale_cost#110, ss_list_price#111, ss_coupon
 (478) NativeProject
 Output [18]: [i_product_name#150 AS i_product_name#150, i_item_sk#149 AS i_item_sk#149, s_store_name#116 AS s_store_name#116, s_zip#117 AS s_zip#117, ca_street_number#138 AS ca_street_number#138, ca_street_name#139 AS ca_street_name#139, ca_city#140 AS ca_city#140, ca_zip#141 AS ca_zip#141, ca_street_number#143 AS ca_street_number#143, ca_street_name#144 AS ca_street_name#144, ca_city#145 AS ca_city#145, ca_zip#146 AS ca_zip#146, d_year#114 AS d_year#114, d_year#125 AS d_year#125, d_year#127 AS d_year#127, UnscaledValue(ss_wholesale_cost#110) AS _c15#151, UnscaledValue(ss_list_price#111) AS _c16#152, UnscaledValue(ss_coupon_amt#112) AS _c17#153]
 Input [18]: [ss_wholesale_cost#110, ss_list_price#111, ss_coupon_amt#112, d_year#114, d_year#125, d_year#127, s_store_name#116, s_zip#117, ca_street_number#138, ca_street_name#139, ca_city#140, ca_zip#141, ca_street_number#143, ca_street_name#144, ca_city#145, ca_zip#146, i_item_sk#149, i_product_name#150]
+JVM expressions [3]: [UnscaledValue(ss_wholesale_cost#110), UnscaledValue(ss_list_price#111), UnscaledValue(ss_coupon_amt#112)]
 
 (479) NativeHashAggregate
 Input [18]: [i_product_name#150, i_item_sk#149, s_store_name#116, s_zip#117, ca_street_number#138, ca_street_name#139, ca_city#140, ca_zip#141, ca_street_number#143, ca_street_name#144, ca_city#145, ca_zip#146, d_year#114, d_year#125, d_year#127, _c15#151, _c16#152, _c17#153]
@@ -2776,6 +2782,7 @@ Results [19]: [i_product_name#150, i_item_sk#149, s_store_name#116, s_zip#117, c
 (481) NativeProject
 Output [8]: [i_item_sk#149 AS item_sk#157, s_store_name#116 AS store_name#158, s_zip#117 AS store_zip#159, d_year#114 AS syear#160, count(1)#81 AS cnt#161, MakeDecimal(sum(UnscaledValue(ss_wholesale_cost#110))#82,17,2) AS s1#162, MakeDecimal(sum(UnscaledValue(ss_list_price#111))#83,17,2) AS s2#163, MakeDecimal(sum(UnscaledValue(ss_coupon_amt#112))#84,17,2) AS s3#164]
 Input [19]: [i_product_name#150, i_item_sk#149, s_store_name#116, s_zip#117, ca_street_number#138, ca_street_name#139, ca_city#140, ca_zip#141, ca_street_number#143, ca_street_name#144, ca_city#145, ca_zip#146, d_year#114, d_year#125, d_year#127, count(1)#81, sum(UnscaledValue(ss_wholesale_cost#110))#82, sum(UnscaledValue(ss_list_price#111))#83, sum(UnscaledValue(ss_coupon_amt#112))#84]
+JVM expressions [3]: [MakeDecimal(sum(UnscaledValue(ss_wholesale_cost#110))#82,17,2), MakeDecimal(sum(UnscaledValue(ss_list_price#111))#83,17,2), MakeDecimal(sum(UnscaledValue(ss_coupon_amt#112))#84,17,2)]
 
 (482) NativeShuffleExchange
 Input [8]: [item_sk#157, store_name#158, store_zip#159, syear#160, cnt#161, s1#162, s2#163, s3#164]

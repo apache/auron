@@ -737,6 +737,7 @@ Input [4]: [#19#19, #20#20, #21#21, #22#22]
 (74) NativeProject
 Output [2]: [c_customer_sk#22 AS c_customer_sk#22, (cast(ss_quantity#20 as decimal(10,0)) * ss_sales_price#21) AS _c1#23]
 Input [3]: [ss_quantity#20, ss_sales_price#21, c_customer_sk#22]
+JVM expressions [1]: [(cast(ss_quantity#20 as decimal(10,0)) * ss_sales_price#21)]
 
 (75) NativeHashAggregate
 Input [2]: [c_customer_sk#22, _c1#23]
@@ -759,6 +760,7 @@ Input [2]: [c_customer_sk#22, sum((cast(ss_quantity#20 as decimal(10,0)) * ss_sa
 (78) NativeFilter
 Input [2]: [c_customer_sk#22, ssales#28]
 Condition : (isnotnull(ssales#28) AND (cast(ssales#28 as decimal(38,8)) > (0.500000 * Subquery subquery#29, [id=#30])))
+JVM expressions [1]: [(0.500000 * Subquery subquery#29, [id=#30])]
 
 (79) NativeProject
 Output [1]: [c_customer_sk#22]
@@ -865,6 +867,7 @@ Input [4]: [#19#19, #20#20, #21#21, #22#22]
 (104) NativeProject
 Output [2]: [c_customer_sk#22 AS c_customer_sk#22, (cast(ss_quantity#20 as decimal(10,0)) * ss_sales_price#21) AS _c1#34]
 Input [3]: [ss_quantity#20, ss_sales_price#21, c_customer_sk#22]
+JVM expressions [1]: [(cast(ss_quantity#20 as decimal(10,0)) * ss_sales_price#21)]
 
 (105) NativeHashAggregate
 Input [2]: [c_customer_sk#22, _c1#34]
@@ -887,6 +890,7 @@ Input [2]: [c_customer_sk#22, sum((cast(ss_quantity#20 as decimal(10,0)) * ss_sa
 (108) NativeFilter
 Input [2]: [c_customer_sk#22, ssales#28]
 Condition : (isnotnull(ssales#28) AND (cast(ssales#28 as decimal(38,8)) > (0.500000 * ReusedSubquery Subquery subquery#29, [id=#30])))
+JVM expressions [1]: [(0.500000 * ReusedSubquery Subquery subquery#29, [id=#30])]
 
 (109) NativeProject
 Output [1]: [c_customer_sk#22]
@@ -982,6 +986,7 @@ Input [6]: [cs_sold_date_sk#1, cs_quantity#4, cs_list_price#5, c_first_name#32, 
 (130) NativeProject
 Output [3]: [c_last_name#33 AS c_last_name#33, c_first_name#32 AS c_first_name#32, (cast(cs_quantity#4 as decimal(10,0)) * cs_list_price#5) AS _c2#38]
 Input [4]: [cs_quantity#4, cs_list_price#5, c_first_name#32, c_last_name#33]
+JVM expressions [1]: [(cast(cs_quantity#4 as decimal(10,0)) * cs_list_price#5)]
 
 (131) NativeHashAggregate
 Input [3]: [c_last_name#33, c_first_name#32, _c2#38]
@@ -1220,6 +1225,7 @@ Input [4]: [#54#54, #55#55, #56#56, #57#57]
 (187) NativeProject
 Output [2]: [c_customer_sk#57 AS c_customer_sk#57, (cast(ss_quantity#55 as decimal(10,0)) * ss_sales_price#56) AS _c1#58]
 Input [3]: [ss_quantity#55, ss_sales_price#56, c_customer_sk#57]
+JVM expressions [1]: [(cast(ss_quantity#55 as decimal(10,0)) * ss_sales_price#56)]
 
 (188) NativeHashAggregate
 Input [2]: [c_customer_sk#57, _c1#58]
@@ -1242,6 +1248,7 @@ Input [2]: [c_customer_sk#57, sum((cast(ss_quantity#55 as decimal(10,0)) * ss_sa
 (191) NativeFilter
 Input [2]: [c_customer_sk#57, ssales#61]
 Condition : (isnotnull(ssales#61) AND (cast(ssales#61 as decimal(38,8)) > (0.500000 * ReusedSubquery Subquery subquery#29, [id=#30])))
+JVM expressions [1]: [(0.500000 * ReusedSubquery Subquery subquery#29, [id=#30])]
 
 (192) NativeProject
 Output [1]: [c_customer_sk#57]
@@ -1336,6 +1343,7 @@ Input [4]: [#54#54, #55#55, #56#56, #57#57]
 (215) NativeProject
 Output [2]: [c_customer_sk#57 AS c_customer_sk#57, (cast(ss_quantity#55 as decimal(10,0)) * ss_sales_price#56) AS _c1#65]
 Input [3]: [ss_quantity#55, ss_sales_price#56, c_customer_sk#57]
+JVM expressions [1]: [(cast(ss_quantity#55 as decimal(10,0)) * ss_sales_price#56)]
 
 (216) NativeHashAggregate
 Input [2]: [c_customer_sk#57, _c1#65]
@@ -1358,6 +1366,7 @@ Input [2]: [c_customer_sk#57, sum((cast(ss_quantity#55 as decimal(10,0)) * ss_sa
 (219) NativeFilter
 Input [2]: [c_customer_sk#57, ssales#61]
 Condition : (isnotnull(ssales#61) AND (cast(ssales#61 as decimal(38,8)) > (0.500000 * ReusedSubquery Subquery subquery#29, [id=#30])))
+JVM expressions [1]: [(0.500000 * ReusedSubquery Subquery subquery#29, [id=#30])]
 
 (220) NativeProject
 Output [1]: [c_customer_sk#57]
@@ -1437,6 +1446,7 @@ Input [6]: [ws_sold_date_sk#43, ws_quantity#46, ws_list_price#47, c_first_name#6
 (238) NativeProject
 Output [3]: [c_last_name#64 AS c_last_name#64, c_first_name#63 AS c_first_name#63, (cast(ws_quantity#46 as decimal(10,0)) * ws_list_price#47) AS _c2#67]
 Input [4]: [ws_quantity#46, ws_list_price#47, c_first_name#63, c_last_name#64]
+JVM expressions [1]: [(cast(ws_quantity#46 as decimal(10,0)) * ws_list_price#47)]
 
 (239) NativeHashAggregate
 Input [3]: [c_last_name#64, c_first_name#63, _c2#67]
@@ -2506,6 +2516,7 @@ Input [5]: [ss_sold_date_sk#89, ss_quantity#91, ss_sales_price#92, c_customer_sk
 (448) NativeProject
 Output [2]: [c_customer_sk#93 AS c_customer_sk#93, (cast(ss_quantity#91 as decimal(10,0)) * ss_sales_price#92) AS _c1#96]
 Input [3]: [ss_quantity#91, ss_sales_price#92, c_customer_sk#93]
+JVM expressions [1]: [(cast(ss_quantity#91 as decimal(10,0)) * ss_sales_price#92)]
 
 (449) NativeHashAggregate
 Input [2]: [c_customer_sk#93, _c1#96]

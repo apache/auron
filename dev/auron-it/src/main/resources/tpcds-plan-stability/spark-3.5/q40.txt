@@ -390,6 +390,7 @@ Input [7]: [cs_sold_date_sk#1, cs_sales_price#5, cr_refunded_cash#8, w_state#10,
 (65) NativeProject
 Output [4]: [w_state#10 AS w_state#10, i_item_id#12 AS i_item_id#12, CASE WHEN (d_date#15 < 2000-03-11) THEN (cs_sales_price#5 - coalesce(cast(cr_refunded_cash#8 as decimal(12,2)), 0.00)) ELSE 0.00 END AS _c2#16, CASE WHEN (d_date#15 >= 2000-03-11) THEN (cs_sales_price#5 - coalesce(cast(cr_refunded_cash#8 as decimal(12,2)), 0.00)) ELSE 0.00 END AS _c3#17]
 Input [5]: [cs_sales_price#5, cr_refunded_cash#8, w_state#10, i_item_id#12, d_date#15]
+JVM expressions [2]: [(cs_sales_price#5 - coalesce(cast(cr_refunded_cash#8 as decimal(12,2)), 0.00)), (cs_sales_price#5 - coalesce(cast(cr_refunded_cash#8 as decimal(12,2)), 0.00))]
 
 (66) NativeHashAggregate
 Input [4]: [w_state#10, i_item_id#12, _c2#16, _c3#17]

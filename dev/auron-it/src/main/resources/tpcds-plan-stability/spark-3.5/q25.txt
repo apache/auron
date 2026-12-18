@@ -640,6 +640,7 @@ Input [9]: [ss_item_sk#2, ss_net_profit#6, sr_net_loss#11, cs_net_profit#15, s_s
 (109) NativeProject
 Output [7]: [i_item_id#27 AS i_item_id#27, i_item_desc#28 AS i_item_desc#28, s_store_id#24 AS s_store_id#24, s_store_name#25 AS s_store_name#25, UnscaledValue(ss_net_profit#6) AS _c4#29, UnscaledValue(sr_net_loss#11) AS _c5#30, UnscaledValue(cs_net_profit#15) AS _c6#31]
 Input [7]: [ss_net_profit#6, sr_net_loss#11, cs_net_profit#15, s_store_id#24, s_store_name#25, i_item_id#27, i_item_desc#28]
+JVM expressions [3]: [UnscaledValue(ss_net_profit#6), UnscaledValue(sr_net_loss#11), UnscaledValue(cs_net_profit#15)]
 
 (110) NativeHashAggregate
 Input [7]: [i_item_id#27, i_item_desc#28, s_store_id#24, s_store_name#25, _c4#29, _c5#30, _c6#31]
@@ -673,6 +674,7 @@ Results [7]: [i_item_id#27, i_item_desc#28, s_store_id#24, s_store_name#25, sum(
 (116) NativeProject
 Output [7]: [i_item_id#27, i_item_desc#28, s_store_id#24, s_store_name#25, MakeDecimal(sum(UnscaledValue(ss_net_profit#6))#36,17,2) AS store_sales_profit#39, MakeDecimal(sum(UnscaledValue(sr_net_loss#11))#37,17,2) AS store_returns_loss#40, MakeDecimal(sum(UnscaledValue(cs_net_profit#15))#38,17,2) AS catalog_sales_profit#41]
 Input [7]: [i_item_id#27, i_item_desc#28, s_store_id#24, s_store_name#25, sum(UnscaledValue(ss_net_profit#6))#36, sum(UnscaledValue(sr_net_loss#11))#37, sum(UnscaledValue(cs_net_profit#15))#38]
+JVM expressions [3]: [MakeDecimal(sum(UnscaledValue(ss_net_profit#6))#36,17,2), MakeDecimal(sum(UnscaledValue(sr_net_loss#11))#37,17,2), MakeDecimal(sum(UnscaledValue(cs_net_profit#15))#38,17,2)]
 
 (117) Scan parquet
 Output [6]: [ss_sold_date_sk#1, ss_item_sk#2, ss_customer_sk#3, ss_store_sk#4, ss_ticket_number#5, ss_net_profit#6]

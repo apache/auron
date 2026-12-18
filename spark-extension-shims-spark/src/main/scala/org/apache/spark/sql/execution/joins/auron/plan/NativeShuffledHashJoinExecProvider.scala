@@ -91,6 +91,10 @@ case object NativeShuffledHashJoinExecProvider {
 
       override def nodeName: String =
         "NativeShuffledHashJoin" + (if (skewJoin) "(skew=true)" else "")
+
+      // ShuffledJoin overrides this method without calling NativeSupports.
+      override def verboseStringWithOperatorId(): String =
+        withJvmExpressions(super.verboseStringWithOperatorId())
     }
     NativeShuffledHashJoinExec(
       left,
@@ -174,6 +178,10 @@ case object NativeShuffledHashJoinExecProvider {
         copy(left = newChildren(0), right = newChildren(1))
 
       override def nodeName: String = "NativeShuffledHashJoin"
+
+      // ShuffledJoin overrides this method without calling NativeSupports.
+      override def verboseStringWithOperatorId(): String =
+        withJvmExpressions(super.verboseStringWithOperatorId())
     }
     NativeShuffledHashJoinExec(
       left,

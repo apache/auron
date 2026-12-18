@@ -340,6 +340,7 @@ Input [8]: [ss_customer_sk#2, ss_hdemo_sk#3, ss_addr_sk#4, ss_ticket_number#6, s
 (52) NativeProject
 Output [6]: [ss_ticket_number#6 AS ss_ticket_number#6, ss_customer_sk#2 AS ss_customer_sk#2, ss_addr_sk#4 AS ss_addr_sk#4, s_city#14 AS s_city#14, UnscaledValue(ss_coupon_amt#7) AS _c4#18, UnscaledValue(ss_net_profit#8) AS _c5#19]
 Input [6]: [ss_customer_sk#2, ss_addr_sk#4, ss_ticket_number#6, ss_coupon_amt#7, ss_net_profit#8, s_city#14]
+JVM expressions [2]: [UnscaledValue(ss_coupon_amt#7), UnscaledValue(ss_net_profit#8)]
 
 (53) NativeHashAggregate
 Input [6]: [ss_ticket_number#6, ss_customer_sk#2, ss_addr_sk#4, s_city#14, _c4#18, _c5#19]
@@ -373,6 +374,7 @@ Results [6]: [ss_ticket_number#6, ss_customer_sk#2, ss_addr_sk#4, s_city#14, sum
 (59) NativeProject
 Output [5]: [ss_ticket_number#6, ss_customer_sk#2, s_city#14, MakeDecimal(sum(UnscaledValue(ss_coupon_amt#7))#23,17,2) AS amt#25, MakeDecimal(sum(UnscaledValue(ss_net_profit#8))#24,17,2) AS profit#26]
 Input [6]: [ss_ticket_number#6, ss_customer_sk#2, ss_addr_sk#4, s_city#14, sum(UnscaledValue(ss_coupon_amt#7))#23, sum(UnscaledValue(ss_net_profit#8))#24]
+JVM expressions [2]: [MakeDecimal(sum(UnscaledValue(ss_coupon_amt#7))#23,17,2), MakeDecimal(sum(UnscaledValue(ss_net_profit#8))#24,17,2)]
 
 (60) NativeShuffleExchange
 Input [5]: [ss_ticket_number#6, ss_customer_sk#2, s_city#14, amt#25, profit#26]

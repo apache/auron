@@ -759,6 +759,7 @@ Input [7]: [ss_promo_sk#4, ss_ext_sales_price#6, ss_net_profit#7, sr_return_amt#
 (82) NativeProject
 Output [4]: [s_store_id#15 AS s_store_id#15, UnscaledValue(ss_ext_sales_price#6) AS _c1#20, coalesce(cast(sr_return_amt#10 as decimal(12,2)), 0.00) AS _c2#21, (ss_net_profit#7 - coalesce(cast(sr_net_loss#11 as decimal(12,2)), 0.00)) AS _c3#22]
 Input [5]: [ss_ext_sales_price#6, ss_net_profit#7, sr_return_amt#10, sr_net_loss#11, s_store_id#15]
+JVM expressions [2]: [UnscaledValue(ss_ext_sales_price#6), (ss_net_profit#7 - coalesce(cast(sr_net_loss#11 as decimal(12,2)), 0.00))]
 
 (83) NativeHashAggregate
 Input [4]: [s_store_id#15, _c1#20, _c2#21, _c3#22]
@@ -792,6 +793,7 @@ Results [4]: [s_store_id#15, sum(UnscaledValue(ss_ext_sales_price#6))#30, sum(co
 (89) NativeProject
 Output [5]: [MakeDecimal(sum(UnscaledValue(ss_ext_sales_price#6))#30,17,2) AS sales#33, sum(coalesce(cast(sr_return_amt#10 as decimal(12,2)), 0.00))#31 AS returns#34, sum((ss_net_profit#7 - coalesce(cast(sr_net_loss#11 as decimal(12,2)), 0.00)))#32 AS profit#35, store channel AS channel#36, concat(store, s_store_id#15) AS id#37]
 Input [4]: [s_store_id#15, sum(UnscaledValue(ss_ext_sales_price#6))#30, sum(coalesce(cast(sr_return_amt#10 as decimal(12,2)), 0.00))#31, sum((ss_net_profit#7 - coalesce(cast(sr_net_loss#11 as decimal(12,2)), 0.00)))#32]
+JVM expressions [1]: [MakeDecimal(sum(UnscaledValue(ss_ext_sales_price#6))#30,17,2)]
 
 (309) Scan parquet
 Output [7]: [cs_sold_date_sk#38, cs_catalog_page_sk#39, cs_item_sk#40, cs_promo_sk#41, cs_order_number#42, cs_ext_sales_price#43, cs_net_profit#44]
@@ -1090,6 +1092,7 @@ Input [7]: [cs_promo_sk#41, cs_ext_sales_price#43, cs_net_profit#44, cr_return_a
 (162) NativeProject
 Output [4]: [cp_catalog_page_id#50 AS cp_catalog_page_id#50, UnscaledValue(cs_ext_sales_price#43) AS _c1#53, coalesce(cast(cr_return_amount#47 as decimal(12,2)), 0.00) AS _c2#54, (cs_net_profit#44 - coalesce(cast(cr_net_loss#48 as decimal(12,2)), 0.00)) AS _c3#55]
 Input [5]: [cs_ext_sales_price#43, cs_net_profit#44, cr_return_amount#47, cr_net_loss#48, cp_catalog_page_id#50]
+JVM expressions [2]: [UnscaledValue(cs_ext_sales_price#43), (cs_net_profit#44 - coalesce(cast(cr_net_loss#48 as decimal(12,2)), 0.00))]
 
 (163) NativeHashAggregate
 Input [4]: [cp_catalog_page_id#50, _c1#53, _c2#54, _c3#55]
@@ -1123,6 +1126,7 @@ Results [4]: [cp_catalog_page_id#50, sum(UnscaledValue(cs_ext_sales_price#43))#6
 (169) NativeProject
 Output [5]: [MakeDecimal(sum(UnscaledValue(cs_ext_sales_price#43))#61,17,2) AS sales#64, sum(coalesce(cast(cr_return_amount#47 as decimal(12,2)), 0.00))#62 AS returns#65, sum((cs_net_profit#44 - coalesce(cast(cr_net_loss#48 as decimal(12,2)), 0.00)))#63 AS profit#66, catalog channel AS channel#67, concat(catalog_page, cp_catalog_page_id#50) AS id#68]
 Input [4]: [cp_catalog_page_id#50, sum(UnscaledValue(cs_ext_sales_price#43))#61, sum(coalesce(cast(cr_return_amount#47 as decimal(12,2)), 0.00))#62, sum((cs_net_profit#44 - coalesce(cast(cr_net_loss#48 as decimal(12,2)), 0.00)))#63]
+JVM expressions [1]: [MakeDecimal(sum(UnscaledValue(cs_ext_sales_price#43))#61,17,2)]
 
 (357) Scan parquet
 Output [7]: [ws_sold_date_sk#69, ws_item_sk#70, ws_web_site_sk#71, ws_promo_sk#72, ws_order_number#73, ws_ext_sales_price#74, ws_net_profit#75]
@@ -1421,6 +1425,7 @@ Input [7]: [ws_promo_sk#72, ws_ext_sales_price#74, ws_net_profit#75, wr_return_a
 (242) NativeProject
 Output [4]: [web_site_id#82 AS web_site_id#82, UnscaledValue(ws_ext_sales_price#74) AS _c1#85, coalesce(cast(wr_return_amt#78 as decimal(12,2)), 0.00) AS _c2#86, (ws_net_profit#75 - coalesce(cast(wr_net_loss#79 as decimal(12,2)), 0.00)) AS _c3#87]
 Input [5]: [ws_ext_sales_price#74, ws_net_profit#75, wr_return_amt#78, wr_net_loss#79, web_site_id#82]
+JVM expressions [2]: [UnscaledValue(ws_ext_sales_price#74), (ws_net_profit#75 - coalesce(cast(wr_net_loss#79 as decimal(12,2)), 0.00))]
 
 (243) NativeHashAggregate
 Input [4]: [web_site_id#82, _c1#85, _c2#86, _c3#87]
@@ -1454,6 +1459,7 @@ Results [4]: [web_site_id#82, sum(UnscaledValue(ws_ext_sales_price#74))#93, sum(
 (249) NativeProject
 Output [5]: [MakeDecimal(sum(UnscaledValue(ws_ext_sales_price#74))#93,17,2) AS sales#96, sum(coalesce(cast(wr_return_amt#78 as decimal(12,2)), 0.00))#94 AS returns#97, sum((ws_net_profit#75 - coalesce(cast(wr_net_loss#79 as decimal(12,2)), 0.00)))#95 AS profit#98, web channel AS channel#99, concat(web_site, web_site_id#82) AS id#100]
 Input [4]: [web_site_id#82, sum(UnscaledValue(ws_ext_sales_price#74))#93, sum(coalesce(cast(wr_return_amt#78 as decimal(12,2)), 0.00))#94, sum((ws_net_profit#75 - coalesce(cast(wr_net_loss#79 as decimal(12,2)), 0.00)))#95]
+JVM expressions [1]: [MakeDecimal(sum(UnscaledValue(ws_ext_sales_price#74))#93,17,2)]
 
 (250) NativeUnion
 Arguments: [sales#33, returns#34, profit#35, channel#36, id#37]

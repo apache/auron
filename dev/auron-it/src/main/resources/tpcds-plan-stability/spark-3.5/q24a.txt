@@ -493,6 +493,7 @@ Input [15]: [ss_net_paid#5, s_store_name#9, s_state#11, s_zip#12, i_current_pric
 (80) NativeProject
 Output [11]: [c_last_name#21 AS c_last_name#21, c_first_name#20 AS c_first_name#20, s_store_name#9 AS s_store_name#9, ca_state#23 AS ca_state#23, s_state#11 AS s_state#11, i_color#16 AS i_color#16, i_current_price#14 AS i_current_price#14, i_manager_id#18 AS i_manager_id#18, i_units#17 AS i_units#17, i_size#15 AS i_size#15, UnscaledValue(ss_net_paid#5) AS _c10#26]
 Input [11]: [ss_net_paid#5, s_store_name#9, s_state#11, i_current_price#14, i_size#15, i_color#16, i_units#17, i_manager_id#18, c_first_name#20, c_last_name#21, ca_state#23]
+JVM expressions [1]: [UnscaledValue(ss_net_paid#5)]
 
 (81) NativeHashAggregate
 Input [11]: [c_last_name#21, c_first_name#20, s_store_name#9, ca_state#23, s_state#11, i_color#16, i_current_price#14, i_manager_id#18, i_units#17, i_size#15, _c10#26]
@@ -526,6 +527,7 @@ Results [11]: [c_last_name#21, c_first_name#20, s_store_name#9, ca_state#23, s_s
 (87) NativeProject
 Output [4]: [c_last_name#21, c_first_name#20, s_store_name#9, MakeDecimal(sum(UnscaledValue(ss_net_paid#5))#29,17,2) AS netpaid#30]
 Input [11]: [c_last_name#21, c_first_name#20, s_store_name#9, ca_state#23, s_state#11, i_color#16, i_current_price#14, i_manager_id#18, i_units#17, i_size#15, sum(UnscaledValue(ss_net_paid#5))#29]
+JVM expressions [1]: [MakeDecimal(sum(UnscaledValue(ss_net_paid#5))#29,17,2)]
 
 (88) NativeHashAggregate
 Input [4]: [c_last_name#21, c_first_name#20, s_store_name#9, netpaid#30]
@@ -1118,6 +1120,7 @@ Input [15]: [ss_net_paid#43, s_store_name#44, s_state#45, s_zip#46, i_current_pr
 (196) NativeProject
 Output [11]: [c_last_name#55 AS c_last_name#55, c_first_name#54 AS c_first_name#54, s_store_name#44 AS s_store_name#44, ca_state#57 AS ca_state#57, s_state#45 AS s_state#45, i_color#50 AS i_color#50, i_current_price#48 AS i_current_price#48, i_manager_id#52 AS i_manager_id#52, i_units#51 AS i_units#51, i_size#49 AS i_size#49, UnscaledValue(ss_net_paid#43) AS _c10#60]
 Input [11]: [ss_net_paid#43, s_store_name#44, s_state#45, i_current_price#48, i_size#49, i_color#50, i_units#51, i_manager_id#52, c_first_name#54, c_last_name#55, ca_state#57]
+JVM expressions [1]: [UnscaledValue(ss_net_paid#43)]
 
 (197) NativeHashAggregate
 Input [11]: [c_last_name#55, c_first_name#54, s_store_name#44, ca_state#57, s_state#45, i_color#50, i_current_price#48, i_manager_id#52, i_units#51, i_size#49, _c10#60]
@@ -1151,6 +1154,7 @@ Results [11]: [c_last_name#55, c_first_name#54, s_store_name#44, ca_state#57, s_
 (203) NativeProject
 Output [1]: [MakeDecimal(sum(UnscaledValue(ss_net_paid#43))#29,17,2) AS netpaid#62]
 Input [11]: [c_last_name#55, c_first_name#54, s_store_name#44, ca_state#57, s_state#45, i_color#50, i_current_price#48, i_manager_id#52, i_units#51, i_size#49, sum(UnscaledValue(ss_net_paid#43))#29]
+JVM expressions [1]: [MakeDecimal(sum(UnscaledValue(ss_net_paid#43))#29,17,2)]
 
 (204) NativeHashAggregate
 Input [1]: [netpaid#62]
@@ -1177,6 +1181,7 @@ Results [1]: [avg(netpaid#62)#65]
 (208) NativeProject
 Output [1]: [(0.05 * avg(netpaid#62)#65) AS (0.05 * avg(netpaid))#66]
 Input [1]: [avg(netpaid#62)#65]
+JVM expressions [1]: [(0.05 * avg(netpaid#62)#65)]
 
 (209) Scan parquet
 Output [5]: [ss_item_sk#41, ss_customer_sk#42, ss_store_sk#67, ss_ticket_number#68, ss_net_paid#43]

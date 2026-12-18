@@ -1374,6 +1374,7 @@ Input [7]: [ss_sold_date_sk#1, ss_quantity#3, ss_list_price#4, i_brand_id#36, i_
 (185) NativeProject
 Output [4]: [i_brand_id#36 AS i_brand_id#36, i_class_id#37 AS i_class_id#37, i_category_id#38 AS i_category_id#38, (cast(ss_quantity#3 as decimal(10,0)) * ss_list_price#4) AS _c3#43]
 Input [5]: [ss_quantity#3, ss_list_price#4, i_brand_id#36, i_class_id#37, i_category_id#38]
+JVM expressions [1]: [(cast(ss_quantity#3 as decimal(10,0)) * ss_list_price#4)]
 
 (186) NativeHashAggregate
 Input [4]: [i_brand_id#36, i_class_id#37, i_category_id#38, _c3#43]
@@ -1489,6 +1490,7 @@ Input [7]: [#56#56, #57#57, #58#58, #59#59, #60#60, #61#61, d_date_sk#62]
 (212) NativeProject
 Output [4]: [i_brand_id#59 AS i_brand_id#59, i_class_id#60 AS i_class_id#60, i_category_id#61 AS i_category_id#61, (cast(ss_quantity#57 as decimal(10,0)) * ss_list_price#58) AS _c3#66]
 Input [5]: [ss_quantity#57, ss_list_price#58, i_brand_id#59, i_class_id#60, i_category_id#61]
+JVM expressions [1]: [(cast(ss_quantity#57 as decimal(10,0)) * ss_list_price#58)]
 
 (213) NativeHashAggregate
 Input [4]: [i_brand_id#59, i_class_id#60, i_category_id#61, _c3#66]
@@ -3618,6 +3620,7 @@ Arguments: [#120, #121]
 (650) NativeProject
 Output [1]: [(cast(quantity#120 as decimal(10,0)) * list_price#121) AS _c0#134]
 Input [2]: [#120#120, #121#121]
+JVM expressions [1]: [(cast(quantity#120 as decimal(10,0)) * list_price#121)]
 
 (651) NativeHashAggregate
 Input [1]: [_c0#134]

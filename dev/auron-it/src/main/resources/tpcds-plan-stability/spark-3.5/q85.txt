@@ -654,6 +654,7 @@ Input [6]: [ws_quantity#5, wr_reason_sk#12, wr_fee#14, wr_refunded_cash#15, #28#
 (111) NativeProject
 Output [4]: [r_reason_desc#29 AS r_reason_desc#29, ws_quantity#5 AS _c1#30, UnscaledValue(wr_refunded_cash#15) AS _c2#31, UnscaledValue(wr_fee#14) AS _c3#32]
 Input [4]: [ws_quantity#5, wr_fee#14, wr_refunded_cash#15, r_reason_desc#29]
+JVM expressions [2]: [UnscaledValue(wr_refunded_cash#15), UnscaledValue(wr_fee#14)]
 
 (112) NativeHashAggregate
 Input [4]: [r_reason_desc#29, _c1#30, _c2#31, _c3#32]

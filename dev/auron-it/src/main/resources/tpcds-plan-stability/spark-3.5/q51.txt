@@ -223,6 +223,7 @@ Input [5]: [#1#1, #2#2, #3#3, d_date_sk#4, d_date#5]
 (20) NativeProject
 Output [3]: [ws_item_sk#2 AS ws_item_sk#2, d_date#5 AS d_date#5, UnscaledValue(ws_sales_price#3) AS _c2#7]
 Input [3]: [ws_item_sk#2, ws_sales_price#3, d_date#5]
+JVM expressions [1]: [UnscaledValue(ws_sales_price#3)]
 
 (21) NativeHashAggregate
 Input [3]: [ws_item_sk#2, d_date#5, _c2#7]
@@ -256,6 +257,7 @@ Results [3]: [ws_item_sk#2, d_date#5, sum(UnscaledValue(ws_sales_price#3))#10]
 (27) NativeProject
 Output [4]: [ws_item_sk#2 AS item_sk#11, d_date#5, MakeDecimal(sum(UnscaledValue(ws_sales_price#3))#10,17,2) AS _w0#12, ws_item_sk#2]
 Input [3]: [ws_item_sk#2, d_date#5, sum(UnscaledValue(ws_sales_price#3))#10]
+JVM expressions [1]: [MakeDecimal(sum(UnscaledValue(ws_sales_price#3))#10,17,2)]
 
 (28) NativeShuffleExchange
 Input [4]: [item_sk#11, d_date#5, _w0#12, ws_item_sk#2]
@@ -375,6 +377,7 @@ Input [5]: [#14#14, #15#15, #16#16, #17#17, #18#18]
 (57) NativeProject
 Output [3]: [ss_item_sk#15 AS ss_item_sk#15, d_date#18 AS d_date#18, UnscaledValue(ss_sales_price#16) AS _c2#19]
 Input [3]: [ss_item_sk#15, ss_sales_price#16, d_date#18]
+JVM expressions [1]: [UnscaledValue(ss_sales_price#16)]
 
 (58) NativeHashAggregate
 Input [3]: [ss_item_sk#15, d_date#18, _c2#19]
@@ -408,6 +411,7 @@ Results [3]: [ss_item_sk#15, d_date#18, sum(UnscaledValue(ss_sales_price#16))#21
 (64) NativeProject
 Output [4]: [ss_item_sk#15 AS item_sk#22, d_date#18, MakeDecimal(sum(UnscaledValue(ss_sales_price#16))#21,17,2) AS _w0#23, ss_item_sk#15]
 Input [3]: [ss_item_sk#15, d_date#18, sum(UnscaledValue(ss_sales_price#16))#21]
+JVM expressions [1]: [MakeDecimal(sum(UnscaledValue(ss_sales_price#16))#21,17,2)]
 
 (65) NativeShuffleExchange
 Input [4]: [item_sk#22, d_date#18, _w0#23, ss_item_sk#15]

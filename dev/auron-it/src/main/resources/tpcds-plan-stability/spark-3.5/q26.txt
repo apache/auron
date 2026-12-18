@@ -402,6 +402,7 @@ Input [7]: [cs_promo_sk#4, cs_quantity#5, cs_list_price#6, cs_sales_price#7, cs_
 (67) NativeProject
 Output [5]: [i_item_id#16 AS i_item_id#16, cs_quantity#5 AS _c1#20, UnscaledValue(cs_list_price#6) AS _c2#21, UnscaledValue(cs_coupon_amt#8) AS _c3#22, UnscaledValue(cs_sales_price#7) AS _c4#23]
 Input [5]: [cs_quantity#5, cs_list_price#6, cs_sales_price#7, cs_coupon_amt#8, i_item_id#16]
+JVM expressions [3]: [UnscaledValue(cs_list_price#6), UnscaledValue(cs_coupon_amt#8), UnscaledValue(cs_sales_price#7)]
 
 (68) NativeHashAggregate
 Input [5]: [i_item_id#16, _c1#20, _c2#21, _c3#22, _c4#23]

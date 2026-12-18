@@ -587,6 +587,7 @@ Input [4]: [ss_item_sk#2, ss_ext_sales_price#4, #10#10, #11#11]
 (66) NativeProject
 Output [2]: [i_item_id#11 AS i_item_id#11, UnscaledValue(ss_ext_sales_price#4) AS _c1#14]
 Input [2]: [ss_ext_sales_price#4, i_item_id#11]
+JVM expressions [1]: [UnscaledValue(ss_ext_sales_price#4)]
 
 (67) NativeHashAggregate
 Input [2]: [i_item_id#11, _c1#14]
@@ -620,6 +621,7 @@ Results [2]: [i_item_id#11, sum(UnscaledValue(ss_ext_sales_price#4))#17]
 (73) NativeProject
 Output [2]: [i_item_id#11, MakeDecimal(sum(UnscaledValue(ss_ext_sales_price#4))#17,17,2) AS total_sales#18]
 Input [2]: [i_item_id#11, sum(UnscaledValue(ss_ext_sales_price#4))#17]
+JVM expressions [1]: [MakeDecimal(sum(UnscaledValue(ss_ext_sales_price#4))#17,17,2)]
 
 (223) Scan parquet
 Output [4]: [cs_sold_date_sk#19, cs_bill_addr_sk#20, cs_item_sk#21, cs_ext_sales_price#22]
@@ -792,6 +794,7 @@ Input [4]: [cs_item_sk#21, cs_ext_sales_price#22, #25#25, #26#26]
 (116) NativeProject
 Output [2]: [i_item_id#26 AS i_item_id#26, UnscaledValue(cs_ext_sales_price#22) AS _c1#27]
 Input [2]: [cs_ext_sales_price#22, i_item_id#26]
+JVM expressions [1]: [UnscaledValue(cs_ext_sales_price#22)]
 
 (117) NativeHashAggregate
 Input [2]: [i_item_id#26, _c1#27]
@@ -825,6 +828,7 @@ Results [2]: [i_item_id#26, sum(UnscaledValue(cs_ext_sales_price#22))#29]
 (123) NativeProject
 Output [2]: [i_item_id#26, MakeDecimal(sum(UnscaledValue(cs_ext_sales_price#22))#29,17,2) AS total_sales#30]
 Input [2]: [i_item_id#26, sum(UnscaledValue(cs_ext_sales_price#22))#29]
+JVM expressions [1]: [MakeDecimal(sum(UnscaledValue(cs_ext_sales_price#22))#29,17,2)]
 
 (262) Scan parquet
 Output [4]: [ws_sold_date_sk#31, ws_item_sk#32, ws_bill_addr_sk#33, ws_ext_sales_price#34]
@@ -997,6 +1001,7 @@ Input [4]: [ws_item_sk#32, ws_ext_sales_price#34, #37#37, #38#38]
 (166) NativeProject
 Output [2]: [i_item_id#38 AS i_item_id#38, UnscaledValue(ws_ext_sales_price#34) AS _c1#39]
 Input [2]: [ws_ext_sales_price#34, i_item_id#38]
+JVM expressions [1]: [UnscaledValue(ws_ext_sales_price#34)]
 
 (167) NativeHashAggregate
 Input [2]: [i_item_id#38, _c1#39]
@@ -1030,6 +1035,7 @@ Results [2]: [i_item_id#38, sum(UnscaledValue(ws_ext_sales_price#34))#41]
 (173) NativeProject
 Output [2]: [i_item_id#38, MakeDecimal(sum(UnscaledValue(ws_ext_sales_price#34))#41,17,2) AS total_sales#42]
 Input [2]: [i_item_id#38, sum(UnscaledValue(ws_ext_sales_price#34))#41]
+JVM expressions [1]: [MakeDecimal(sum(UnscaledValue(ws_ext_sales_price#34))#41,17,2)]
 
 (174) NativeUnion
 Arguments: [i_item_id#11, total_sales#18]
