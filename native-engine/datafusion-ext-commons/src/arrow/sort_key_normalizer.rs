@@ -326,7 +326,11 @@ mod tests {
             Arc::new(Float32Array::from(vec![Some(0.0f32), Some(f32::NAN), None]));
         assert!(Arc::ptr_eq(&normalize_sort_array(&clean_f32)?, &clean_f32));
 
-        let columns = vec![Arc::clone(&ints), Arc::clone(&clean_f64), Arc::clone(&clean_f32)];
+        let columns = vec![
+            Arc::clone(&ints),
+            Arc::clone(&clean_f64),
+            Arc::clone(&clean_f32),
+        ];
         let normalized = normalize_sort_columns(&columns)?;
         assert!(matches!(normalized, Cow::Borrowed(_)));
         for (original, normalized) in columns.iter().zip(normalized.iter()) {

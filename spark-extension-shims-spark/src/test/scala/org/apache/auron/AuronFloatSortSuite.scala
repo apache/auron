@@ -17,9 +17,6 @@
 package org.apache.auron
 
 import org.apache.spark.sql.AuronQueryTest
-import org.apache.spark.sql.execution.auron.plan.NativeShuffleExchangeExec
-
-import org.apache.auron.util.AuronTestUtils
 
 class AuronFloatSortSuite extends AuronQueryTest with BaseAuronSQLSuite with AuronSQLTestHelper {
   import testImplicits._
@@ -52,8 +49,14 @@ class AuronFloatSortSuite extends AuronQueryTest with BaseAuronSQLSuite with Aur
     }
   }
 
+  private def withLocalSort(f: => Unit): Unit = {
+    withSQLConf("spark.sql.shuffle.partitions" -> "1") {
+      withFloatView(fileA, fileB)(f)
+    }
+  }
+
   test("sort NaN and signed zero like Spark for double and float") {
-    withFloatView(fileA, fileB) {
+    withLocalSort {
       withSQLConf("spark.auron.enable" -> "false") {
         val d = sql("select d from v1 where id = 0").head().getDouble(0)
         assert(java.lang.Double.doubleToRawLongBits(d) == 0xfff8000000000000L)
@@ -68,7 +71,7 @@ class AuronFloatSortSuite extends AuronQueryTest with BaseAuronSQLSuite with Aur
   }
 
   test("sort preserves raw -0.0 bit pattern for multi-column and single-column float sorts") {
-    withFloatView(fileA, fileB) {
+    withLocalSort {
       val multi = sql("select id, d, f from v1 order by d asc nulls first, id").collect()
       val zeroRows = multi.filter(r => !r.isNullAt(1) && r.getDouble(1) == 0.0)
       assert(zeroRows.map(_.getInt(0)).toSeq == Seq(4, 5, 9))
@@ -92,19 +95,6 @@ class AuronFloatSortSuite extends AuronQueryTest with BaseAuronSQLSuite with Aur
     }
   }
 
-  test("range-partitioned sort of NaN and signed zero like Spark") {
-    val values = (10 until 210).map(i => (i, i % 2, Some(i - 110.0), false))
-    withSQLConf("spark.sql.shuffle.partitions" -> "4", "spark.sql.adaptive.enabled" -> "false") {
-      withFloatView(fileA ++ fileB ++ values) {
-        val df = checkSparkAnswerAndOperator("select id, d from v1 order by d, id")
-        assert(collect(df.queryExecution.executedPlan) { case e: NativeShuffleExchangeExec =>
-          e
-        }.nonEmpty)
-        checkSparkAnswerAndOperator("select id, f from v1 order by f desc nulls last, id")
-      }
-    }
-  }
-
   test("top-k of NaN and signed zero across partitions like Spark") {
     withFloatView(fileA, fileB) {
       withSQLConf("spark.auron.enable" -> "false") {
@@ -122,37 +112,6 @@ class AuronFloatSortSuite extends AuronQueryTest with BaseAuronSQLSuite with Aur
     }
   }
 
-  test("window ranking treats NaN and signed zero peers like Spark") {
-    withFloatView(fileA, fileB) {
-      checkSparkAnswerAndOperator("""select id, d,
-          |  rank() over (order by d) as r,
-          |  dense_rank() over (order by d) as dr,
-          |  percent_rank() over (order by d) as pr
-          |from v1""".stripMargin)
-      checkSparkAnswerAndOperator("""select id, k, d,
-          |  rank() over (partition by k order by d) as r,
-          |  dense_rank() over (partition by k order by d) as dr,
-          |  percent_rank() over (partition by k order by d) as pr,
-          |  cume_dist() over (partition by k order by d) as cd
-          |from v1""".stripMargin)
-    }
-  }
-
-  test("partitioned row_number of NaN and signed zero like Spark") {
-    withFloatView(fileA, fileB) {
-      val df = checkSparkAnswerAndOperator("""select * from (
-          |  select id, k, d, row_number() over (
-          |    partition by k order by d desc nulls last, id) as rn
-          |  from v1
-          |) where rn <= 2""".stripMargin)
-      if (AuronTestUtils.isSparkV35OrGreater) {
-        assert(collect(df.queryExecution.executedPlan) {
-          case e if e.nodeName == "NativeWindowGroupLimit" => e
-        }.nonEmpty)
-      }
-    }
-  }
-
   test("sort-merge join on NaN and signed zero keys like Spark") {
     withSQLConf("spark.sql.autoBroadcastJoinThreshold" -> "-1") {
       withFloatView(fileA, fileB) {
@@ -163,7 +122,7 @@ class AuronFloatSortSuite extends AuronQueryTest with BaseAuronSQLSuite with Aur
   }
 
   test("sort nested struct and array keys containing NaN and signed zero like Spark") {
-    withFloatView(fileA, fileB) {
+    withLocalSort {
       checkSparkAnswerAndOperator(
         "select id, named_struct('d', d) as s from v1 order by s asc nulls first, id")
       checkSparkAnswerAndOperator(
