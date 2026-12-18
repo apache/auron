@@ -50,9 +50,7 @@ class AuronSparkTestSettings extends SparkTestSettings {
     // These tests fail due to Auron native execution differences
     .exclude("SPARK-28067: Aggregate sum should not return wrong results for decimal overflow")
     .exclude("SPARK-35955: Aggregate avg should not return wrong results for decimal overflow")
-    .exclude("NaN is greater than all other non-NaN numeric values")
     .exclude("SPARK-20897: cached self-join should not fail")
-    .exclude("SPARK-32764: -0.0 and 0.0 should be equal")
 
   // Will be implemented in the future.
   override def getSQLQueryTestSettings = new SQLQueryTestSettings {

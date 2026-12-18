@@ -21,3 +21,4 @@ pub mod eq_comparator;
 pub mod ffi;
 pub mod scan_util;
 pub mod selection;
+pub mod sort_key_normalizer;
