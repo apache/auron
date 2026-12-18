@@ -1629,11 +1629,13 @@ class AuronIcebergIntegrationSuite
           .option("start-snapshot-id", startSnapshotId)
           .option("end-snapshot-id", endSnapshotId)
           .table(s"$tableName.changes")
-          .select("id", "_change_type", "_change_ordinal", "_spec_id", "_file")
+          .select("id", "_spec_id", "_file")
           .createOrReplaceTempView(viewName)
 
+        var fileOfId1 = ""
         var fileOfId2 = ""
         withSQLConf("spark.auron.enabled" -> "false") {
+          fileOfId1 = sql(s"select _file from $viewName where id = 1").head().getString(0)
           fileOfId2 = sql(s"select _file from $viewName where id = 2").head().getString(0)
         }
 
@@ -1655,6 +1657,7 @@ class AuronIcebergIntegrationSuite
 
         checkPruned("c._spec_id = 1", 3)
         checkPruned(s"c._file = '$fileOfId2'", 2)
+        checkPruned(s"c._file = '$fileOfId1'", 1)
       }
     }
   }
