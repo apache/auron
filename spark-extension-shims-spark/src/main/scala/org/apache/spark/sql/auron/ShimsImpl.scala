@@ -661,6 +661,21 @@ class ShimsImpl extends Shims with Logging {
       .build()
   }
 
+  // Day-time intervals appeared in Spark 3.2. Spark 4.1 renamed the addition expression.
+  @sparkver("3.2 / 3.3 / 3.4 / 3.5 / 4.0")
+  override def isTimestampDayTimeInterval: Expression => Boolean = {
+    case add: org.apache.spark.sql.catalyst.expressions.TimeAdd =>
+      add.right.dataType.isInstanceOf[org.apache.spark.sql.types.DayTimeIntervalType]
+    case _ => false
+  }
+
+  @sparkver("4.1 / 4.2")
+  override def isTimestampDayTimeInterval: Expression => Boolean = {
+    case add: org.apache.spark.sql.catalyst.expressions.TimestampAddInterval =>
+      add.right.dataType.isInstanceOf[org.apache.spark.sql.types.DayTimeIntervalType]
+    case _ => false
+  }
+
   override def convertMoreExprWithFallback(
       e: Expression,
       isPruningExpr: Boolean,
