@@ -35,7 +35,6 @@ use datafusion_ext_commons::{arrow::ffi::export_ffi_array, downcast_any, uda::Us
 use projection::{BatchProjection, JsonProjection, ProjectedJson};
 use sonic_rs::{JsonContainerTrait, JsonValueTrait};
 
-/// implement hive/spark's UDFGetJson
 /// get_json_object(str, path) == get_parsed_json_object(parse_json(str), path)
 pub fn spark_get_json_object(args: &[ColumnarValue]) -> Result<ColumnarValue> {
     let json_string_array = args[0].clone().into_array(1)?;
@@ -44,7 +43,7 @@ pub fn spark_get_json_object(args: &[ColumnarValue]) -> Result<ColumnarValue> {
         .as_any()
         .downcast_ref::<StringArray>()
         .expect("Expected a StringArray");
-    let path_string = match &args[1] {
+    let path = match &args[1] {
         ColumnarValue::Scalar(ScalarValue::Utf8(str)) => match str {
             Some(path) => path,
             None => {
@@ -57,7 +56,7 @@ pub fn spark_get_json_object(args: &[ColumnarValue]) -> Result<ColumnarValue> {
         _ => unreachable!("path should be ScalarValue"),
     };
 
-    let mut evaluator = match HiveGetJsonObjectEvaluator::try_new(path_string) {
+    let evaluator = match GetJsonObjectEvaluator::try_new(path, JsonDialect::Spark) {
         Ok(evaluator) => evaluator,
         Err(_) => {
             return Ok(ColumnarValue::Array(new_null_array(
@@ -190,6 +189,14 @@ fn parse_json_row(
 }
 
 pub fn spark_get_parsed_json_object(args: &[ColumnarValue]) -> Result<ColumnarValue> {
+    get_parsed_json_object(args, JsonDialect::Spark)
+}
+
+pub(crate) fn hive_get_parsed_json_object(args: &[ColumnarValue]) -> Result<ColumnarValue> {
+    get_parsed_json_object(args, JsonDialect::Hive)
+}
+
+fn get_parsed_json_object(args: &[ColumnarValue], dialect: JsonDialect) -> Result<ColumnarValue> {
     let json_array = args[0].clone().into_array(1)?;
     if matches!(&args[0], ColumnarValue::Scalar(scalar) if scalar.is_null()) {
         return Ok(ColumnarValue::Array(new_null_array(
@@ -212,7 +219,7 @@ pub fn spark_get_parsed_json_object(args: &[ColumnarValue]) -> Result<ColumnarVa
         _ => unreachable!("path should be ScalarValue"),
     };
 
-    let mut evaluator = match HiveGetJsonObjectEvaluator::try_new(path_string) {
+    let evaluator = match GetJsonObjectEvaluator::try_new(path_string, dialect) {
         Ok(evaluator) => evaluator,
         Err(_) => {
             return Ok(ColumnarValue::Array(new_null_array(
@@ -222,6 +229,12 @@ pub fn spark_get_parsed_json_object(args: &[ColumnarValue]) -> Result<ColumnarVa
         }
     };
 
+    // Spark skips null object fields but renders an indexed null as "null".
+    let keep_null = dialect == JsonDialect::Spark
+        && matches!(
+            evaluator.matchers.last(),
+            Some(GetJsonObjectMatcher::Subscript(_))
+        );
     let fallback_results = parse_fallback(path_string, json_array)?;
     let mut fallback_results_iter = fallback_results.iter();
 
@@ -231,7 +244,7 @@ pub fn spark_get_parsed_json_object(args: &[ColumnarValue]) -> Result<ColumnarVa
                 .downcast_ref::<ParsedJsonValue>()
                 .expect("Expected a ParsedJsonValue");
             match json_value {
-                ParsedJsonValue::Projected(value) => match value.get(path_string) {
+                ParsedJsonValue::Projected(value) => match value.lookup(path_string, keep_null) {
                     Ok(result) => result,
                     Err(_) => evaluator
                         .evaluate(value.source())
@@ -357,39 +370,38 @@ enum ParsedJsonValue {
     Fallback(String),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum JsonDialect {
+    Spark,
+    Hive,
+}
+
 #[derive(Debug)]
-enum HiveGetJsonObjectError {
+enum GetJsonObjectError {
     InvalidJsonPath,
     InvalidInput,
 }
 
-struct HiveGetJsonObjectEvaluator {
-    matchers: Vec<HiveGetJsonObjectMatcher>,
+struct GetJsonObjectEvaluator {
+    dialect: JsonDialect,
+    matchers: Vec<GetJsonObjectMatcher>,
 }
 
-impl HiveGetJsonObjectEvaluator {
-    fn try_new(json_path: &str) -> std::result::Result<Self, HiveGetJsonObjectError> {
-        let mut evaluator = Self { matchers: vec![] };
-        let chars = json_path.chars();
-        let mut peekable = chars.peekable();
-
-        while let Some(matcher) = HiveGetJsonObjectMatcher::parse(&mut peekable)? {
-            evaluator.matchers.push(matcher);
+impl GetJsonObjectEvaluator {
+    fn try_new(json_path: &str, dialect: JsonDialect) -> Result<Self, GetJsonObjectError> {
+        let mut chars = json_path
+            .strip_prefix('$')
+            .ok_or(GetJsonObjectError::InvalidJsonPath)?
+            .chars()
+            .peekable();
+        let mut matchers = Vec::new();
+        while let Some(matcher) = GetJsonObjectMatcher::parse(&mut chars, dialect)? {
+            matchers.push(matcher);
         }
-        if evaluator.matchers.first() != Some(&HiveGetJsonObjectMatcher::Root) {
-            return Err(HiveGetJsonObjectError::InvalidJsonPath);
-        }
-        evaluator.matchers.remove(0); // remove root matcher
-        if evaluator.matchers.contains(&HiveGetJsonObjectMatcher::Root) {
-            return Err(HiveGetJsonObjectError::InvalidJsonPath);
-        }
-        Ok(evaluator)
+        Ok(Self { dialect, matchers })
     }
 
-    fn evaluate(
-        &mut self,
-        json_str: &str,
-    ) -> std::result::Result<Option<String>, HiveGetJsonObjectError> {
+    fn evaluate(&self, json_str: &str) -> std::result::Result<Option<String>, GetJsonObjectError> {
         // first try parsing with sonic-rs and fail-backing to serde-json
         if let Ok(root_value) = sonic_rs::from_str::<sonic_rs::Value>(json_str)
             && let Ok(v) = self.evaluate_with_value_sonic(&root_value)
@@ -401,13 +413,16 @@ impl HiveGetJsonObjectEvaluator {
         {
             return Ok(v);
         }
-        Err(HiveGetJsonObjectError::InvalidInput)
+        Err(GetJsonObjectError::InvalidInput)
     }
 
     fn evaluate_with_value_serde_json(
-        &mut self,
+        &self,
         root_value: &serde_json::Value,
-    ) -> std::result::Result<Option<String>, HiveGetJsonObjectError> {
+    ) -> std::result::Result<Option<String>, GetJsonObjectError> {
+        if self.dialect == JsonDialect::Spark {
+            return SparkJson::Serde(root_value).evaluate(&self.matchers);
+        }
         let mut root_value: Cow<serde_json::Value> = Cow::Borrowed(root_value);
         let mut value = root_value.as_ref();
         for matcher in &self.matchers {
@@ -425,9 +440,12 @@ impl HiveGetJsonObjectEvaluator {
     }
 
     fn evaluate_with_value_sonic(
-        &mut self,
+        &self,
         root_value: &sonic_rs::Value,
-    ) -> std::result::Result<Option<String>, HiveGetJsonObjectError> {
+    ) -> std::result::Result<Option<String>, GetJsonObjectError> {
+        if self.dialect == JsonDialect::Spark {
+            return SparkJson::Sonic(root_value).evaluate(&self.matchers);
+        }
         let mut root_value: Cow<sonic_rs::Value> = Cow::Borrowed(root_value);
         let mut value = root_value.as_ref();
         for matcher in &self.matchers {
@@ -445,9 +463,132 @@ impl HiveGetJsonObjectEvaluator {
     }
 }
 
+#[derive(Clone, Copy)]
+enum SparkJson<'a> {
+    Serde(&'a serde_json::Value),
+    Sonic(&'a sonic_rs::Value),
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum WriteStyle {
+    Raw,
+    Quoted,
+    Flatten,
+}
+
+impl<'a> SparkJson<'a> {
+    fn evaluate(self, path: &[GetJsonObjectMatcher]) -> Result<Option<String>, GetJsonObjectError> {
+        let mut out = Vec::new();
+        if !self.write_path(path, WriteStyle::Raw, &mut out)? {
+            return Ok(None);
+        }
+        String::from_utf8(out)
+            .map(Some)
+            .map_err(|_| GetJsonObjectError::InvalidInput)
+    }
+
+    fn write_path(
+        mut self,
+        mut path: &[GetJsonObjectMatcher],
+        mut style: WriteStyle,
+        out: &mut Vec<u8>,
+    ) -> Result<bool, GetJsonObjectError> {
+        use GetJsonObjectMatcher::{Child, Subscript, SubscriptAll};
+        use WriteStyle::{Flatten, Quoted, Raw};
+
+        while let Some((step, rest)) = path.split_first() {
+            // Null fields are skipped, but an indexed JSON null is a match.
+            let next = match (self, step) {
+                (Self::Serde(v), Child(key)) => v
+                    .get(key.as_str())
+                    .filter(|v| !v.is_null())
+                    .map(Self::Serde),
+                (Self::Sonic(v), Child(key)) => v
+                    .get(key.as_str())
+                    .filter(|v| !v.is_null())
+                    .map(Self::Sonic),
+                (Self::Serde(v), Subscript(i)) => v.get(*i).map(Self::Serde),
+                (Self::Sonic(v), Subscript(i)) => v.get(*i).map(Self::Sonic),
+                (_, SubscriptAll) => break,
+            };
+            let Some(next) = next else {
+                return Ok(false);
+            };
+            if matches!(step, Subscript(_)) && matches!(rest.first(), Some(SubscriptAll)) {
+                style = Quoted;
+            }
+            self = next;
+            path = rest;
+        }
+
+        if (!path.is_empty() || style == Flatten)
+            && let Some(items) = self.elements()
+        {
+            // A single wildcard unwraps one match. Consecutive wildcards flatten nested arrays.
+            let (suffix, child_style, wrap) = match (path, style) {
+                ([SubscriptAll, SubscriptAll, rest @ ..], _) => (rest, Flatten, true),
+                ([SubscriptAll, rest @ ..], Raw) => (rest, Quoted, false),
+                ([SubscriptAll, rest @ ..], _) => (rest, style, style == Quoted),
+                _ => (path, Flatten, false),
+            };
+            let start = out.len();
+            let mut count = 0;
+            for item in items {
+                let before = out.len();
+                if item.write_path(suffix, child_style, out)? {
+                    count += 1;
+                }
+                // A nested wildcard can emit [] without matching any elements.
+                if out.len() > before {
+                    out.push(b',');
+                }
+            }
+            if out.len() > start {
+                out.pop();
+            }
+            if wrap || (!path.is_empty() && count > 1) {
+                out.insert(start, b'[');
+                out.push(b']');
+            }
+            return Ok(count > 0);
+        }
+        if !path.is_empty() {
+            return Ok(false);
+        }
+
+        if style == Raw {
+            let text = match self {
+                Self::Serde(v) => v.as_str(),
+                Self::Sonic(v) => v.as_str(),
+            };
+            if let Some(text) = text {
+                out.extend_from_slice(text.as_bytes());
+                return Ok(true);
+            }
+        }
+        match self {
+            Self::Serde(v) => {
+                serde_json::to_writer(out, v).map_err(|_| GetJsonObjectError::InvalidInput)?
+            }
+            Self::Sonic(v) => {
+                sonic_rs::to_writer(out, v).map_err(|_| GetJsonObjectError::InvalidInput)?
+            }
+        }
+        Ok(true)
+    }
+
+    fn elements(self) -> Option<impl Iterator<Item = Self>> {
+        use itertools::Either;
+        match self {
+            Self::Serde(v) => Some(Either::Left(v.as_array()?.iter().map(Self::Serde))),
+            Self::Sonic(v) => Some(Either::Right(v.as_array()?.iter().map(Self::Sonic))),
+        }
+    }
+}
+
 fn serde_json_value_to_string(
     value: &serde_json::Value,
-) -> std::result::Result<Option<String>, HiveGetJsonObjectError> {
+) -> std::result::Result<Option<String>, GetJsonObjectError> {
     match value {
         serde_json::Value::Null => Ok(None),
         serde_json::Value::String(string) => Ok(Some(string.to_string())),
@@ -455,13 +596,13 @@ fn serde_json_value_to_string(
         serde_json::Value::Bool(b) => Ok(Some(b.to_string())),
         serde_json::Value::Array(_) | serde_json::Value::Object(_) => serde_json::to_string(value)
             .map(Some)
-            .map_err(|_| HiveGetJsonObjectError::InvalidInput),
+            .map_err(|_| GetJsonObjectError::InvalidInput),
     }
 }
 
 fn sonic_value_to_string(
     value: &sonic_rs::Value,
-) -> std::result::Result<Option<String>, HiveGetJsonObjectError> {
+) -> std::result::Result<Option<String>, GetJsonObjectError> {
     match value.get_type() {
         sonic_rs::JsonType::Null => Ok(None),
         sonic_rs::JsonType::String => Ok(value.as_str().map(|v| v.to_string())),
@@ -469,98 +610,95 @@ fn sonic_value_to_string(
         sonic_rs::JsonType::Boolean => Ok(value.as_bool().map(|v| v.to_string())),
         _ => sonic_rs::to_string(value)
             .map(Some)
-            .map_err(|_| HiveGetJsonObjectError::InvalidInput),
+            .map_err(|_| GetJsonObjectError::InvalidInput),
     }
 }
 
 #[derive(Debug, PartialEq)]
-enum HiveGetJsonObjectMatcher {
-    Root,
+enum GetJsonObjectMatcher {
     Child(String),
     Subscript(usize),
     SubscriptAll,
 }
 
-impl HiveGetJsonObjectMatcher {
+impl GetJsonObjectMatcher {
     fn parse(
         chars: &mut std::iter::Peekable<std::str::Chars>,
-    ) -> std::result::Result<Option<Self>, HiveGetJsonObjectError> {
-        match chars.peek() {
+        dialect: JsonDialect,
+    ) -> std::result::Result<Option<Self>, GetJsonObjectError> {
+        let spark = dialect == JsonDialect::Spark;
+        match chars.next() {
             None => Ok(None),
-            Some('$') => {
-                chars.next();
-                Ok(Some(Self::Root))
-            }
             Some('.') => {
-                chars.next();
-
-                loop {
-                    match chars.peek() {
-                        Some(' ') => {
-                            chars.next();
-                        }
-                        Some(_) | None => {
-                            break;
-                        }
-                    }
+                if spark && chars.peek() == Some(&'*') {
+                    return Err(GetJsonObjectError::InvalidJsonPath);
                 }
-
-                if chars.peek().cloned() == Some('[') {
-                    return Self::parse(chars); // handle special case like
-                    // $.aaa.[0].xxx
+                while chars
+                    .next_if(|&c| c == ' ' || (spark && c.is_ascii_whitespace()))
+                    .is_some()
+                {}
+                if !spark && chars.peek() == Some(&'[') {
+                    return Self::parse(chars, dialect); // Hive accepts $.aaa.[0].xxx
                 }
                 let mut child_name = String::new();
-                loop {
-                    match chars.peek() {
-                        Some('.') | Some('[') | None => {
-                            break;
-                        }
-                        Some(c) => {
-                            child_name.push(*c);
-                            chars.next();
-                        }
-                    }
+                while let Some(c) = chars.next_if(|&c| !matches!(c, '.' | '[')) {
+                    child_name.push(c);
                 }
                 if child_name.is_empty() {
-                    return Err(HiveGetJsonObjectError::InvalidJsonPath);
+                    return Err(GetJsonObjectError::InvalidJsonPath);
                 }
                 Ok(Some(Self::Child(child_name)))
             }
             Some('[') => {
-                chars.next();
-                let mut index_str = String::new();
-                loop {
-                    match chars.peek() {
-                        Some(']') => {
-                            chars.next();
-                            break;
-                        }
-                        Some(c) => {
-                            index_str.push(*c);
-                            chars.next();
-                        }
-                        None => {
-                            return Err(HiveGetJsonObjectError::InvalidJsonPath);
-                        }
+                if spark && chars.next_if_eq(&'\'').is_some() {
+                    let key: String = chars
+                        .by_ref()
+                        .skip_while(char::is_ascii_whitespace)
+                        .take_while(|&c| c != '\'')
+                        .collect();
+                    if key.is_empty()
+                        || key == "*"
+                        || key.contains('?')
+                        || chars.next() != Some(']')
+                    {
+                        return Err(GetJsonObjectError::InvalidJsonPath);
                     }
+                    return Ok(Some(Self::Child(key)));
                 }
-                if index_str.is_empty() || index_str == "*" {
+                let mut index_str = String::new();
+                while let Some(c) = chars.next_if(|&c| c != ']') {
+                    index_str.push(c);
+                }
+                if chars.next() != Some(']') {
+                    return Err(GetJsonObjectError::InvalidJsonPath);
+                }
+                if (!spark && index_str.is_empty()) || index_str == "*" {
                     return Ok(Some(Self::SubscriptAll));
                 }
-                let index = str::parse::<usize>(&index_str)
-                    .map_err(|_| HiveGetJsonObjectError::InvalidJsonPath)?;
+                let index_str = if spark {
+                    index_str.trim_ascii_start()
+                } else {
+                    &index_str
+                };
+                if spark && !index_str.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(GetJsonObjectError::InvalidJsonPath);
+                }
+                let index = str::parse::<usize>(index_str)
+                    .map_err(|_| GetJsonObjectError::InvalidJsonPath)?;
                 Ok(Some(Self::Subscript(index)))
             }
-            Some(_) => Err(HiveGetJsonObjectError::InvalidJsonPath),
+            Some(c)
+                if spark && c.is_ascii_whitespace() && chars.all(|c| c.is_ascii_whitespace()) =>
+            {
+                Ok(None)
+            }
+            Some(_) => Err(GetJsonObjectError::InvalidJsonPath),
         }
     }
 
     fn evaluate_serde_json<'a>(&self, value: &'a serde_json::Value) -> Cow<'a, serde_json::Value> {
         match self {
-            HiveGetJsonObjectMatcher::Root => {
-                return Cow::Borrowed(value);
-            }
-            HiveGetJsonObjectMatcher::Child(child) => {
+            GetJsonObjectMatcher::Child(child) => {
                 if let serde_json::Value::Object(object) = value {
                     return match object.get(child) {
                         Some(child) => Cow::Borrowed(child),
@@ -596,7 +734,7 @@ impl HiveGetJsonObjectMatcher {
                     return Cow::Owned(serde_json::Value::Array(vs));
                 }
             }
-            HiveGetJsonObjectMatcher::Subscript(index) => {
+            GetJsonObjectMatcher::Subscript(index) => {
                 if let serde_json::Value::Array(array) = value {
                     return match array.get(*index) {
                         Some(v) => Cow::Borrowed(v),
@@ -604,7 +742,7 @@ impl HiveGetJsonObjectMatcher {
                     };
                 }
             }
-            HiveGetJsonObjectMatcher::SubscriptAll => {
+            GetJsonObjectMatcher::SubscriptAll => {
                 if let serde_json::Value::Array(_) = value {
                     return Cow::Borrowed(value);
                 }
@@ -615,10 +753,7 @@ impl HiveGetJsonObjectMatcher {
 
     fn evaluate_sonic<'a>(&self, value: &'a sonic_rs::Value) -> Cow<'a, sonic_rs::Value> {
         match self {
-            HiveGetJsonObjectMatcher::Root => {
-                return Cow::Borrowed(value);
-            }
-            HiveGetJsonObjectMatcher::Child(child) => {
+            GetJsonObjectMatcher::Child(child) => {
                 if let Some(object) = value.as_object() {
                     return match object.get(child) {
                         Some(child) => Cow::Borrowed(child),
@@ -656,7 +791,7 @@ impl HiveGetJsonObjectMatcher {
                     return Cow::Owned(sonic_rs::Value::from(vs));
                 }
             }
-            HiveGetJsonObjectMatcher::Subscript(index) => {
+            GetJsonObjectMatcher::Subscript(index) => {
                 if let Some(array) = value.as_array() {
                     return match array.get(*index) {
                         Some(v) => Cow::Borrowed(v),
@@ -664,7 +799,7 @@ impl HiveGetJsonObjectMatcher {
                     };
                 }
             }
-            HiveGetJsonObjectMatcher::SubscriptAll => {
+            GetJsonObjectMatcher::SubscriptAll => {
                 if let Some(_array) = value.as_array() {
                     return Cow::Borrowed(value);
                 }
@@ -682,8 +817,8 @@ mod test {
     use datafusion::{common::ScalarValue, logical_expr::ColumnarValue};
 
     use crate::spark_get_json_object::{
-        HiveGetJsonObjectEvaluator, spark_get_json_object, spark_get_parsed_json_object,
-        spark_parse_json,
+        GetJsonObjectEvaluator, JsonDialect, hive_get_parsed_json_object, spark_get_json_object,
+        spark_get_parsed_json_object, spark_parse_json,
     };
 
     #[test]
@@ -759,6 +894,39 @@ mod test {
     }
 
     #[test]
+    fn spark_json_paths() -> Result<(), Box<dyn Error>> {
+        let input = r#"[{"a":[1,2],"b":"one"},{"a":[3]},{"a":null},null]"#;
+        let json = ColumnarValue::Scalar(ScalarValue::from(input));
+        let parsed = spark_parse_json(std::slice::from_ref(&json))?;
+        for (path, expected) in [
+            ("$", Some(input)),
+            ("[0]", None),
+            ("$$", None),
+            ("$[0", None),
+            ("$[2].a", None),
+            ("$[3]", Some("null")),
+            ("$.a", None),
+            ("$[*].a", Some("[[1,2],[3]]")),
+            ("$[*].a[0]", Some("[1,3]")),
+            ("$[*][*].a", Some("[1,2,3]")),
+            ("$[1].a[*]", Some("3")),
+            ("$[*].b", Some(r#""one""#)),
+            ("$[*].missing", None),
+            ("$[0]['b']", Some("one")),
+            ("$.[0].b", None),
+            ("$[].b", None),
+        ] {
+            let arg = ColumnarValue::Scalar(ScalarValue::from(path));
+            let direct = spark_get_json_object(&[json.clone(), arg.clone()])?.into_array(1)?;
+            let cached = spark_get_parsed_json_object(&[parsed.clone(), arg])?.into_array(1)?;
+            let actual = direct.as_string::<i32>().iter().next();
+            assert_eq!(actual, Some(expected), "{path}");
+            assert_eq!(&cached, &direct, "{path}");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn test_json_scalar_input() -> Result<(), Box<dyn Error>> {
         let path = ColumnarValue::Scalar(ScalarValue::from("$.status"));
         for (input, expected) in [
@@ -821,7 +989,7 @@ mod test {
 
         let path = "$.owner";
         assert_eq!(
-            HiveGetJsonObjectEvaluator::try_new(path)
+            GetJsonObjectEvaluator::try_new(path, JsonDialect::Hive)
                 .expect("failed to create evaluator")
                 .evaluate(input)
                 .expect("evaluation failed"),
@@ -830,7 +998,7 @@ mod test {
 
         let path = "$.  owner";
         assert_eq!(
-            HiveGetJsonObjectEvaluator::try_new(path)
+            GetJsonObjectEvaluator::try_new(path, JsonDialect::Hive)
                 .expect("failed to create evaluator")
                 .evaluate(input)
                 .expect("evaluation failed"),
@@ -839,7 +1007,7 @@ mod test {
 
         let path = "$.store.bicycle.price";
         assert_eq!(
-            HiveGetJsonObjectEvaluator::try_new(path)
+            GetJsonObjectEvaluator::try_new(path, JsonDialect::Hive)
                 .expect("failed to create evaluator")
                 .evaluate(input)
                 .expect("evaluation failed"),
@@ -848,7 +1016,7 @@ mod test {
 
         let path = "$.  store.  bicycle.  price";
         assert_eq!(
-            HiveGetJsonObjectEvaluator::try_new(path)
+            GetJsonObjectEvaluator::try_new(path, JsonDialect::Hive)
                 .expect("failed to create evaluator")
                 .evaluate(input)
                 .expect("evaluation failed"),
@@ -857,7 +1025,7 @@ mod test {
 
         let path = "$.store.fruit[0]";
         assert_eq!(
-            HiveGetJsonObjectEvaluator::try_new(path)
+            GetJsonObjectEvaluator::try_new(path, JsonDialect::Hive)
                 .expect("failed to create evaluator")
                 .evaluate(input)
                 .expect("evaluation failed"),
@@ -866,7 +1034,7 @@ mod test {
 
         let path = "$. store.  fruit[0]";
         assert_eq!(
-            HiveGetJsonObjectEvaluator::try_new(path)
+            GetJsonObjectEvaluator::try_new(path, JsonDialect::Hive)
                 .expect("failed to create evaluator")
                 .evaluate(input)
                 .expect("evaluation failed"),
@@ -875,7 +1043,7 @@ mod test {
 
         let path = "$.store.fruit[1].weight";
         assert_eq!(
-            HiveGetJsonObjectEvaluator::try_new(path)
+            GetJsonObjectEvaluator::try_new(path, JsonDialect::Hive)
                 .expect("failed to create evaluator")
                 .evaluate(input)
                 .expect("evaluation failed"),
@@ -884,7 +1052,7 @@ mod test {
 
         let path = "$.store.fruit[*]";
         assert_eq!(
-            HiveGetJsonObjectEvaluator::try_new(path)
+            GetJsonObjectEvaluator::try_new(path, JsonDialect::Hive)
                 .expect("failed to create evaluator")
                 .evaluate(input)
                 .expect("evaluation failed"),
@@ -893,7 +1061,7 @@ mod test {
 
         let path = "$. store.  fruit[*]";
         assert_eq!(
-            HiveGetJsonObjectEvaluator::try_new(path)
+            GetJsonObjectEvaluator::try_new(path, JsonDialect::Hive)
                 .expect("failed to create evaluator")
                 .evaluate(input)
                 .expect("evaluation failed"),
@@ -902,7 +1070,7 @@ mod test {
 
         let path = "$.store.fruit.[1].type";
         assert_eq!(
-            HiveGetJsonObjectEvaluator::try_new(path)
+            GetJsonObjectEvaluator::try_new(path, JsonDialect::Hive)
                 .expect("failed to create evaluator")
                 .evaluate(input)
                 .expect("evaluation failed"),
@@ -911,7 +1079,7 @@ mod test {
 
         let path = "$. store.  fruit.  [1]. type";
         assert_eq!(
-            HiveGetJsonObjectEvaluator::try_new(path)
+            GetJsonObjectEvaluator::try_new(path, JsonDialect::Hive)
                 .expect("failed to create evaluator")
                 .evaluate(input)
                 .expect("evaluation failed"),
@@ -920,7 +1088,7 @@ mod test {
 
         let path = "$.non_exist_key";
         assert_eq!(
-            HiveGetJsonObjectEvaluator::try_new(path)
+            GetJsonObjectEvaluator::try_new(path, JsonDialect::Hive)
                 .expect("failed to create evaluator")
                 .evaluate(input)
                 .expect("evaluation failed"),
@@ -960,7 +1128,9 @@ mod test {
         let parsed = spark_parse_json(&[ColumnarValue::Array(input_array)])?;
 
         let path = ColumnarValue::Scalar(ScalarValue::from("$.message.location.county"));
-        let r = spark_get_parsed_json_object(&[parsed.clone(), path])?.into_array(1)?;
+        let r = spark_get_parsed_json_object(&[parsed.clone(), path.clone()])?.into_array(1)?;
+        assert_eq!(r.as_string::<i32>().iter().next(), Some(None));
+        let r = hive_get_parsed_json_object(&[parsed.clone(), path])?.into_array(1)?;
         let v = r
             .as_string::<i32>()
             .iter()
@@ -988,7 +1158,7 @@ mod test {
         assert!(v.contains("Asher"));
 
         let path = ColumnarValue::Scalar(ScalarValue::from("$.message.location.city"));
-        let r = spark_get_parsed_json_object(&[parsed.clone(), path])?.into_array(1)?;
+        let r = hive_get_parsed_json_object(&[parsed.clone(), path])?.into_array(1)?;
         let v = r
             .as_string::<i32>()
             .iter()
@@ -1006,7 +1176,7 @@ mod test {
         assert_eq!(v, Some(r#"{"city":"1.234","county":"浦东"}"#));
 
         let path = ColumnarValue::Scalar(ScalarValue::from("$.message.location[].county"));
-        let r = spark_get_parsed_json_object(&[parsed.clone(), path])?.into_array(1)?;
+        let r = hive_get_parsed_json_object(&[parsed.clone(), path])?.into_array(1)?;
         let v = r
             .as_string::<i32>()
             .iter()
@@ -1047,7 +1217,7 @@ mod test {
         let parsed = spark_parse_json(&[ColumnarValue::Array(input_array)])?;
 
         let path = ColumnarValue::Scalar(ScalarValue::from("$.i1.j2"));
-        let r = spark_get_parsed_json_object(&[parsed.clone(), path])?.into_array(1)?;
+        let r = hive_get_parsed_json_object(&[parsed.clone(), path])?.into_array(1)?;
         let v = r
             .as_string::<i32>()
             .iter()
