@@ -1604,40 +1604,15 @@ class AuronIcebergIntegrationSuite
       checkPlan(a => EqualTo(a("_spec_id").newInstance(), Literal(1)), 3)
       checkPlan(a => EqualTo(Cast(a("_spec_id"), LongType), Literal(1L)), 3)
       checkPlan(a => Not(EqualTo(a("_spec_id"), Literal(0))), 3)
-    }
-  }
 
-  test("iceberg native changelog scan prunes _file and _spec_id predicates from subqueries") {
-    val tableName = "local.db.t_changelog_file_spec_sql"
-    val viewName = "t_changelog_file_spec_events"
-    withTable(tableName) {
+      val viewName = "t_changelog_file_spec_pruning_events"
       withTempView(viewName) {
-        sql(s"""
-               |create table $tableName (id int, p int)
-               |using iceberg
-               |partitioned by (p)
-               |tblproperties ('format-version' = '2')
-               |""".stripMargin)
-        sql(s"insert into $tableName values (1, 1)")
-        val startSnapshotId = currentSnapshotId(tableName)
-        sql(s"delete from $tableName where p = 1")
-        sql(s"insert into $tableName values (2, 2)")
-        sql(s"alter table $tableName add partition field bucket(4, id)")
-        sql(s"insert into $tableName values (3, 3)")
-        val endSnapshotId = currentSnapshotId(tableName)
         spark.read
           .option("start-snapshot-id", startSnapshotId)
           .option("end-snapshot-id", endSnapshotId)
           .table(s"$tableName.changes")
           .select("id", "_spec_id", "_file")
           .createOrReplaceTempView(viewName)
-
-        var fileOfId1 = ""
-        var fileOfId2 = ""
-        withSQLConf("spark.auron.enabled" -> "false") {
-          fileOfId1 = sql(s"select _file from $viewName where id = 1").head().getString(0)
-          fileOfId2 = sql(s"select _file from $viewName where id = 2").head().getString(0)
-        }
 
         def checkPruned(predicate: String, expectedId: Int): Unit = {
           val df = checkSparkAnswerAndOperator(s"""
@@ -1649,15 +1624,15 @@ class AuronIcebergIntegrationSuite
                |  where w.id = c.id and $predicate
                |)
                |""".stripMargin)
-          val scan = executedNativeIcebergTableScanExec(df, "t_changelog_file_spec_sql")
+          val scan = executedNativeIcebergTableScanExec(df, "t_changelog_file_spec_pruning")
           assert(scan.staticPlan.scanTasks.size == 1, predicate)
           assert(scan.metrics("numFiles").value == 1L, predicate)
           checkAnswer(df, Seq(Row(expectedId)))
         }
 
         checkPruned("c._spec_id = 1", 3)
-        checkPruned(s"c._file = '$fileOfId2'", 2)
-        checkPruned(s"c._file = '$fileOfId1'", 1)
+        checkPruned(s"c._file = '${fileById(2)}'", 2)
+        checkPruned(s"c._file = '${fileById(1)}'", 1)
       }
     }
   }
