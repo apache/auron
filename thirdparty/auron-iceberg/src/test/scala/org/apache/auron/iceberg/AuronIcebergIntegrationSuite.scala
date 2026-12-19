@@ -16,6 +16,7 @@
  */
 package org.apache.auron.iceberg
 
+import java.time.Instant
 import java.util.{Locale, UUID}
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.CountDownLatch
@@ -25,7 +26,7 @@ import scala.collection.JavaConverters._
 import scala.util.control.NonFatal
 
 import org.apache.hadoop.fs.Path
-import org.apache.iceberg.{AddedRowsScanTask, ChangelogScanTask, DataFiles, DeletedDataFileScanTask, FileFormat, FileScanTask, MetadataColumns, PartitionData, ScanTask, Table, TableProperties}
+import org.apache.iceberg.{AddedRowsScanTask, ChangelogScanTask, DataFiles, DeletedDataFileScanTask, FileFormat, FileScanTask, MetadataColumns, PartitionData, ScanTask, Snapshot, Table, TableProperties}
 import org.apache.iceberg.data.{GenericAppenderFactory, GenericRecord, Record}
 import org.apache.iceberg.deletes.PositionDelete
 import org.apache.iceberg.mapping.{MappingUtil, NameMappingParser}
@@ -590,6 +591,51 @@ class AuronIcebergIntegrationSuite
             "select id from local.db.t_drop_add where value is null or value = 'new'")
         }
       }
+    }
+  }
+
+  test("iceberg native parquet time travel selects the schema for each snapshot reference") {
+    val tableName = "local.db.t_time_travel_parquet"
+    withTable(tableName) {
+      val snapshot = createEvolvedTimeTravelTable(tableName, "parquet")
+      val timestamp = Instant.ofEpochMilli(snapshot.timestampMillis())
+      val historicalQueries = Seq(
+        s"VERSION AS OF ${snapshot.snapshotId()}",
+        s"TIMESTAMP AS OF '$timestamp'",
+        "VERSION AS OF 'historical_tag'")
+
+      for (timeTravel <- historicalQueries) {
+        withClue(s"$timeTravel: ") {
+          val historical = checkSparkAnswerAndOperator(s"SELECT * FROM $tableName $timeTravel")
+          assert(historical.schema.simpleString == "struct<id:int,label:string,payload:string>")
+          checkAnswer(historical, Seq(Row(1, "before", "old")))
+        }
+      }
+
+      val branch = s"$tableName VERSION AS OF 'historical_branch'"
+      val branchRows = checkSparkAnswerAndOperator(s"SELECT * FROM $branch")
+      assert(branchRows.schema.simpleString == "struct<id:int,caption:string,payload:string>")
+      checkAnswer(branchRows, Seq(Row(1, "before", null)))
+      checkAnswer(
+        checkSparkAnswerAndOperator(s"SELECT id FROM $branch WHERE payload IS NULL"),
+        Seq(Row(1)))
+
+      val current = checkSparkAnswerAndOperator(s"SELECT * FROM $tableName")
+      assert(current.schema == branchRows.schema)
+      checkAnswer(current, Seq(Row(1, "before", null), Row(2, "after", "new")))
+    }
+  }
+
+  test("iceberg ORC time travel to an evolved branch schema falls back to Spark") {
+    val tableName = "local.db.t_time_travel_orc"
+    withTable(tableName) {
+      createEvolvedTimeTravelTable(tableName, "orc")
+
+      val branch = checkSparkAnswerAndOperator(
+        s"SELECT * FROM $tableName VERSION AS OF 'historical_branch'",
+        nativeScanExpected = false)
+      assert(branch.schema.simpleString == "struct<id:int,caption:string,payload:string>")
+      checkAnswer(branch, Seq(Row(1, "before", null)))
     }
   }
 
@@ -2146,6 +2192,26 @@ class AuronIcebergIntegrationSuite
       .getOrElse {
         throw new AssertionError(s"Cannot find changelog BatchScanExec for table: $tableName")
       }
+  }
+
+  private def createEvolvedTimeTravelTable(tableName: String, format: String): Snapshot = {
+    sql(s"""CREATE TABLE $tableName (id INT, label STRING, payload STRING) USING iceberg
+           |TBLPROPERTIES ('write.format.default' = '$format')
+           |""".stripMargin)
+    sql(s"INSERT INTO $tableName VALUES (1, 'before', 'old')")
+    val table = Spark3Util.loadIcebergTable(spark, tableName)
+    val snapshot = table.currentSnapshot()
+    table
+      .manageSnapshots()
+      .createTag("historical_tag", snapshot.snapshotId())
+      .createBranch("historical_branch", snapshot.snapshotId())
+      .commit()
+
+    sql(s"ALTER TABLE $tableName RENAME COLUMN label TO caption")
+    sql(s"ALTER TABLE $tableName DROP COLUMN payload")
+    sql(s"ALTER TABLE $tableName ADD COLUMN payload STRING")
+    sql(s"INSERT INTO $tableName VALUES (2, 'after', 'new')")
+    snapshot
   }
 
   private def currentSnapshotId(tableName: String): Long =
