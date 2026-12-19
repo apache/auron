@@ -42,7 +42,7 @@ import org.apache.spark.sql.{DataFrame, Row}
 import org.apache.spark.sql.auron.AuronColumnarOverrides
 import org.apache.spark.sql.auron.iceberg.{IcebergConvertProvider, IcebergScanSupport}
 import org.apache.spark.sql.catalyst.CatalystTypeConverters
-import org.apache.spark.sql.catalyst.expressions.{Add, Alias, And, Attribute, EqualTo, Expression, GreaterThan, In, Literal, Not, Or, Rand}
+import org.apache.spark.sql.catalyst.expressions.{Add, Alias, And, Attribute, Cast, EqualTo, Expression, GreaterThan, GreaterThanOrEqual, In, LessThan, LessThanOrEqual, Literal, Not, Or, Rand}
 import org.apache.spark.sql.catalyst.trees.TreeNodeTag
 import org.apache.spark.sql.execution.{FilterExec, FormattedMode, ProjectExec, SparkPlan}
 import org.apache.spark.sql.execution.ExplainUtils.collectFirst
@@ -1324,6 +1324,37 @@ class AuronIcebergIntegrationSuite
     }
   }
 
+  test("iceberg changelog ordinal ranges retain all tasks in the selected snapshots") {
+    val tableName = "local.db.t_changelog_ordinal_range"
+    val keys = "local.db.t_changelog_wanted_ids"
+    withTable(tableName, keys) {
+      sql(s"create table $tableName (id int, p int) using iceberg partitioned by (p)")
+      sql(s"insert into $tableName values (1, 1)")
+      sql(s"insert into $tableName values (2, 2), (3, 3)")
+      sql(s"insert into $tableName values (4, 4)")
+      sql(s"create table $keys using iceberg as select id from values (1), (2), (4) w(id)")
+
+      val tasks = changelogScanTasks(s"select * from $tableName.changes")
+      assert(tasks.map(_.changeOrdinal()).sorted == Seq(0, 1, 1, 2))
+
+      // Spark rewrites EXISTS after V2 pushdown, leaving the ordinal range on the scan
+      // without pushing changelog metadata into Iceberg 1.10.1's data-file filters.
+      val df = checkSparkAnswerAndOperator(s"""
+          |select c.id, c._change_type, c._change_ordinal
+          |from $tableName.changes c
+          |where exists (
+          |  select 1 from $keys w
+          |  where w.id = c.id and c._change_ordinal >= 1 and c._change_ordinal < 2
+          |)
+          |""".stripMargin)
+      val scan = executedNativeIcebergTableScanExec(df, "t_changelog_ordinal_range")
+      // Both files at ordinal 1 must be read, but only id 2 matches the semi join.
+      assert(scan.staticPlan.scanTasks.size == 2)
+      assert(scan.metrics("numFiles").value == 2L)
+      checkAnswer(df, Seq(Row(2, "INSERT", 1)))
+    }
+  }
+
   test("iceberg native changelog scan prunes direct scan tasks by metadata predicates") {
     withTable("local.db.t_changelog_direct_pruning") {
       sql("""
@@ -1348,8 +1379,9 @@ class AuronIcebergIntegrationSuite
         val scan =
           rawChangelogScan("local.db.t_changelog_direct_pruning", startSnapshotId, endSnapshotId)
         val attributes = scan.output.map(attribute => attribute.name -> attribute).toMap
-        new IcebergConvertProvider().prepare(FilterExec(condition(attributes), scan))
-        assert(IcebergScanSupport.plan(scan).get.scanTasks.size == expectedTaskCount)
+        val predicate = condition(attributes)
+        new IcebergConvertProvider().prepare(FilterExec(predicate, scan))
+        assert(IcebergScanSupport.plan(scan).get.scanTasks.size == expectedTaskCount, predicate)
       }
 
       checkPlan(
@@ -1361,6 +1393,28 @@ class AuronIcebergIntegrationSuite
       checkPlan(
         attributes => In(attributes("_change_ordinal"), Seq(Literal(0), Literal(2))),
         expectedTaskCount = 2)
+
+      def checkOrdinal(condition: Attribute => Expression, expectedTaskCount: Int): Unit =
+        checkPlan(attributes => condition(attributes("_change_ordinal")), expectedTaskCount)
+
+      checkOrdinal(o => LessThan(o, Literal(2)), 2)
+      checkOrdinal(o => LessThanOrEqual(o, Literal(0)), 1)
+      checkOrdinal(o => GreaterThan(o, Literal(0)), 2)
+      checkOrdinal(o => GreaterThanOrEqual(o, Literal(2)), 1)
+      checkOrdinal(o => LessThan(Literal(0), o), 2)
+      checkOrdinal(o => LessThanOrEqual(Literal(2), o), 1)
+      checkOrdinal(o => GreaterThan(Literal(2), o), 2)
+      checkOrdinal(o => GreaterThanOrEqual(Literal(0), o), 1)
+      checkOrdinal(o => GreaterThanOrEqual(o, Literal(Int.MinValue)), 3)
+      checkOrdinal(o => LessThan(o, Literal(Int.MaxValue)), 3)
+      checkOrdinal(o => LessThan(o.newInstance(), Literal(1)), 3)
+      checkOrdinal(o => LessThan(o, Literal.create(null, IntegerType)), 3)
+      checkOrdinal(o => LessThan(o, Literal(1L)), 3)
+      checkOrdinal(o => LessThan(Cast(o, LongType), Literal(1L)), 3)
+      checkOrdinal(o => Or(LessThan(o, Literal(1)), GreaterThan(o, Literal(1))), 3)
+      checkOrdinal(o => Not(LessThan(o, Literal(1))), 3)
+      checkPlan(attributes => LessThan(attributes("id"), Literal(1)), expectedTaskCount = 3)
+
       checkPlan(
         attributes =>
           And(
@@ -1647,6 +1701,21 @@ class AuronIcebergIntegrationSuite
           attributes => In(attributes("_change_ordinal"), Seq(Literal(1), Literal(2))),
           Seq(insert, otherInsert, secondDelete),
           2),
+        (
+          attributes =>
+            And(
+              GreaterThanOrEqual(attributes("_change_ordinal"), Literal(1)),
+              LessThan(attributes("_change_ordinal"), Literal(3))),
+          Seq(insert, otherInsert, secondDelete),
+          2),
+        (
+          attributes =>
+            And(
+              GreaterThanOrEqual(Literal(1), attributes("_change_ordinal")),
+              LessThan(attributes("id"), Literal(4))),
+          Seq(firstDelete, insert),
+          2),
+        (attributes => GreaterThan(attributes("_change_ordinal"), Literal(2)), Seq.empty, 0),
         (
           attributes =>
             And(

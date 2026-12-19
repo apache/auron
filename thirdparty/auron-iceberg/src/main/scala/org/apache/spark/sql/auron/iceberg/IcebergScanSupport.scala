@@ -37,7 +37,7 @@ import org.apache.spark.sql.catalyst.trees.TreeNodeTag
 import org.apache.spark.sql.connector.read.{InputPartition, Scan}
 import org.apache.spark.sql.execution.datasources.v2.BatchScanExec
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.{AtomicType, BinaryType, DataType, Decimal, DecimalType, StringType, StructField, StructType}
+import org.apache.spark.sql.types.{AtomicType, BinaryType, DataType, Decimal, DecimalType, IntegerType, StringType, StructField, StructType}
 
 import org.apache.auron.{protobuf => pb}
 
@@ -103,7 +103,31 @@ object IcebergScanSupport extends Logging {
       case IsNotNull(attribute: AttributeReference) =>
         ChangelogMetadataColumnNames.contains(attribute.name)
       case _ =>
-        false
+        changeOrdinalRange(expression).isDefined
+    }
+  }
+
+  private def changeOrdinalRange(expression: SparkExpression): Option[Int => Boolean] = {
+    def isOrdinal(attribute: AttributeReference): Boolean =
+      attribute.name == MetadataColumns.CHANGE_ORDINAL.name() && attribute.dataType == IntegerType
+
+    def compare(left: SparkExpression, right: SparkExpression)(
+        op: (Int, Int) => Boolean): Option[Int => Boolean] = (left, right) match {
+      case (attribute: AttributeReference, Literal(bound: Int, IntegerType))
+          if isOrdinal(attribute) =>
+        Some(ordinal => op(ordinal, bound))
+      case (Literal(bound: Int, IntegerType), attribute: AttributeReference)
+          if isOrdinal(attribute) =>
+        Some(ordinal => op(bound, ordinal))
+      case _ => None
+    }
+
+    expression match {
+      case LessThan(left, right) => compare(left, right)(_ < _)
+      case LessThanOrEqual(left, right) => compare(left, right)(_ <= _)
+      case GreaterThan(left, right) => compare(left, right)(_ > _)
+      case GreaterThanOrEqual(left, right) => compare(left, right)(_ >= _)
+      case _ => None
     }
   }
 
@@ -671,7 +695,10 @@ object IcebergScanSupport extends Logging {
             partitionSchema.fieldNames.contains(attribute.name) =>
         Some(_ => true)
       case _ =>
-        None
+        changeOrdinalRange(expression).flatMap { matches =>
+          val index = partitionSchema.fieldNames.indexOf(MetadataColumns.CHANGE_ORDINAL.name())
+          if (index < 0) None else Some(values => matches(values(index).asInstanceOf[Int]))
+        }
     }
   }
 
