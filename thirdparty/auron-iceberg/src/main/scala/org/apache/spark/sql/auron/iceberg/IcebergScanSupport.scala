@@ -689,7 +689,7 @@ object IcebergScanSupport extends Logging {
     if (index < 0) {
       None
     } else {
-      val normalizedValues = values.map(normalizeChangelogMetadataValue)
+      val normalizedValues = values.map(normalizeChangelogMetadataValue).toSet
       Some(taskValues => normalizedValues.contains(taskValues(index)))
     }
   }
