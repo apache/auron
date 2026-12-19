@@ -25,18 +25,21 @@ import scala.collection.JavaConverters._
 import scala.util.control.NonFatal
 
 import org.apache.hadoop.fs.Path
-import org.apache.iceberg.{AddedRowsScanTask, ChangelogScanTask, DataFiles, DeletedDataFileScanTask, FileFormat, FileScanTask, MetadataColumns, PartitionData, ScanTask, Table, TableProperties}
+import org.apache.iceberg.{AddedRowsScanTask, ChangelogScanTask, DataFile, DataFiles, DeletedDataFileScanTask, FileFormat, FileScanTask, MetadataColumns, PartitionData, ScanTask, Table, TableProperties}
 import org.apache.iceberg.data.{GenericAppenderFactory, GenericRecord, Record}
 import org.apache.iceberg.deletes.PositionDelete
+import org.apache.iceberg.expressions.Expressions
 import org.apache.iceberg.mapping.{MappingUtil, NameMappingParser}
 import org.apache.iceberg.spark.Spark3Util
+import org.apache.iceberg.types.Types
 import org.apache.parquet.column.ParquetProperties.WriterVersion
+import org.apache.parquet.example.data.Group
 import org.apache.parquet.example.data.simple.SimpleGroupFactory
 import org.apache.parquet.hadoop.ParquetFileReader
 import org.apache.parquet.hadoop.example.ExampleParquetWriter
 import org.apache.parquet.hadoop.util.HadoopInputFile
 import org.apache.parquet.io.api.Binary
-import org.apache.parquet.schema.MessageTypeParser
+import org.apache.parquet.schema.{MessageType, MessageTypeParser}
 import org.apache.spark.scheduler.{SparkListener, SparkListenerEvent}
 import org.apache.spark.sql.{DataFrame, Row}
 import org.apache.spark.sql.auron.AuronColumnarOverrides
@@ -589,6 +592,215 @@ class AuronIcebergIntegrationSuite
           checkSparkAnswerAndOperator(
             "select id from local.db.t_drop_add where value is null or value = 'new'")
         }
+      }
+    }
+  }
+
+  test(
+    "iceberg native parquet scan honors top-level initial defaults in projections and filters") {
+    val tableName = "local.db.t_initial_defaults"
+    withTable(tableName) {
+      sql(s"""create table $tableName (id int) using iceberg
+             |tblproperties ('format-version' = '3', 'write.format.default' = 'parquet')
+             |""".stripMargin)
+      sql(s"insert into $tableName values (1)")
+      val table = Spark3Util.loadIcebergTable(spark, tableName)
+      table
+        .updateSchema()
+        .addColumn("country", Types.StringType.get(), Expressions.lit("US"))
+        .addColumn("score", Types.IntegerType.get(), Expressions.lit(7))
+        .addColumn("note", Types.StringType.get())
+        .commit()
+      table.updateSchema().updateColumnDefault("country", Expressions.lit("CA")).commit()
+      sql(s"refresh table $tableName")
+      sql(s"""insert into $tableName values
+             |(2, 'US', 7, 'new2'), (3, null, null, null), (4, 'CA', 0, 'new4')
+             |""".stripMargin)
+      table.refresh()
+      val countryId = table.schema().findField("country").fieldId()
+      val id = table.schema().findField("id").fieldId()
+      val tasks = table.newScan().planFiles()
+      try {
+        val footers = tasks
+          .iterator()
+          .asScala
+          .map { task =>
+            assert(task.deletes().isEmpty)
+            val path = new Path(task.file().location())
+            val reader = ParquetFileReader.open(
+              HadoopInputFile.fromPath(path, spark.sessionState.newHadoopConf()))
+            try {
+              reader.getFooter.getFileMetaData.getSchema.getFields.asScala.map { field =>
+                assert(field.getId != null, s"$path: $field")
+                field.getId.intValue()
+              }.toSet
+            } finally reader.close()
+          }
+          .toList
+        assert(footers.contains(Set(id)), footers)
+        assert(footers.exists(_.contains(countryId)), footers)
+      } finally tasks.close()
+
+      def checkNative(query: String, expected: Seq[Row]): Unit = {
+        val df = sql(query)
+        checkAnswer(df, expected)
+        executedNativeIcebergTableScanExec(df)
+      }
+
+      withSQLConf("spark.auron.enabled" -> "true", "spark.auron.enable.iceberg.scan" -> "true") {
+        checkNative(
+          s"select id, country, score, note from $tableName",
+          Seq(
+            Row(1, "US", 7, null),
+            Row(2, "US", 7, "new2"),
+            Row(3, null, null, null),
+            Row(4, "CA", 0, "new4")))
+        checkNative(
+          s"select country from $tableName",
+          Seq(Row("US"), Row("US"), Row(null), Row("CA")))
+        val predicates = Seq(
+          "country = 'US'" -> Seq(Row(1), Row(2)),
+          "country = 'CA'" -> Seq(Row(4)),
+          "country is null" -> Seq(Row(3)),
+          "country is not null" -> Seq(Row(1), Row(2), Row(4)),
+          "upper(country) = 'US'" -> Seq(Row(1), Row(2)),
+          "score = 7" -> Seq(Row(1), Row(2)),
+          "score < 7 or score is null" -> Seq(Row(3), Row(4)),
+          "note is null" -> Seq(Row(1), Row(3)))
+        // Iceberg 1.10.1's own Parquet reader can drop matching old rows (#16692).
+        for {
+          pageFiltering <- Seq("false", "true")
+          (predicate, expected) <- predicates
+        } {
+          withSQLConf("spark.auron.parquet.enable.pageFiltering" -> pageFiltering) {
+            checkNative(s"select id from $tableName where $predicate", expected)
+          }
+        }
+      }
+    }
+  }
+
+  for (withIds <- Seq(true, false)) {
+    val idMode = if (withIds) "partial field IDs" else "no field IDs"
+    test(s"iceberg native parquet scan honors initial defaults in files with $idMode") {
+      val tableName = "local.db.t_initial_default_file_ids"
+      withTable(tableName) {
+        withTempDir { dir =>
+          sql(s"""create table $tableName (id int) using iceberg
+               |tblproperties ('format-version' = '3', 'write.format.default' = 'parquet')
+               |""".stripMargin)
+          val table = Spark3Util.loadIcebergTable(spark, tableName)
+          val conf = spark.sessionState.newHadoopConf()
+
+          def writeFile(name: String, schema: MessageType)(rows: Seq[Group]): DataFile = {
+            val path = new Path(dir.toURI.toString, name)
+            val writer =
+              ExampleParquetWriter.builder(path).withConf(conf).withType(schema).build()
+            try rows.foreach(writer.write)
+            finally writer.close()
+            val reader = ParquetFileReader.open(HadoopInputFile.fromPath(path, conf))
+            try assert(reader.getFooter.getFileMetaData.getSchema == schema)
+            finally reader.close()
+            DataFiles
+              .builder(table.spec())
+              .withInputFile(table.io().newInputFile(path.toString))
+              .withRecordCount(rows.size)
+              .build()
+          }
+
+          val id = table.schema().findField("id").fieldId()
+          val idName = if (withIds) "id" else "legacy_id"
+          val scoreName = if (withIds) "score" else "legacy_score"
+          def fieldId(id: Int): String = if (withIds) s" = $id" else ""
+          val unrelated = if (withIds) "optional int32 unrelated;" else ""
+          val oldSchema = MessageTypeParser.parseMessageType(s"""
+            |message old_file {
+            |  required int32 $idName${fieldId(id)};
+            |  $unrelated
+            |}
+            |""".stripMargin)
+          val oldFile = writeFile("old.parquet", oldSchema)(
+            Seq(new SimpleGroupFactory(oldSchema).newGroup().append(idName, 1)))
+          table.newAppend().appendFile(oldFile).commit()
+
+          table
+            .updateSchema()
+            .addColumn("score", Types.IntegerType.get(), Expressions.lit(7))
+            .commit()
+          table.refresh()
+          val scoreId = table.schema().findField("score").fieldId()
+          val schema = MessageTypeParser.parseMessageType(s"""
+            |message imported {
+            |  required int32 $idName${fieldId(id)};
+            |  optional int32 $scoreName${fieldId(scoreId)};
+            |  $unrelated
+            |}
+            |""".stripMargin)
+          val groups = new SimpleGroupFactory(schema)
+          val dataFile = writeFile("new.parquet", schema)(
+            Seq(
+              groups.newGroup().append(idName, 2).append(scoreName, 99),
+              groups.newGroup().append(idName, 3)))
+          table.newAppend().appendFile(dataFile).commit()
+          assert(!table.properties().containsKey(TableProperties.DEFAULT_NAME_MAPPING))
+          sql(s"refresh table $tableName")
+
+          withSQLConf(
+            "spark.auron.enabled" -> "true",
+            "spark.auron.enable.iceberg.scan" -> "true") {
+            val queries = Seq(
+              s"select id from $tableName" -> Seq(Row(1), Row(2), Row(3)),
+              s"select id, score from $tableName" -> Seq(Row(1, 7), Row(2, 99), Row(3, null)),
+              s"select score from $tableName" -> Seq(Row(7), Row(99), Row(null)),
+              s"select id from $tableName where score = 99" -> Seq(Row(2)),
+              s"select id from $tableName where score = 7" -> Seq(Row(1)),
+              s"select id from $tableName where score is null" -> Seq(Row(3)))
+            for (pageFiltering <- Seq("false", "true")) {
+              withSQLConf("spark.auron.parquet.enable.pageFiltering" -> pageFiltering) {
+                for ((query, expected) <- queries) {
+                  val df = sql(query)
+                  checkAnswer(df, expected)
+                  val scan = executedNativeIcebergTableScanExec(df, tableName)
+                  assert(scan.staticPlan.scanTasks.exists(_.location == dataFile.location()))
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  test("iceberg native parquet scan preserves date and decimal initial default types") {
+    val tableName = "local.db.t_typed_initial_defaults"
+    withTable(tableName) {
+      sql(s"""create table $tableName (id int) using iceberg
+             |tblproperties ('format-version' = '3', 'write.format.default' = 'parquet')
+             |""".stripMargin)
+      sql(s"insert into $tableName values (1)")
+      Spark3Util
+        .loadIcebergTable(spark, tableName)
+        .updateSchema()
+        .addRequiredColumn("day", Types.DateType.get(), Expressions.lit("2024-01-15"))
+        .addColumn(
+          "amount",
+          Types.DecimalType.of(10, 2),
+          Expressions.lit(new java.math.BigDecimal("12.34")))
+        .commit()
+      sql(s"refresh table $tableName")
+      sql(s"insert into $tableName values (2, date '2024-01-16', null)")
+      withSQLConf("spark.auron.enabled" -> "true", "spark.auron.enable.iceberg.scan" -> "true") {
+        val projected = sql(s"select id, day, amount from $tableName")
+        checkAnswer(
+          projected,
+          Seq(
+            Row(1, java.sql.Date.valueOf("2024-01-15"), new java.math.BigDecimal("12.34")),
+            Row(2, java.sql.Date.valueOf("2024-01-16"), null)))
+        executedNativeIcebergTableScanExec(projected)
+        val filtered =
+          sql(s"select id from $tableName where day = date '2024-01-15' and amount = 12.34")
+        checkAnswer(filtered, Seq(Row(1)))
+        executedNativeIcebergTableScanExec(filtered)
       }
     }
   }
