@@ -13,13 +13,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::{str::FromStr, sync::Arc};
+use std::{fmt::Write as _, str::FromStr, sync::Arc};
 
 use arrow::{array::*, datatypes::*};
 use bigdecimal::BigDecimal;
 use chrono::Datelike;
 use datafusion::common::Result;
-use num::{Bounded, FromPrimitive, Integer, Signed};
+use num::{Bounded, Float, FromPrimitive, Integer, Signed};
 
 use crate::df_execution_err;
 
@@ -111,6 +111,12 @@ pub fn cast_impl(
                     .map(|value| value.map(|value| if value { "true" } else { "false" }))
                     .collect::<StringArray>(),
             )
+        }
+        (&DataType::Float32, &DataType::Utf8) => {
+            cast_float_to_string(array.as_primitive::<Float32Type>())
+        }
+        (&DataType::Float64, &DataType::Utf8) => {
+            cast_float_to_string(array.as_primitive::<Float64Type>())
         }
         (&DataType::List(_), DataType::List(to_field)) => {
             let list = as_list_array(array);
@@ -340,6 +346,143 @@ pub fn cast_impl(
             arrow::compute::kernels::cast::cast(array, cast_type)?
         }
     })
+}
+
+fn cast_float_to_string<T>(array: &PrimitiveArray<T>) -> ArrayRef
+where
+    T: ArrowPrimitiveType,
+    T::Native: ryu::Float + Float + std::fmt::UpperExp,
+{
+    let mut builder = StringBuilder::with_capacity(array.len(), array.len() * 8);
+    let mut ryu_buf = ryu::Buffer::new();
+    let mut scratch = String::with_capacity(32);
+
+    for value in array.iter() {
+        match value {
+            Some(v) => {
+                format_java_float(v, &mut ryu_buf, &mut scratch);
+                builder.append_value(&scratch);
+            }
+            None => builder.append_null(),
+        }
+    }
+    Arc::new(builder.finish())
+}
+
+fn format_java_float<F>(v: F, ryu_buf: &mut ryu::Buffer, out: &mut String)
+where
+    F: ryu::Float + Float + std::fmt::UpperExp,
+{
+    out.clear();
+    if v.is_nan() {
+        out.push_str("NaN");
+        return;
+    }
+    if v.is_infinite() {
+        out.push_str(if v.is_sign_negative() {
+            "-Infinity"
+        } else {
+            "Infinity"
+        });
+        return;
+    }
+    if v.is_zero() {
+        out.push_str(if v.is_sign_negative() { "-0.0" } else { "0.0" });
+        return;
+    }
+
+    let raw = ryu_buf.format_finite(v);
+    let body = raw.strip_prefix('-').unwrap_or(raw);
+    let (mantissa_str, raw_exp) = match body.split_once('e') {
+        Some((m, e)) => (m, parse_i32_ascii(e)),
+        None => (body, 0),
+    };
+
+    let mut digits = [0u8; 24];
+    let mut len = 0usize;
+    let mut dot_pos: Option<usize> = None;
+    for b in mantissa_str.bytes() {
+        if b == b'.' {
+            dot_pos = Some(len);
+        } else {
+            digits[len] = b;
+            len += 1;
+        }
+    }
+    let int_digits = dot_pos.unwrap_or(len) as i32;
+    let Some(first_nz) = digits[..len].iter().position(|&b| b != b'0') else {
+        out.push_str(if v.is_sign_negative() { "-0.0" } else { "0.0" });
+        return;
+    };
+    let last_nz = digits[..len]
+        .iter()
+        .rposition(|&b| b != b'0')
+        .unwrap_or(first_nz);
+    let sig = &digits[first_nz..=last_nz];
+    let exp = raw_exp + int_digits - 1 - first_nz as i32;
+
+    // Java's Float/Double.toString requires at least one fractional digit, so on tiny
+    // subnormals whose shortest decimal has length 1 (e.g. Float.MIN_VALUE = 1.4E-45,
+    // Double.MIN_VALUE = 4.9E-324), it chooses the closest 2-digit decimal.
+    if sig.len() == 1 && !v.is_normal() {
+        let _ = write!(out, "{v:.1E}");
+        return;
+    }
+
+    if v.is_sign_negative() {
+        out.push('-');
+    }
+
+    let n = sig.len() as i32;
+    if (-3..0).contains(&exp) {
+        out.push_str("0.");
+        for _ in 0..(-exp - 1) {
+            out.push('0');
+        }
+        push_ascii_bytes(out, sig);
+    } else if (0..7).contains(&exp) {
+        let int_len = exp + 1;
+        if int_len >= n {
+            push_ascii_bytes(out, sig);
+            for _ in n..int_len {
+                out.push('0');
+            }
+            out.push_str(".0");
+        } else {
+            let split = int_len as usize;
+            push_ascii_bytes(out, &sig[..split]);
+            out.push('.');
+            push_ascii_bytes(out, &sig[split..]);
+        }
+    } else {
+        out.push(sig[0] as char);
+        out.push('.');
+        if sig.len() == 1 {
+            out.push('0');
+        } else {
+            push_ascii_bytes(out, &sig[1..]);
+        }
+        out.push('E');
+        let _ = write!(out, "{exp}");
+    }
+}
+
+fn parse_i32_ascii(s: &str) -> i32 {
+    let (neg, bytes) = match s.as_bytes().split_first() {
+        Some((&b'-', rest)) => (true, rest),
+        _ => (false, s.as_bytes()),
+    };
+    let mut val = 0i32;
+    for &b in bytes {
+        val = val * 10 + (b - b'0') as i32;
+    }
+    if neg { -val } else { val }
+}
+
+fn push_ascii_bytes(out: &mut String, bytes: &[u8]) {
+    for &b in bytes {
+        out.push(b as char);
+    }
 }
 
 fn to_plain_string_array(array: &dyn Array) -> ArrayRef {
@@ -1098,6 +1241,155 @@ mod test {
         assert_eq!(
             as_string_array(&casted),
             &StringArray::from_iter(vec![Some("{1 -> {x, true}, 2 -> {y, null}}")])
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_float64_to_string() -> Result<()> {
+        let cases: Vec<(Option<f64>, Option<&str>)> = vec![
+            (None, None),
+            (Some(0.0), Some("0.0")),
+            (Some(-0.0), Some("-0.0")),
+            (Some(f64::NAN), Some("NaN")),
+            (Some(f64::from_bits(0xfff8_0000_0000_0000)), Some("NaN")),
+            (Some(f64::INFINITY), Some("Infinity")),
+            (Some(f64::NEG_INFINITY), Some("-Infinity")),
+            (Some(1e-3), Some("0.001")),
+            (Some(-1e-3), Some("-0.001")),
+            (
+                Some(f64::from_bits(0x3f50_624d_d2f1_a9fb)),
+                Some("9.999999999999998E-4"),
+            ),
+            (Some(1e-4), Some("1.0E-4")),
+            (Some(-1e-4), Some("-1.0E-4")),
+            (Some(0.1), Some("0.1")),
+            (Some(1.0), Some("1.0")),
+            (Some(123.456), Some("123.456")),
+            (Some(-123.456), Some("-123.456")),
+            (Some(1e6), Some("1000000.0")),
+            (Some(9_999_999.0), Some("9999999.0")),
+            (
+                Some(f64::from_bits(0x4163_12cf_ffff_ffff)),
+                Some("9999999.999999998"),
+            ),
+            (Some(1e7), Some("1.0E7")),
+            (Some(-1e7), Some("-1.0E7")),
+            (Some(1.23456785e7), Some("1.23456785E7")),
+            (Some(1e20), Some("1.0E20")),
+            (Some(1e23), Some("1.0E23")),
+            (Some(f64::MAX), Some("1.7976931348623157E308")),
+            (Some(f64::MIN_POSITIVE), Some("2.2250738585072014E-308")),
+            (Some(f64::from_bits(1)), Some("4.9E-324")),
+            (Some(-f64::from_bits(1)), Some("-4.9E-324")),
+            (Some(f64::from_bits(2)), Some("9.9E-324")),
+            (Some(f64::from_bits(20)), Some("9.9E-323")),
+            (
+                Some(f64::from_bits(0xc314_662c_79a0_f4f1)),
+                Some("-1.4354601848497242E15"),
+            ),
+        ];
+
+        let input: ArrayRef = Arc::new(Float64Array::from_iter(cases.iter().map(|(v, _)| *v)));
+        let expected = StringArray::from_iter(cases.iter().map(|(_, s)| *s));
+        let casted = cast(&input, &DataType::Utf8)?;
+        assert_eq!(as_string_array(&casted), &expected);
+
+        let sliced = cast(&input.slice(5, 6), &DataType::Utf8)?;
+        assert_eq!(
+            as_string_array(&sliced),
+            as_string_array(&expected.slice(5, 6))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_float32_to_string() -> Result<()> {
+        let cases: Vec<(Option<f32>, Option<&str>)> = vec![
+            (None, None),
+            (Some(0.0), Some("0.0")),
+            (Some(-0.0), Some("-0.0")),
+            (Some(f32::NAN), Some("NaN")),
+            (Some(f32::from_bits(0xffc0_0000)), Some("NaN")),
+            (Some(f32::INFINITY), Some("Infinity")),
+            (Some(f32::NEG_INFINITY), Some("-Infinity")),
+            (Some(1e-3), Some("0.001")),
+            (Some(f32::from_bits(0x3a83_126e)), Some("9.999999E-4")),
+            (Some(1e-4), Some("1.0E-4")),
+            (Some(-1e-4), Some("-1.0E-4")),
+            (Some(123.456), Some("123.456")),
+            (Some(9_999_999.0), Some("9999999.0")),
+            (Some(1e7), Some("1.0E7")),
+            (Some(-1e7), Some("-1.0E7")),
+            (Some(1e20), Some("1.0E20")),
+            (Some(f32::MAX), Some("3.4028235E38")),
+            (Some(f32::MIN_POSITIVE), Some("1.1754944E-38")),
+            (Some(f32::from_bits(1)), Some("1.4E-45")),
+            (Some(-f32::from_bits(1)), Some("-1.4E-45")),
+            (Some(f32::from_bits(2)), Some("2.8E-45")),
+            (Some(f32::from_bits(7)), Some("9.8E-45")),
+            (Some(f32::from_bits(71)), Some("9.9E-44")),
+            (Some(f32::from_bits(0x49da_4a62)), Some("1788236.2")),
+        ];
+
+        let input: ArrayRef = Arc::new(Float32Array::from_iter(cases.iter().map(|(v, _)| *v)));
+        let expected = StringArray::from_iter(cases.iter().map(|(_, s)| *s));
+        let casted = cast(&input, &DataType::Utf8)?;
+        assert_eq!(as_string_array(&casted), &expected);
+        Ok(())
+    }
+
+    #[test]
+    fn test_float_in_struct_and_map_to_string() -> Result<()> {
+        let f32_col = Float32Array::from(vec![Some(1e7), Some(f32::INFINITY), None]);
+        let f64_col = Float64Array::from(vec![Some(1e-4), None, Some(f64::NEG_INFINITY)]);
+        let struct_array: ArrayRef = Arc::new(StructArray::from(vec![
+            (
+                Arc::new(Field::new("f", DataType::Float32, true)),
+                Arc::new(f32_col) as ArrayRef,
+            ),
+            (
+                Arc::new(Field::new("d", DataType::Float64, true)),
+                Arc::new(f64_col) as ArrayRef,
+            ),
+        ]));
+        let casted_struct = cast(&struct_array, &DataType::Utf8)?;
+        assert_eq!(
+            as_string_array(&casted_struct),
+            &StringArray::from_iter(vec![
+                Some("{1.0E7, 1.0E-4}"),
+                Some("{Infinity, null}"),
+                Some("{null, -Infinity}"),
+            ])
+        );
+
+        let key_field = Arc::new(Field::new("key", DataType::Float64, false));
+        let value_field = Arc::new(Field::new("value", DataType::Float32, true));
+        let entries_field = Arc::new(Field::new(
+            "entries",
+            DataType::Struct(Fields::from(vec![
+                key_field.as_ref().clone(),
+                value_field.as_ref().clone(),
+            ])),
+            false,
+        ));
+        let entries = StructArray::from(vec![
+            (
+                key_field,
+                Arc::new(Float64Array::from(vec![1e7, f64::NEG_INFINITY])) as ArrayRef,
+            ),
+            (
+                value_field,
+                Arc::new(Float32Array::from(vec![Some(1e-4), None])) as ArrayRef,
+            ),
+        ]);
+        let offsets = arrow::buffer::OffsetBuffer::new(vec![0i32, 2].into());
+        let map_array: ArrayRef =
+            Arc::new(MapArray::new(entries_field, offsets, entries, None, false));
+        let casted_map = cast(&map_array, &DataType::Utf8)?;
+        assert_eq!(
+            as_string_array(&casted_map),
+            &StringArray::from_iter(vec![Some("{1.0E7 -> 1.0E-4, -Infinity -> null}")])
         );
         Ok(())
     }
