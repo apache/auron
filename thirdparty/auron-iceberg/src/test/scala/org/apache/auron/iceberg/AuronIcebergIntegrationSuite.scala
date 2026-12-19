@@ -42,7 +42,7 @@ import org.apache.spark.sql.{DataFrame, Row}
 import org.apache.spark.sql.auron.AuronColumnarOverrides
 import org.apache.spark.sql.auron.iceberg.{IcebergConvertProvider, IcebergScanSupport}
 import org.apache.spark.sql.catalyst.CatalystTypeConverters
-import org.apache.spark.sql.catalyst.expressions.{Add, Alias, And, Attribute, EqualTo, Expression, GreaterThan, In, Literal, Not, Or, Rand}
+import org.apache.spark.sql.catalyst.expressions.{Add, Alias, And, Attribute, EqualTo, Expression, GreaterThan, In, InSet, Literal, Not, Or, Rand}
 import org.apache.spark.sql.catalyst.trees.TreeNodeTag
 import org.apache.spark.sql.execution.{FilterExec, FormattedMode, ProjectExec, SparkPlan}
 import org.apache.spark.sql.execution.ExplainUtils.collectFirst
@@ -1372,6 +1372,26 @@ class AuronIcebergIntegrationSuite
           Or(
             EqualTo(attributes("_commit_snapshot_id"), Literal(firstSnapshotId)),
             EqualTo(attributes("_commit_snapshot_id"), Literal(secondSnapshotId))),
+        expectedTaskCount = 2)
+      checkPlan(
+        attributes =>
+          Or(
+            InSet(attributes("_change_ordinal"), Set[Any](0)),
+            EqualTo(Literal(firstSnapshotId), attributes("_commit_snapshot_id"))),
+        expectedTaskCount = 1)
+      checkPlan(
+        attributes =>
+          Or(
+            EqualTo(attributes("_change_ordinal"), Literal(0)),
+            EqualTo(attributes("_commit_snapshot_id").newInstance(), Literal(secondSnapshotId))),
+        expectedTaskCount = 3)
+      checkPlan(
+        attributes =>
+          Or(
+            And(
+              EqualTo(attributes("_change_ordinal"), Literal(0)),
+              EqualTo(attributes("id"), Literal(1))),
+            EqualTo(attributes("_change_ordinal"), Literal(1))),
         expectedTaskCount = 3)
       checkPlan(
         attributes => Not(EqualTo(attributes("_commit_snapshot_id"), Literal(firstSnapshotId))),
@@ -1618,11 +1638,64 @@ class AuronIcebergIntegrationSuite
       assert(deleteTasks.size == 2)
       assert(deleteTasks.forall(_.existingDeletes().isEmpty))
 
+      withTempView("t_changelog_events") {
+        // Restore the default optimizer rules excluded by Spark's test session.
+        withSQLConf("spark.sql.optimizer.excludedRules" -> "") {
+          rawChangelog(tableName, startSnapshotId, endSnapshotId)
+            .createOrReplaceTempView("t_changelog_events")
+          // Rewriting EXISTS after V2 pushdown leaves the OR above the scan. Iceberg 1.10.1
+          // can reject direct filters on changelog metadata during scan planning.
+          val df = checkSparkAnswerAndOperator("""
+              |select c.id, c._change_type, c._change_ordinal, c._commit_snapshot_id
+              |from t_changelog_events c
+              |where exists (
+              |  select 1 from values (1), (2), (3) as w(id)
+              |  where w.id = c.id and (c._change_type = 'INSERT' or c._change_ordinal = 0)
+              |)
+              |""".stripMargin)
+          val nativeScan = executedNativeIcebergTableScanExec(df)
+          assert(nativeScan.staticPlan.scanTasks.size == 2)
+          assert(nativeScan.metrics("numFiles").value == 2L)
+          checkAnswer(
+            df,
+            Seq(
+              Row(1, "DELETE", 0, firstDeleteSnapshotId),
+              Row(3, "INSERT", 1, insertSnapshotId)))
+        }
+      }
+
       val firstDelete = Row(1, 1, "DELETE", 0, firstDeleteSnapshotId)
       val insert = Row(3, 3, "INSERT", 1, insertSnapshotId)
       val otherInsert = Row(4, 3, "INSERT", 1, insertSnapshotId)
       val secondDelete = Row(2, 2, "DELETE", 2, endSnapshotId)
       val cases: Seq[(Map[String, Attribute] => Expression, Seq[Row], Int)] = Seq(
+        (
+          attributes =>
+            Or(
+              In(
+                attributes("_change_ordinal"),
+                Seq(Literal(1), Literal.create(null, IntegerType))),
+              And(
+                EqualTo(attributes("_change_type"), Literal("DELETE")),
+                EqualTo(attributes("_change_ordinal"), Literal(0)))),
+          Seq(firstDelete, insert, otherInsert),
+          2),
+        (
+          attributes =>
+            Or(
+              EqualTo(attributes("_change_ordinal"), Literal(-1)),
+              EqualTo(attributes("_commit_snapshot_id"), Literal(startSnapshotId))),
+          Seq.empty,
+          0),
+        (
+          attributes =>
+            And(
+              EqualTo(attributes("_change_type"), Literal("DELETE")),
+              Or(
+                EqualTo(attributes("_change_ordinal"), Literal(1)),
+                EqualTo(attributes("id"), Literal(2)))),
+          Seq(secondDelete),
+          2),
         (
           attributes => EqualTo(attributes("_change_type"), Literal("DELETE")),
           Seq(firstDelete, secondDelete),
@@ -2130,16 +2203,21 @@ class AuronIcebergIntegrationSuite
          |""".stripMargin)
   }
 
-  private def rawChangelogScan(
+  private def rawChangelog(
       tableName: String,
       startSnapshotId: Long,
-      endSnapshotId: Long): BatchScanExec = {
+      endSnapshotId: Long): DataFrame = {
     spark.read
       .option("start-snapshot-id", startSnapshotId)
       .option("end-snapshot-id", endSnapshotId)
       .table(s"$tableName.changes")
-      .queryExecution
-      .sparkPlan
+  }
+
+  private def rawChangelogScan(
+      tableName: String,
+      startSnapshotId: Long,
+      endSnapshotId: Long): BatchScanExec = {
+    rawChangelog(tableName, startSnapshotId, endSnapshotId).queryExecution.sparkPlan
       .collectFirst {
         case scan: BatchScanExec if isChangelogScan(scan.scan) => scan
       }
