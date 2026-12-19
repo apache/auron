@@ -912,8 +912,7 @@ fn augment_join_params_with_row_num(
     probe_side: JoinSide,
 ) -> (JoinParams, usize) {
     let mut augmented = join_params.clone();
-    let is_dual_block =
-        !augmented.projection.left.is_empty() && !augmented.projection.right.is_empty();
+    let is_dual_block = matches!(augmented.join_type, Inner | Left | Right | Full);
 
     match probe_side {
         JoinSide::Left => {
@@ -1915,6 +1914,53 @@ mod fuzztest {
             }
         }
         out
+    }
+
+    #[tokio::test]
+    async fn hybrid_join_reserved_order_with_right_only_projection() -> Result<()> {
+        MemManager::init(10_000_000);
+        let left = RecordBatch::try_from_iter([(
+            "lk",
+            Arc::new(Int32Array::from(vec![2, 1, 3])) as ArrayRef,
+        )])?;
+        let right = batch_for_lazy_chain("r", vec![1, 2, 3], vec![100, 200, 300])?;
+        let schema = Arc::new(
+            build_join_schema(
+                &left.schema(),
+                &right.schema(),
+                &datafusion::common::JoinType::Inner,
+            )
+            .0,
+        );
+        let right_key = Arc::new(Column::new("rk", 0)) as PhysicalExprRef;
+        let built = build_bucketed_groups(
+            right,
+            right_key.clone(),
+            1,
+            false,
+            &mut rand::rngs::StdRng::seed_from_u64(0),
+        )?;
+        let join = BroadcastJoinExec::try_new(
+            schema.clone(),
+            memory(left),
+            built,
+            vec![(Arc::new(Column::new("lk", 0)), right_key)],
+            JoinType::Inner,
+            JoinSide::Right,
+            true,
+            None,
+            false,
+            None,
+        )?
+        .with_required_reserved_order(true);
+        let stream = join.execute_with_projection(0, SessionContext::new().task_ctx(), vec![2])?;
+        assert_eq!(stream.schema().as_ref(), &schema.project(&[2])?);
+        let batches = collect(stream).await?;
+        assert_eq!(
+            extract_i32_col(&batches, "rv"),
+            vec![Some(200), Some(100), Some(300)]
+        );
+        Ok(())
     }
 
     /// Verify that a forced hybrid join with `required_reserved_order`
