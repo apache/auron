@@ -48,9 +48,11 @@ import org.apache.spark.sql.execution.{FilterExec, FormattedMode, ProjectExec, S
 import org.apache.spark.sql.execution.ExplainUtils.collectFirst
 import org.apache.spark.sql.execution.adaptive.{AdaptiveSparkPlanExec, QueryStageExec}
 import org.apache.spark.sql.execution.auron.plan.NativeIcebergTableScanExec
+import org.apache.spark.sql.execution.datasources.FilePartition
 import org.apache.spark.sql.execution.datasources.v2.BatchScanExec
 import org.apache.spark.sql.execution.ui.SparkListenerDriverAccumUpdates
 import org.apache.spark.sql.types.{DecimalType, DoubleType, FloatType, IntegerType, LongType}
+import org.scalatest.time.{Seconds, Span}
 
 class AuronIcebergIntegrationSuite
     extends org.apache.spark.sql.QueryTest
@@ -236,11 +238,18 @@ class AuronIcebergIntegrationSuite
     }
   }
 
-  test("iceberg native scan exposes file scan driver metrics") {
-    withTable("local.db.t_metrics") {
-      sql("create table local.db.t_metrics using iceberg as select 1 as id, 'a' as v")
-      withSQLConf("spark.sql.adaptive.enabled" -> "false") {
-        checkNativeScanMetrics(sql("select * from local.db.t_metrics"), Seq(Row(1, "a")), 1L, 1L)
+  for (format <- Seq("parquet", "orc")) {
+    test(s"iceberg native $format scan exposes file scan driver metrics") {
+      withTable("local.db.t_metrics") {
+        sql(s"""CREATE TABLE local.db.t_metrics USING iceberg
+               |TBLPROPERTIES ('write.format.default' = '$format')
+               |AS SELECT 1 AS id, 'a' AS v""".stripMargin)
+        withSQLConf("spark.sql.adaptive.enabled" -> "false") {
+          val df = sql("select * from local.db.t_metrics")
+          checkNativeScanMetrics(df, Seq(Row(1, "a")), 1L, 1L)
+          // Spark resets SQL metrics between actions on the same plan.
+          checkNativeScanMetrics(df, Seq(Row(1, "a")), 1L, 1L)
+        }
       }
     }
   }
@@ -369,10 +378,7 @@ class AuronIcebergIntegrationSuite
             |  'format-version' = '2'
             |)
             |""".stripMargin)
-      val df = sql("select * from local.db.t_empty")
-      checkAnswer(df, Seq.empty)
-      val plan = df.queryExecution.executedPlan.toString()
-      assert(plan.contains("NativeIcebergTableScan"))
+      checkNativeScanMetrics(sql("select * from local.db.t_empty"), Seq.empty, 0L, 0L)
     }
   }
 
@@ -498,7 +504,8 @@ class AuronIcebergIntegrationSuite
             |where d.id = 1
             |""".stripMargin)
 
-        checkNativeDppScan(df, Seq.empty[Row], "t_dpp_empty_fact", 0L, 0L)
+        val scan = checkNativeDppScan(df, Seq.empty[Row], "t_dpp_empty_fact", 0L, 0L)
+        assert(scan.metrics("plannedScanRangeBytes").value == 0L)
       }
     }
   }
@@ -2182,22 +2189,11 @@ class AuronIcebergIntegrationSuite
       expectedFiles: Long,
       expectedPartitions: Long,
       tableName: String = ""): Unit = {
-    val nativeScan = executedNativeIcebergTableScanExec(df, tableName)
-    val metricIds = Map(
-      "numPartitions" -> nativeScan.metrics("numPartitions").id,
-      "numFiles" -> nativeScan.metrics("numFiles").id)
-    val driverMetricUpdates = new ConcurrentLinkedQueue[(Long, Long)]()
-    val driverMetricUpdatesPosted = new CountDownLatch(1)
+    val driverMetricUpdates = new ConcurrentLinkedQueue[Set[(Long, Long)]]()
     val listener = new SparkListener {
       override def onOtherEvent(event: SparkListenerEvent): Unit = event match {
         case SparkListenerDriverAccumUpdates(_, updates) =>
-          updates.foreach { case (metricId, value) =>
-            driverMetricUpdates.add(metricId -> value)
-          }
-          val updatedMetricIds = driverMetricUpdates.iterator().asScala.map(_._1).toSet
-          if (metricIds.values.forall(updatedMetricIds.contains)) {
-            driverMetricUpdatesPosted.countDown()
-          }
+          driverMetricUpdates.add(updates.toSet)
         case _ =>
       }
     }
@@ -2205,17 +2201,32 @@ class AuronIcebergIntegrationSuite
     spark.sparkContext.addSparkListener(listener)
     try {
       checkAnswer(df, expected)
-      assert(driverMetricUpdatesPosted.await(30, TimeUnit.SECONDS))
+      // AQE may materialize the native scan only after the query runs.
+      val nativeScan = executedNativeIcebergTableScanExec(df, tableName)
+      val plannedBytes = nativeScan.metrics("plannedScanRangeBytes")
+      assert(plannedBytes.name.contains("Native.planned_scan_range_bytes"))
+      assert(plannedBytes.metricType == "size")
+      val bytesAfterScan = plannedBytes.value
+      val rdd = nativeScan.executeNative()
+      assert(rdd.getNumPartitions == expectedPartitions)
+      val expectedBytes = rdd.partitions.iterator
+        .flatMap(_.asInstanceOf[FilePartition].files.iterator)
+        .map(_.length)
+        .sum
+      assert(bytesAfterScan == expectedBytes)
+      assert(plannedBytes.value == expectedBytes)
+      assert(nativeScan.metrics("numFiles").value == expectedFiles)
+      assert(nativeScan.metrics("numPartitions").value == expectedPartitions)
+      val expectedUpdate = Set(
+        nativeScan.metrics("numFiles").id -> expectedFiles,
+        nativeScan.metrics("numPartitions").id -> expectedPartitions,
+        plannedBytes.id -> expectedBytes)
+      eventually(timeout(Span(30, Seconds))) {
+        assert(driverMetricUpdates.asScala.exists(expectedUpdate.subsetOf))
+      }
     } finally {
       spark.sparkContext.removeSparkListener(listener)
     }
-
-    assert(nativeScan.metrics("numFiles").value == expectedFiles)
-    assert(nativeScan.metrics("numPartitions").value == expectedPartitions)
-    assert(nativeScan.executeNative().getNumPartitions == expectedPartitions)
-    val driverMetricValues = driverMetricUpdates.iterator().asScala.toMap
-    assert(driverMetricValues(metricIds("numFiles")) == expectedFiles)
-    assert(driverMetricValues(metricIds("numPartitions")) == expectedPartitions)
   }
 
   private def checkNativeDppScan(
