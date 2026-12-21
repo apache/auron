@@ -30,6 +30,7 @@ import org.apache.iceberg.data.{GenericAppenderFactory, GenericRecord, Record}
 import org.apache.iceberg.deletes.PositionDelete
 import org.apache.iceberg.mapping.{MappingUtil, NameMappingParser}
 import org.apache.iceberg.spark.Spark3Util
+import org.apache.iceberg.spark.source.CountingSparkBatchQueryScan
 import org.apache.parquet.column.ParquetProperties.WriterVersion
 import org.apache.parquet.example.data.simple.SimpleGroupFactory
 import org.apache.parquet.hadoop.ParquetFileReader
@@ -39,7 +40,7 @@ import org.apache.parquet.io.api.Binary
 import org.apache.parquet.schema.MessageTypeParser
 import org.apache.spark.scheduler.{SparkListener, SparkListenerEvent}
 import org.apache.spark.sql.{DataFrame, Row}
-import org.apache.spark.sql.auron.AuronColumnarOverrides
+import org.apache.spark.sql.auron.{AuronColumnarOverrides, AuronConvertStrategy, AuronPlanDiagnostics}
 import org.apache.spark.sql.auron.iceberg.{IcebergConvertProvider, IcebergScanSupport}
 import org.apache.spark.sql.catalyst.CatalystTypeConverters
 import org.apache.spark.sql.catalyst.expressions.{Add, Alias, And, Attribute, EqualTo, Expression, GreaterThan, In, Literal, Not, Or, Rand}
@@ -59,6 +60,10 @@ class AuronIcebergIntegrationSuite
   private val mappingProperty = TableProperties.DEFAULT_NAME_MAPPING
   private val nameMappingFallbackReason =
     "Iceberg name mapping (schema.name-mapping.default) is not supported by native scans."
+  private val deleteFilesFallbackReason =
+    "Iceberg delete files are not supported by native scans."
+  private val mixedFormatsFallbackReason =
+    "Mixed Iceberg data file formats are not supported by native scans: ORC, PARQUET."
 
   test("imported parquet without field IDs remains readable with name mapping") {
     withImportedParquet("local.db.t_mapping_import") { _ =>
@@ -1957,6 +1962,38 @@ class AuronIcebergIntegrationSuite
     }
   }
 
+  test("iceberg snapshot scan reports mixed file formats only for selected files") {
+    val tableName = "local.db.t_mixed_formats"
+    withTable(tableName) {
+      sql(s"create table $tableName (id int, v string) using iceberg partitioned by (id)")
+      sql(s"insert into $tableName values (1, 'parquet')")
+      checkCachedPlanning(tableName, None)
+      sql(s"alter table $tableName set tblproperties ('write.format.default' = 'orc')")
+      sql(s"insert into $tableName values (2, 'orc')")
+
+      val query = s"select * from $tableName"
+      val scan = sql(query).queryExecution.sparkPlan.collectFirst { case s: BatchScanExec =>
+        s
+      }.get
+      val tasks = scan.scan.toBatch.planInputPartitions().toSeq.flatMap(icebergScanTasks)
+      val formats = tasks.collect { case task: FileScanTask => task.file().format() }
+      assert(formats.toSet == Set(FileFormat.PARQUET, FileFormat.ORC), formats)
+      checkScanFallback(query, mixedFormatsFallbackReason)
+      checkCachedPlanning(tableName, Some(mixedFormatsFallbackReason))
+      checkSparkAnswerAndOperator(s"$query where id = 1")
+      checkSparkAnswerAndOperator(s"$query where id = 2")
+
+      assert(IcebergScanSupport.plan(scan).isEmpty)
+      assert(IcebergScanSupport.fallbackReason(scan).contains(mixedFormatsFallbackReason))
+      val copied = IcebergScanSupport.withRuntimeFilters(scan, Seq(Literal(true)))
+      assert(IcebergScanSupport.fallbackReason(copied).isEmpty)
+      assert(IcebergScanSupport.plan(copied, useRuntimeFilters = true).isEmpty)
+      assert(IcebergScanSupport.fallbackReason(copied).isEmpty)
+      assert(IcebergScanSupport.plan(copied).isEmpty)
+      assert(IcebergScanSupport.fallbackReason(copied).contains(mixedFormatsFallbackReason))
+    }
+  }
+
   test("iceberg changelog scan falls back for mixed file formats") {
     withTable("local.db.t_changelog_mixed_formats") {
       withTempView("t_changelog_mixed_formats_changes") {
@@ -1986,24 +2023,13 @@ class AuronIcebergIntegrationSuite
             |from t_changelog_mixed_formats_changes
             |order by id
             |""".stripMargin
-        var expected: Seq[Row] = Nil
-        withSQLConf("spark.auron.enabled" -> "false") {
-          expected = sql(query).collect().toSeq
-        }
         val changelogTasks = changelogScanTasks(query)
         assert(changelogTasks.forall(_.isInstanceOf[AddedRowsScanTask]), changelogTasks)
         val formats = changelogTasks.collect { case task: AddedRowsScanTask =>
           task.file().format()
         }
         assert(formats.toSet == Set(FileFormat.PARQUET, FileFormat.ORC), formats)
-        withSQLConf(
-          "spark.auron.enabled" -> "true",
-          "spark.auron.enable.iceberg.scan" -> "true") {
-          val df = sql(query)
-          checkAnswer(df, expected)
-          val plan = df.queryExecution.executedPlan.toString()
-          assert(!plan.contains("NativeIcebergTableScan"))
-        }
+        checkScanFallback(query, mixedFormatsFallbackReason)
       }
     }
   }
@@ -2047,8 +2073,9 @@ class AuronIcebergIntegrationSuite
             |  'write.delete.mode' = 'merge-on-read'
             |)
             |""".stripMargin)
-      sql("insert into local.db.t_delete values (1, 'a'), (2, 'b')")
+      sql("insert into local.db.t_delete values (1, 'a')")
       addPositionDeleteFile("local.db.t_delete")
+      sql("insert into local.db.t_delete values (2, 'b')")
       val icebergTable = Spark3Util.loadIcebergTable(spark, "local.db.t_delete")
       val scanTasks = icebergTable.newScan().planFiles()
       val hasDeletes =
@@ -2061,10 +2088,12 @@ class AuronIcebergIntegrationSuite
           scanTasks.close()
         }
       assert(hasDeletes)
-      val df = sql("select * from local.db.t_delete")
-      df.collect()
-      val plan = df.queryExecution.executedPlan.toString()
-      assert(!plan.contains("NativeIcebergTableScan"))
+      val query = "select * from local.db.t_delete"
+      checkAnswer(checkScanFallback(query, deleteFilesFallbackReason), Seq(Row(2, "b")))
+      checkCachedPlanning("local.db.t_delete", Some(deleteFilesFallbackReason))
+      sql("alter table local.db.t_delete set tblproperties ('write.format.default' = 'orc')")
+      sql("insert into local.db.t_delete values (3, 'c')")
+      checkScanFallback(query, deleteFilesFallbackReason)
     }
   }
 
@@ -2173,6 +2202,45 @@ class AuronIcebergIntegrationSuite
         assert(plan.contains("BatchScan"), plan)
       }
     }
+    df
+  }
+
+  private def checkCachedPlanning(tableName: String, expectedReason: Option[String]): Unit = {
+    val table = Spark3Util.loadIcebergTable(spark, tableName)
+    val countingScan = new CountingSparkBatchQueryScan(spark, table)
+    val scan = sql(s"select * from $tableName").queryExecution.sparkPlan.collectFirst {
+      case s: BatchScanExec => s.copy(scan = countingScan)
+    }.get
+    val provider = new IcebergConvertProvider()
+    assert(IcebergScanSupport.fallbackReason(scan).isEmpty)
+    assert(countingScan.partitionPlans == 0)
+    // With no runtime filters, both calls must share the base plan and its reason.
+    assert(scan.runtimeFilters.isEmpty)
+    val plan = IcebergScanSupport.plan(scan, useRuntimeFilters = true)
+    assert(plan.isEmpty == expectedReason.isDefined)
+    assert(countingScan.partitionPlans == 1)
+    for (_ <- 1 to 2) {
+      assert(IcebergScanSupport.plan(scan) == plan)
+      assert(IcebergScanSupport.fallbackReason(scan) == expectedReason)
+      assert(provider.isSupported(scan))
+      expectedReason.foreach { reason =>
+        assert(intercept[AssertionError](provider.convert(scan)).getMessage == reason)
+      }
+    }
+    assert(countingScan.partitionPlans == 1)
+  }
+
+  private def checkScanFallback(query: String, expectedReason: String): DataFrame = {
+    val df = checkSparkAnswerAndOperator(query, nativeScanExpected = false)
+    val plan = df.queryExecution.executedPlan
+    val scan = collectFirst(plan) { case s: BatchScanExec => s }.get
+    val reason = scan.getTagValue(AuronConvertStrategy.neverConvertReasonTag)
+    assert(reason.contains(expectedReason), s"$reason\n$plan")
+    val nodes = AuronPlanDiagnostics.collect(plan)
+    assert(
+      nodes.exists(n =>
+        n.name == scan.nodeName && n.status == "Fallback" && n.reason == expectedReason),
+      nodes)
     df
   }
 
