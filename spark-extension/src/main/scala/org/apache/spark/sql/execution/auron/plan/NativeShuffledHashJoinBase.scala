@@ -97,6 +97,9 @@ abstract class NativeShuffledHashJoinBase(
       throw new IllegalArgumentException(s"Unknown Join buildSide: $other")
   }
 
+  override def runtimeSize: Option[BigInt] =
+    NativeSupports.joinRuntimeSizeOf(joinType, left, right, leftKeys.nonEmpty)
+
   protected def rewriteKeyExprToLong(exprs: Seq[Expression]): Seq[Expression]
 
   // Keyless joins cannot guarantee the original probe ordering. Hybrid join fallback no

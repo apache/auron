@@ -101,6 +101,9 @@ abstract class NativeSortMergeJoinBase(
   private def nativeJoinFilter =
     condition.map(NativeConverters.convertJoinFilter(_, left.output, right.output))
 
+  override def runtimeSize: Option[BigInt] =
+    NativeSupports.joinRuntimeSizeOf(joinType, left, right, leftKeys.nonEmpty)
+
   // check whether native converting is supported
   nativeSchema
   nativeSortOptions
