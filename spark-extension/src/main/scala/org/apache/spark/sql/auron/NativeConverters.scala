@@ -479,6 +479,19 @@ object NativeConverters extends Logging {
     val buildExtScalarFunction: (String, Seq[Expression], DataType) => PhysicalExprNode =
       this.buildExtScalarFunctionNode(_, _, _, isPruningExpr, fallback)
 
+    def canConvertJsonObject(e: Expression): Boolean =
+      e.children
+        .map(_.dataType) == Seq(StringType, StringType) && e.children(1).isInstanceOf[Literal]
+
+    def buildJsonObject(e: Expression, functionName: String): PhysicalExprNode = {
+      // Share the parsed JSON across Spark and Hive calls on the same input.
+      val parsed = Shims.get.createNativeExprWrapper(
+        buildExtScalarFunction("Spark_ParseJson", e.children.head :: Nil, BinaryType),
+        BinaryType,
+        nullable = false)
+      buildExtScalarFunction(functionName, parsed :: e.children(1) :: Nil, StringType)
+    }
+
     sparkExpr match {
       case e @ (_: Year | _: Month | _: DayOfMonth | _: DayOfYear | _: DayOfWeek | _: WeekOfYear |
           _: Quarter | _: Hour | _: Minute | _: Second | _: LastDay | _: NextDay | _: DateDiff |
@@ -1350,27 +1363,14 @@ object NativeConverters extends Logging {
           _.setSparkPartitionIdExpr(pb.SparkPartitionIdExprNode.newBuilder())
         }
 
-      // hive UDFJson
+      case e: GetJsonObject if udfJsonEnabled && canConvertJsonObject(e) =>
+        buildJsonObject(e, "Spark_GetParsedJsonObject")
+
       case e
-          if udfJsonEnabled && (
-            e.isInstanceOf[GetJsonObject]
-              || getFunctionClassName(e).contains("org.apache.hadoop.hive.ql.udf.UDFJson")
-          )
-            && e.children.map(_.dataType) == Seq(StringType, StringType)
-            && e.children(1).isInstanceOf[Literal] =>
-        // Auron will convert the call to get_json_object(json_str, '$.path') into two function calls:
-        // the first step parse json_str into a JSON object,
-        // the second step extracts the value of path from the JSON object.
-        // The benefit of this approach is that if there are multiple calls,
-        // the JSON object can be reused, which can significantly improve performance.
-        val parsed = Shims.get.createNativeExprWrapper(
-          buildExtScalarFunction("Spark_ParseJson", e.children(0) :: Nil, BinaryType),
-          BinaryType,
-          nullable = false)
-        buildExtScalarFunction(
-          "Spark_GetParsedJsonObject",
-          parsed :: e.children(1) :: Nil,
-          StringType)
+          if udfJsonEnabled && getFunctionClassName(e).contains(
+            "org.apache.hadoop.hive.ql.udf.UDFJson")
+            && canConvertJsonObject(e) =>
+        buildJsonObject(e, "Spark_HiveGetParsedJsonObject")
 
       // hive UDF brickhouse.array_union
       case e

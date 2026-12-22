@@ -9,14 +9,14 @@ Each selected object tracks duplicate sibling keys using their compiled bit posi
 Based on cloudwego/sonic-rs v0.5.10 (7eca25c81884264043eb5434c1fa3fcba49600b1).
 
 diff --git a/src/lib.rs b/src/lib.rs
-index 3a3808e5886a2588f834e8d5c5c24e709a34f433..657a11570f3a743c64f7ae412d252b5053793a4f 100644
+index 3a3808e5886a2588f834e8d5c5c24e709a34f433..8c4b133db70ffe57219e596c35738763c9841043 100644
 --- a/src/lib.rs
 +++ b/src/lib.rs
 @@ -23,6 +23,7 @@ pub use ::faststr::FastStr;
  pub use ::serde::{Deserialize, Serialize};
  #[doc(inline)]
  pub use reader::Read;
-+pub use parser::projection::{get_many_strict, get_many_strict_with};
++pub use parser::projection::{get_many_strict, get_many_strict_with, get_many_strict_with_status};
 
  #[doc(inline)]
  pub use crate::error::{Error, Result};
@@ -60,10 +60,10 @@ index 4fe3710957be827ee312762caf7c2f3ef8a3648c..212637962670a063a39fce55f8e6ed13
          // fast path 1: for nospace or single space
 diff --git a/src/parser/projection.rs b/src/parser/projection.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..116dcf92825a0970c717c807739655745caf84e7
+index 0000000000000000000000000000000000000000..5a4aba1d692b1010c8226d6eab6957f4376b6945
 --- /dev/null
 +++ b/src/parser/projection.rs
-@@ -0,0 +1,250 @@
+@@ -0,0 +1,263 @@
 +// Licensed to the Apache Software Foundation (ASF) under one or more
 +// contributor license agreements.  See the NOTICE file distributed with
 +// this work for additional information regarding copyright ownership.
@@ -127,24 +127,36 @@ index 0000000000000000000000000000000000000000..116dcf92825a0970c717c80773965574
 +    tree: &PointerTree,
 +    keep: impl FnMut(Range<usize>, Option<&str>) -> T,
 +) -> Result<Vec<Option<T>>> {
++    get_many_strict_with_status(json, tree, keep).map(|(values, _)| values)
++}
++
++/// Like `get_many_strict_with`, also reporting whether a requested key repeated
++/// within the same object. Only the first occurrence contributes values.
++pub fn get_many_strict_with_status<T>(
++    json: &str,
++    tree: &PointerTree,
++    keep: impl FnMut(Range<usize>, Option<&str>) -> T,
++) -> Result<(Vec<Option<T>>, bool)> {
 +    let mut buffer = PaddedSliceRead::padded_buffer(json.as_bytes());
 +    let reader = PaddedSliceRead::new(&mut buffer, json.as_bytes());
 +    let mut parser = Parser::new(reader);
 +    let mut output = Selected {
 +        values: (0..tree.size()).map(|_| None).collect(),
 +        keep,
++        duplicate: false,
 +    };
 +    let first = parser
 +        .skip_space()
 +        .ok_or_else(|| parser.error(EofWhileParsing))?;
 +    parser.select(first, &tree.root, &mut output, MAX_DOCUMENT_DEPTH)?;
 +    parser.parse_trailing()?;
-+    Ok(output.values)
++    Ok((output.values, output.duplicate))
 +}
 +
 +struct Selected<T, F> {
 +    values: Vec<Option<T>>,
 +    keep: F,
++    duplicate: bool,
 +}
 +
 +struct Skip {
@@ -239,6 +251,7 @@ index 0000000000000000000000000000000000000000..116dcf92825a0970c717c80773965574
 +                            let word = &mut seen[n.key_index / 64];
 +                            let mask = 1 << (n.key_index % 64);
 +                            let first = *word & mask == 0;
++                            out.duplicate |= !first;
 +                            *word |= mask;
 +                            first
 +                        });

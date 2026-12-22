@@ -25,7 +25,7 @@ use datafusion::{
     logical_expr::{ColumnarValue, ScalarFunctionArgs, ScalarUDFImpl},
 };
 use datafusion_ext_functions::spark_get_json_object::{
-    SparkParseJson, spark_get_parsed_json_object,
+    JsonDialect, SparkParseJson, spark_get_parsed_json_object,
 };
 
 const PATHS: [&str; 2] = ["$.event.id", "$.event.kind"];
@@ -74,7 +74,7 @@ fn bench_get_json_object(c: &mut Criterion) {
     });
     let paths = PATHS.map(|path| ColumnarValue::Scalar(ScalarValue::from(path)));
     let eager = SparkParseJson::default();
-    let selective = SparkParseJson::with_paths(&PATHS);
+    let selective = SparkParseJson::with_paths(PATHS.map(|path| (path, JsonDialect::Spark)).into());
     let mut group = c.benchmark_group("get_json_object");
     for (shape, json) in [
         ("dense", dense),
