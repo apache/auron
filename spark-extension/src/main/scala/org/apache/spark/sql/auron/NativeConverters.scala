@@ -479,6 +479,15 @@ object NativeConverters extends Logging {
     val buildExtScalarFunction: (String, Seq[Expression], DataType) => PhysicalExprNode =
       this.buildExtScalarFunctionNode(_, _, _, isPruningExpr, fallback)
 
+    def buildIndexedField(child: Expression, key: Literal): PhysicalExprNode =
+      buildExprNode {
+        _.setGetIndexedFieldExpr(
+          pb.PhysicalGetIndexedFieldExprNode
+            .newBuilder()
+            .setExpr(convertExprWithFallback(child, isPruningExpr, fallback))
+            .setKey(convertExpr(key).getLiteral))
+      }
+
     sparkExpr match {
       case e @ (_: Year | _: Month | _: DayOfMonth | _: DayOfYear | _: DayOfWeek | _: WeekOfYear |
           _: Quarter | _: Hour | _: Minute | _: Second | _: LastDay | _: NextDay | _: DateDiff |
@@ -1312,13 +1321,7 @@ object NativeConverters extends Logging {
             .isInstanceOf[Number] =>
         // NOTE: data-fusion index starts from 1
         val ordinalValue = e.ordinal.asInstanceOf[Literal].value.asInstanceOf[Number]
-        buildExprNode {
-          _.setGetIndexedFieldExpr(
-            pb.PhysicalGetIndexedFieldExprNode
-              .newBuilder()
-              .setExpr(convertExprWithFallback(e.child, isPruningExpr, fallback))
-              .setKey(convertExpr(Literal(ordinalValue.longValue() + 1, LongType)).getLiteral))
-        }
+        buildIndexedField(e.child, Literal(ordinalValue.longValue() + 1, LongType))
 
       case e: GetMapValue if e.key.isInstanceOf[Literal] =>
         val value = e.key.asInstanceOf[Literal].value
@@ -1332,13 +1335,11 @@ object NativeConverters extends Logging {
         }
 
       case e: GetStructField =>
-        buildExprNode {
-          _.setGetIndexedFieldExpr(
-            pb.PhysicalGetIndexedFieldExprNode
-              .newBuilder()
-              .setExpr(convertExprWithFallback(e.child, isPruningExpr, fallback))
-              .setKey(convertExpr(Literal(e.ordinal, IntegerType)).getLiteral))
-        }
+        buildIndexedField(e.child, Literal(e.ordinal, IntegerType))
+
+      // The ordinal refers to the pruned schema, but scan filters may see the full file schema.
+      case e: GetArrayStructFields if !isPruningExpr =>
+        buildIndexedField(e.child, Literal(e.ordinal, IntegerType))
 
       case StubExpr("RowNum", _, _) =>
         buildExprNode {
