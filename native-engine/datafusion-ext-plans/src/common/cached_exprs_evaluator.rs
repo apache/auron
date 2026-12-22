@@ -50,7 +50,7 @@ use datafusion_ext_commons::{
     arrow::cast::cast, downcast_any, downcast_any_dyn, uda::UserDefinedArray,
 };
 use datafusion_ext_exprs::spark_udf_wrapper::SparkUDFWrapperExpr;
-use datafusion_ext_functions::spark_get_json_object::SparkParseJson;
+use datafusion_ext_functions::spark_get_json_object::{JsonDialect, SparkParseJson};
 use itertools::Itertools;
 use parking_lot::Mutex;
 
@@ -416,7 +416,7 @@ fn transform_to_cached_exprs(exprs: &[PhysicalExprRef]) -> Result<(Vec<PhysicalE
         parent_count: usize,
         expr_counts: &HashMap<ExprKey, usize>,
         dups: &mut HashSet<ExprKey>,
-        json_paths: &mut HashMap<ExprKey, Vec<&'a str>>,
+        json_paths: &mut HashMap<ExprKey, Vec<(&'a str, JsonDialect)>>,
     ) {
         // ignore trivial leaf exprs
         if matches!(downcast_any_dyn!(expr, NoOp), Ok(_))
@@ -436,11 +436,11 @@ fn transform_to_cached_exprs(exprs: &[PhysicalExprRef]) -> Result<(Vec<PhysicalE
         // A lookup in a short-circuited branch is evaluated on a different
         // selection of rows. Only group lookups visited by this cache.
         if let Some(extract) = expr.downcast_ref::<ScalarFunctionExpr>()
-            && matches!(
-                extract.name(),
-                "spark_ext_function_Spark_GetParsedJsonObject"
-                    | "spark_ext_function_Spark_HiveGetParsedJsonObject"
-            )
+            && let Some(dialect) = (match extract.name() {
+                "spark_ext_function_Spark_GetParsedJsonObject" => Some(JsonDialect::Spark),
+                "spark_ext_function_Spark_HiveGetParsedJsonObject" => Some(JsonDialect::Hive),
+                _ => None,
+            })
             && let [parse, path] = extract.args()
             && let Some(path) = path.downcast_ref::<Literal>()
             && let ScalarValue::Utf8(Some(path)) = path.value()
@@ -448,7 +448,7 @@ fn transform_to_cached_exprs(exprs: &[PhysicalExprRef]) -> Result<(Vec<PhysicalE
             json_paths
                 .entry(ExprKey(parse.clone()))
                 .or_default()
-                .push(path);
+                .push((path, dialect));
         }
 
         // traverse children, excluding exprs with short circuiting evaluation
@@ -578,14 +578,14 @@ fn transform_to_cached_exprs(exprs: &[PhysicalExprRef]) -> Result<(Vec<PhysicalE
 /// extraction path.
 fn projected_json_parsers(
     expr_counts: &HashMap<ExprKey, usize>,
-    json_paths: HashMap<ExprKey, Vec<&str>>,
+    json_paths: HashMap<ExprKey, Vec<(&str, JsonDialect)>>,
 ) -> Result<HashMap<ExprKey, PhysicalExprRef>> {
     let mut parsers = HashMap::new();
     for (key, paths) in json_paths {
         if paths.len() == expr_counts[&key]
             && let Some(parse) = ScalarFunctionExpr::try_downcast_func::<SparkParseJson>(&*key.0)
         {
-            let udf = SparkParseJson::with_paths(&paths);
+            let udf = SparkParseJson::with_paths(paths);
             let specialized: PhysicalExprRef = Arc::new(ScalarFunctionExpr::new(
                 parse.name(),
                 Arc::new(ScalarUDF::from(udf)),
@@ -944,7 +944,10 @@ mod tests {
         assert_eq!(id_a, id_b);
         assert_eq!(
             shared,
-            ScalarUDF::from(SparkParseJson::with_paths(&["$.a", "$.b"]))
+            ScalarUDF::from(SparkParseJson::with_paths(vec![
+                ("$.a", JsonDialect::Spark),
+                ("$.b", JsonDialect::Hive),
+            ]))
         );
 
         // The second parse also has a consumer of the complete document.
@@ -961,9 +964,9 @@ mod tests {
         let padding = " ".repeat(300);
         let rows = [
             Some(r#"{"keep":false,"data":{"id":0,"name":"omit"}}"#),
-            Some(r#"{"keep":true,"data":{"id":1,"name":"first"}}"#),
+            Some(r#"{"keep":true,"data":{"id":1,"name":"first"},"items":[1]}"#),
             Some(r#"{"keep":false,"data":{"id":2}}"#),
-            Some(r#"{"keep":true,"data":{"id":3,"name":null}}"#),
+            Some(r#"{"keep":true,"data":{"id":3,"name":null},"items":[null]}"#),
             None,
             Some(r#"{"keep":true,"data":{"id":5}}"#),
         ];
@@ -982,13 +985,25 @@ mod tests {
         let project = vec![
             extract(&parse, "$.data.id")?,
             extract(&parse, "$.data.name")?,
+            extract(&parse, "$.items[0]")?,
+            extract_with("Spark_HiveGetParsedJsonObject", &parse, "$.items[0]")?,
         ];
         let output_schema = Arc::new(Schema::new(vec![
             Field::new("id", DataType::Utf8, true),
             Field::new("name", DataType::Utf8, true),
+            Field::new("spark_item", DataType::Utf8, true),
+            Field::new("hive_item", DataType::Utf8, true),
         ]));
         let evaluator = CachedExprsEvaluator::try_new(vec![keep], project.clone(), output_schema)?;
         let result = evaluator.filter_project(&batch)?;
+        assert_eq!(
+            result.column(2).as_ref(),
+            &StringArray::from(vec![Some("1"), Some("null"), None])
+        );
+        assert_eq!(
+            result.column(3).as_ref(),
+            &StringArray::from(vec![Some("1"), None, None])
+        );
 
         let selected = BooleanArray::from(vec![false, true, false, true, false, true]);
         let retained = filter_record_batch(&batch, &selected)?;
