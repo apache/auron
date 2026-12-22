@@ -91,6 +91,8 @@ object IcebergScanSupport extends Logging {
     expression match {
       case SparkAnd(left, right) =>
         isSupportedChangelogTaskFilter(left) && isSupportedChangelogTaskFilter(right)
+      case SparkOr(left, right) =>
+        isSupportedChangelogTaskFilter(left) && isSupportedChangelogTaskFilter(right)
       case EqualTo(attribute: AttributeReference, _: Literal) =>
         ChangelogMetadataColumnNames.contains(attribute.name)
       case EqualTo(_: Literal, attribute: AttributeReference) =>
@@ -655,6 +657,11 @@ object IcebergScanSupport extends Logging {
           leftPredicate <- changelogTaskPredicate(left, partitionSchema)
           rightPredicate <- changelogTaskPredicate(right, partitionSchema)
         } yield task => leftPredicate(task) && rightPredicate(task)
+      case SparkOr(left, right) =>
+        for {
+          leftPredicate <- changelogTaskPredicate(left, partitionSchema)
+          rightPredicate <- changelogTaskPredicate(right, partitionSchema)
+        } yield task => leftPredicate(task) || rightPredicate(task)
       case EqualTo(attribute: AttributeReference, literal: Literal) =>
         changelogMetadataPredicate(attribute.name, Seq(literal.value), partitionSchema)
       case EqualTo(literal: Literal, attribute: AttributeReference) =>
