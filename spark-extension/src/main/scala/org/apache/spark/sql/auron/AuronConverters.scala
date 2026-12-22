@@ -628,6 +628,15 @@ object AuronConverters extends Logging {
   private def validSize(size: BigInt): Boolean = size >= 0 && size < BigInt(Long.MaxValue)
 
   /**
+   * Total size of `plan`: the runtime statistics of a materialized query stage when available,
+   * otherwise the native operators' own output-size estimates (see
+   * [[NativeSupports.runtimeSizeOf]]), which see through converted subplans. Carries no
+   * per-partition size: those only exist for a materialized shuffle stage.
+   */
+  private def runtimeSideStats(plan: SparkPlan): Option[SideStats] =
+    NativeSupports.runtimeSizeOf(plan).filter(validSize).map(size => SideStats(size))
+
+  /**
    * Size statistics of one side of a join, walking through the wrappers Spark may have put around
    * a query stage. The per-partition size is only known for a materialized shuffle stage, which
    * is the only place where Spark records how many bytes each shuffle partition produced.
@@ -648,26 +657,23 @@ object AuronConverters extends Logging {
             SideStats(totalBytes = BigInt(bytes.sum), maxPartitionBytes = Some(BigInt(bytes.max)))
           }
           .filter(stats => validSize(stats.totalBytes))
-          .orElse(
-            stage
-              .computeStats()
-              .map(_.sizeInBytes)
-              .filter(validSize)
-              .map(size => SideStats(size)))
+          .orElse(runtimeSideStats(stage))
       case _: NativeSortBase | _: SortExec | _: NativeRenameColumnsBase | _: ConvertToNativeBase |
           _: InputAdapter | _: ForceNativeExecutionWrapperBase =>
         plan.children.headOption.flatMap(joinSideStats)
       case reader if Seq("AQEShuffleRead", "CustomShuffleReader").contains(reader.nodeName) =>
         reader.children.headOption.flatMap(joinSideStats)
-      case _ => None
+      // Anything else may still expose an output size through the native operators' estimates.
+      case _ => runtimeSideStats(plan)
     }
   }
 
   private case class JoinSizes(left: SideStats, right: SideStats, source: String)
 
   /**
-   * Sizes of both sides of a join: the runtime ones when both sides have been materialized,
-   * otherwise the logical statistics carried by the plan.
+   * Sizes of both sides of a join: the runtime ones when both sides expose one (measured shuffle
+   * statistics or native operator estimates), otherwise the logical statistics carried by the
+   * plan.
    */
   private def joinSizes(exec: SparkPlan, left: SparkPlan, right: SparkPlan): Option[JoinSizes] = {
     try {
