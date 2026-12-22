@@ -345,6 +345,53 @@ impl<const P: i32> SemiJoiner<P> {
         self.output_sender.send(output_batch).await;
         Ok(())
     }
+
+    async fn flush_probed(
+        &self,
+        probed_batch: &dyn LazyBatch,
+        probed_joined: BitVec,
+        build_output_time: &Time,
+    ) -> Result<()> {
+        let _build_output_timer = build_output_time.timer();
+        let pprojected = match get_joiner(P).probe_side {
+            L => &self.join_params.projection.left,
+            R => &self.join_params.projection.right,
+        }
+        .iter()
+        .map(|&i| probed_batch.get_column(i))
+        .collect::<Result<Vec<_>>>()?;
+        let (pcols, num_rows) = match get_joiner(P).mode {
+            Semi | Anti => {
+                let probed_indices = probed_joined
+                    .into_iter()
+                    .enumerate()
+                    .filter(|(_, joined)| (get_joiner(P).mode == Semi) ^ !joined)
+                    .map(|(idx, _)| idx as i32)
+                    .collect::<Int32Array>();
+                let num_rows = probed_indices.len();
+                let pcols = if num_rows == probed_batch.num_rows() {
+                    pprojected
+                } else {
+                    take_lazy_columns(&pprojected, &probed_indices)?
+                };
+                (pcols, num_rows)
+            }
+            Existence => {
+                let num_rows = probed_joined.len();
+                let exists_col = Arc::new(BooleanArray::from(
+                    probed_joined.into_iter().collect::<Vec<_>>(),
+                ));
+                let mut cols = pprojected;
+                if let Some(pos) = self.join_params.projection.existence_output {
+                    cols.insert(pos, column(exists_col));
+                }
+                (cols, num_rows)
+            }
+        };
+        build_output_time
+            .exclude_timer_async(self.flush(pcols, num_rows))
+            .await
+    }
 }
 
 #[async_trait]
@@ -372,6 +419,13 @@ impl<const P: i32> Joiner for SemiJoiner<P> {
         }
 
         let mut probed_joined = bitvec![0; probed_batch.num_rows()];
+        if self.map.is_all_nulls() && !self.join_params.is_null_aware_anti_join {
+            if get_joiner(P).probe_is_join_side && get_joiner(P).mode != Semi {
+                self.flush_probed(probed_batch.as_ref(), probed_joined, build_output_time)
+                    .await?;
+            }
+            return Ok(());
+        }
         let map_joined = unsafe {
             // safety: ignore r/w conflicts with self.map
             std::mem::transmute::<_, &mut BitVec>(&mut self.map_joined)
@@ -435,47 +489,11 @@ impl<const P: i32> Joiner for SemiJoiner<P> {
 
         if get_joiner(P).probe_is_join_side {
             probed_side_compare_time
-                .exclude_timer_async(async {
-                    let _build_output_timer = build_output_time.timer();
-                    let pprojected = match get_joiner(P).probe_side {
-                        L => &self.join_params.projection.left,
-                        R => &self.join_params.projection.right,
-                    }
-                    .iter()
-                    .map(|&i| probed_batch.get_column(i))
-                    .collect::<Result<Vec<_>>>()?;
-                    let (pcols, num_rows) = match get_joiner(P).mode {
-                        Semi | Anti => {
-                            let probed_indices = probed_joined
-                                .into_iter()
-                                .enumerate()
-                                .filter(|(_, joined)| (get_joiner(P).mode == Semi) ^ !joined)
-                                .map(|(idx, _)| idx as i32)
-                                .collect::<Int32Array>();
-                            let num_rows = probed_indices.len();
-                            let pcols = if num_rows == probed_batch.num_rows() {
-                                pprojected
-                            } else {
-                                take_lazy_columns(&pprojected, &probed_indices)?
-                            };
-                            (pcols, num_rows)
-                        }
-                        Existence => {
-                            let num_rows = probed_joined.len();
-                            let exists_col = Arc::new(BooleanArray::from(
-                                probed_joined.into_iter().collect::<Vec<_>>(),
-                            ));
-                            let mut cols = pprojected;
-                            if let Some(pos) = self.join_params.projection.existence_output {
-                                cols.insert(pos, column(exists_col));
-                            }
-                            (cols, num_rows)
-                        }
-                    };
-                    build_output_time
-                        .exclude_timer_async(self.as_mut().flush(pcols, num_rows))
-                        .await
-                })
+                .exclude_timer_async(self.flush_probed(
+                    probed_batch.as_ref(),
+                    probed_joined,
+                    build_output_time,
+                ))
                 .await?;
         }
         Ok(())
@@ -527,6 +545,9 @@ impl<const P: i32> Joiner for SemiJoiner<P> {
     }
 
     fn can_early_stop(&self) -> bool {
+        if self.map.is_all_nulls() && !self.join_params.is_null_aware_anti_join {
+            return !get_joiner(P).probe_is_join_side || get_joiner(P).mode == Semi;
+        }
         if self.join_params.is_null_aware_anti_join
             && get_joiner(P).mode == Anti
             && get_joiner(P).probe_is_join_side
