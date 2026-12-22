@@ -50,7 +50,7 @@ import org.apache.spark.sql.execution.adaptive.{AdaptiveSparkPlanExec, QueryStag
 import org.apache.spark.sql.execution.auron.plan.NativeIcebergTableScanExec
 import org.apache.spark.sql.execution.datasources.v2.BatchScanExec
 import org.apache.spark.sql.execution.ui.SparkListenerDriverAccumUpdates
-import org.apache.spark.sql.types.{DecimalType, DoubleType, FloatType, IntegerType, LongType}
+import org.apache.spark.sql.types.{BooleanType, DecimalType, DoubleType, FloatType, IntegerType, LongType}
 
 class AuronIcebergIntegrationSuite
     extends org.apache.spark.sql.QueryTest
@@ -904,6 +904,7 @@ class AuronIcebergIntegrationSuite
       checkAnswer(df, Seq(Row(1, "a"), Row(2, "b")))
       val plan = df.queryExecution.executedPlan.toString()
       assert(plan.contains("NativeIcebergTableScan"))
+      checkSparkAnswerAndOperator("SELECT id, _deleted FROM local.db.t_v1")
     }
   }
 
@@ -1159,6 +1160,33 @@ class AuronIcebergIntegrationSuite
   }
 
   Seq("parquet", "orc").foreach { format =>
+    test(s"iceberg native scan supports _deleted without delete files: $format") {
+      val table = "local.db.t_deleted_metadata"
+      withTable(table) {
+        sql(s"""CREATE TABLE $table (id INT, p STRING) USING iceberg PARTITIONED BY (p)
+            |TBLPROPERTIES ('format-version' = '2', 'write.format.default' = '$format')""".stripMargin)
+        checkSparkAnswerAndOperator(s"SELECT id, _deleted FROM $table")
+        sql(s"INSERT INTO $table VALUES (1, 'east'), (2, 'east'), (3, 'west')")
+
+        checkSparkAnswerAndOperator(s"SELECT id, _deleted FROM $table")
+        val flags = checkSparkAnswerAndOperator(s"SELECT _deleted FROM $table")
+        assert(flags.schema("_deleted").dataType == BooleanType)
+        assert(!flags.schema("_deleted").nullable)
+        checkAnswer(flags, Seq.fill(3)(Row(false)))
+        checkSparkAnswerAndOperator(s"SELECT _deleted, id, p, _file, _spec_id FROM $table")
+        checkSparkAnswerAndOperator(s"SELECT id, _deleted FROM $table WHERE p = 'missing'")
+        checkSparkAnswerAndOperator(s"SELECT id FROM $table WHERE _deleted")
+        checkSparkAnswerAndOperator(s"SELECT id FROM $table WHERE NOT _deleted")
+        checkAnswer(sql(s"SELECT id FROM $table WHERE _deleted IS NULL"), Seq.empty)
+        checkSparkAnswerAndOperator(
+          s"SELECT _deleted, _pos FROM $table",
+          nativeScanExpected = false)
+        checkSparkAnswerAndOperator(
+          s"SELECT id, _deleted FROM $table.changes",
+          nativeScanExpected = false)
+      }
+    }
+
     test(s"iceberg native scan supports _partition on unpartitioned tables: $format") {
       withTable("local.db.t_partition_metadata") {
         sql(s"""CREATE TABLE local.db.t_partition_metadata (id INT) USING iceberg
@@ -2065,6 +2093,52 @@ class AuronIcebergIntegrationSuite
       df.collect()
       val plan = df.queryExecution.executedPlan.toString()
       assert(!plan.contains("NativeIcebergTableScan"))
+      val flags = checkSparkAnswerAndOperator(
+        "SELECT _deleted FROM local.db.t_delete",
+        nativeScanExpected = false)
+      checkAnswer(flags, Seq(Row(true), Row(false)))
+    }
+  }
+
+  test(
+    "iceberg _deleted falls back for equality deletes unless partition pruning excludes them") {
+    val name = "local.db.t_equality_delete"
+    withTable(name) {
+      sql(s"""CREATE TABLE $name (id INT, p STRING) USING iceberg PARTITIONED BY (p)
+          |TBLPROPERTIES ('format-version' = '2')""".stripMargin)
+      sql(s"INSERT INTO $name VALUES (1, 'east'), (2, 'west')")
+      val table = Spark3Util.loadIcebergTable(spark, name)
+      val keySchema = table.schema().select("id")
+      val partition = new PartitionData(table.spec().partitionType())
+      partition.set(0, "east")
+      val path =
+        table.locationProvider().newDataLocation(s"eq-delete-${UUID.randomUUID()}.parquet")
+      val output = table.encryption().encrypt(table.io().newOutputFile(path))
+      val writer = new GenericAppenderFactory(
+        table.schema(),
+        table.spec(),
+        Array(keySchema.findField("id").fieldId()),
+        keySchema,
+        null).newEqDeleteWriter(output, FileFormat.PARQUET, partition)
+      val key = GenericRecord.create(keySchema)
+      key.setField("id", Int.box(1))
+      try {
+        writer.write(key)
+      } finally {
+        writer.close()
+      }
+      table.newRowDelta().addDeletes(writer.toDeleteFile()).commit()
+
+      val tasks = table.newScan().planFiles()
+      try {
+        assert(tasks.iterator().asScala.map(_.deletes().size()).toList.sorted == List(0, 1))
+      } finally {
+        tasks.close()
+      }
+      val query = s"SELECT id, _deleted FROM $name"
+      val mixed = checkSparkAnswerAndOperator(query, nativeScanExpected = false)
+      checkAnswer(mixed, Seq(Row(1, true), Row(2, false)))
+      checkSparkAnswerAndOperator(s"$query WHERE p = 'west'")
     }
   }
 

@@ -130,6 +130,10 @@ the table's files already contain field IDs. The reason is recorded in
 `auron.never.convert.reason`; tables without name mapping remain eligible for
 native scans.
 
+Native Iceberg snapshot scans return `false` for `_deleted` when none of the
+selected tasks have delete files. If any task has delete files, Auron uses
+Iceberg's reader for the entire scan so deleted rows can be marked correctly.
+
 ## Native conversion diagnostics in the Spark UI
 
 After configuring Auron as described above, enable the Spark UI and Auron tab
