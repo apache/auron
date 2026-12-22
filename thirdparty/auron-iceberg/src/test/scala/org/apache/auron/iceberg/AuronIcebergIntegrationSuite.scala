@@ -24,8 +24,9 @@ import java.util.concurrent.TimeUnit
 import scala.collection.JavaConverters._
 import scala.util.control.NonFatal
 
+import org.apache.commons.lang3.reflect.FieldUtils
 import org.apache.hadoop.fs.Path
-import org.apache.iceberg.{AddedRowsScanTask, ChangelogScanTask, DataFiles, DeletedDataFileScanTask, FileFormat, FileScanTask, MetadataColumns, PartitionData, ScanTask, Table, TableProperties}
+import org.apache.iceberg.{AddedRowsScanTask, BaseScanTaskGroup, ChangelogScanTask, DataFiles, DeletedDataFileScanTask, FileFormat, FileMetadata, FileScanTask, MetadataColumns, PartitionData, ScanTask, Table, TableProperties}
 import org.apache.iceberg.data.{GenericAppenderFactory, GenericRecord, Record}
 import org.apache.iceberg.deletes.PositionDelete
 import org.apache.iceberg.mapping.{MappingUtil, NameMappingParser}
@@ -1234,39 +1235,292 @@ class AuronIcebergIntegrationSuite
       sql("""CREATE TABLE local.db.t_partition_metadata (id INT, p DECIMAL(20, 2))
           |USING iceberg PARTITIONED BY (p)""".stripMargin)
       sql("INSERT INTO local.db.t_partition_metadata VALUES (1, 12.34)")
-      val query = "SELECT _partition FROM local.db.t_partition_metadata"
-      var expected: Seq[Row] = Nil
-      withSQLConf("spark.auron.enabled" -> "false") {
-        expected = sql(query).collect().toSeq
-      }
-      withSQLConf("spark.auron.enabled" -> "true", "spark.auron.enable.iceberg.scan" -> "true") {
-        val df = sql(query)
-        checkAnswer(df, expected)
-        assert(!df.queryExecution.executedPlan.toString().contains("NativeIcebergTableScan"))
+      Seq("local.db.t_partition_metadata", "local.db.t_partition_metadata.changes").foreach {
+        source =>
+          checkSparkAnswerAndOperator(
+            s"SELECT _partition FROM $source",
+            nativeScanExpected = false)
       }
     }
   }
 
-  test("iceberg _partition scan falls back for row metadata and changelog tasks") {
+  test("iceberg _partition scan falls back for row metadata") {
     withTable("local.db.t_partition_metadata") {
       sql(
         "CREATE TABLE local.db.t_partition_metadata (id INT, p STRING) " +
           "USING iceberg PARTITIONED BY (p)")
       sql("INSERT INTO local.db.t_partition_metadata VALUES (1, 'east')")
-      Seq(
-        "SELECT id, _partition, _pos FROM local.db.t_partition_metadata",
-        "SELECT id, _partition FROM local.db.t_partition_metadata.changes").foreach { query =>
-        var expected: Seq[Row] = Nil
+      Seq("local.db.t_partition_metadata", "local.db.t_partition_metadata.changes").foreach {
+        source =>
+          checkSparkAnswerAndOperator(
+            s"SELECT id, _partition, _pos FROM $source",
+            nativeScanExpected = false)
+      }
+    }
+  }
+
+  Seq("parquet", "orc").foreach { format =>
+    test(s"iceberg native changelog scan supports _partition values and projections: $format") {
+      val tableName = "local.db.t_changelog_partition"
+      withTable(tableName) {
+        sql(s"""CREATE TABLE $tableName
+            |(id INT, p STRING, ts TIMESTAMP, d DATE, amount DECIMAL(8, 2)) USING iceberg
+            |PARTITIONED BY (p, bucket(4, id), days(ts), d, amount)
+            |TBLPROPERTIES ('format-version' = '2', 'write.format.default' = '$format')
+            |""".stripMargin)
+        sql(s"""INSERT INTO $tableName VALUES
+            |(1, 'east', TIMESTAMP '2026-01-01 12:00:00', DATE '2026-01-01', 12.34),
+            |(2, 'west', TIMESTAMP '2026-01-02 12:00:00', DATE '2026-01-02', 56.78),
+            |(3, NULL, NULL, NULL, NULL)""".stripMargin)
+
+        Seq(
+          "_partition",
+          "id, _partition",
+          "_partition, _file, p, id, _spec_id",
+          "_partition.amount, _partition.ts_day, _partition.p, _partition.id_bucket, _partition.d")
+          .foreach { projection =>
+            checkSparkAnswerAndOperator(s"SELECT $projection FROM $tableName.changes")
+          }
+        val fields = checkSparkAnswerAndOperator(
+          s"SELECT id, _partition.p, _partition.amount FROM $tableName.changes")
+        checkAnswer(
+          fields,
+          Seq(
+            Row(1, "east", new java.math.BigDecimal("12.34")),
+            Row(2, "west", new java.math.BigDecimal("56.78")),
+            Row(3, null, null)))
+
+        val mixedProjection = "_partition, _file, p, id, _spec_id"
+        var expectedMixed: Seq[Row] = Nil
         withSQLConf("spark.auron.enabled" -> "false") {
-          expected = sql(query).collect().toSeq
+          expectedMixed = sql(s"SELECT $mixedProjection FROM $tableName.changes")
+            .collect()
+            .toSeq
+            .map(row => Row.fromSeq(row.toSeq :+ "INSERT"))
+        }
+        // Iceberg 1.10.1 appends changelog values after metadata, unlike its scan schema order.
+        checkNativeAnswerAndOperator(
+          s"SELECT $mixedProjection, _change_type FROM $tableName.changes",
+          expectedMixed)
+      }
+    }
+
+    test(s"iceberg native changelog scan supports _partition across specs and deletes: $format") {
+      val tableName = "local.db.t_changelog_partition_evolution"
+      withTable(tableName) {
+        sql(s"""CREATE TABLE $tableName (id INT, p STRING, ts TIMESTAMP) USING iceberg
+            |PARTITIONED BY (p)
+            |TBLPROPERTIES ('format-version' = '2', 'write.format.default' = '$format')
+            |""".stripMargin)
+        sql(s"""INSERT INTO $tableName VALUES
+            |(1, 'east', TIMESTAMP '2026-01-01 12:00:00'), (2, NULL, NULL)""".stripMargin)
+        val table = Spark3Util.loadIcebergTable(spark, tableName)
+        val oldTasks = table.newScan().planFiles()
+        val oldFile =
+          try {
+            oldTasks
+              .iterator()
+              .asScala
+              .find(_.file().partition().get(0, classOf[String]) == "east")
+              .get
+              .file()
+              .copy()
+          } finally {
+            oldTasks.close()
+          }
+        sql(s"ALTER TABLE $tableName DROP PARTITION FIELD p")
+        sql(s"ALTER TABLE $tableName ADD PARTITION FIELD days(ts)")
+        sql(s"""INSERT INTO $tableName VALUES
+            |(3, 'west', TIMESTAMP '2026-01-03 12:00:00'), (4, NULL, NULL)""".stripMargin)
+        table.refresh()
+        val newSpecId = table.spec().specId()
+        table.newDelete().deleteFile(oldFile).commit()
+
+        val query = s"SELECT id, _partition, _spec_id, _change_type FROM $tableName.changes"
+        val tasks = changelogScanTasks(query)
+        val deletes = tasks.collect { case task: DeletedDataFileScanTask => task }
+        assert(deletes.size == 1 && deletes.head.existingDeletes().isEmpty, tasks)
+        assert(deletes.head.file().specId() == oldFile.specId())
+        checkSparkAnswerAndOperator(s"SELECT id, _partition, _spec_id FROM $tableName.changes")
+        val day = java.sql.Date.valueOf("2026-01-03")
+        checkNativeAnswerAndOperator(
+          query,
+          Seq(
+            Row(1, Row("east", null), oldFile.specId(), "INSERT"),
+            Row(2, Row(null, null), oldFile.specId(), "INSERT"),
+            Row(3, Row(null, day), newSpecId, "INSERT"),
+            Row(4, Row(null, null), newSpecId, "INSERT"),
+            Row(1, Row("east", null), oldFile.specId(), "DELETE")))
+        checkSparkAnswerAndOperator(s"SELECT _partition FROM $tableName.changes")
+        checkSparkAnswerAndOperator(
+          s"SELECT id, _partition.ts_day, _partition.p FROM $tableName.changes")
+        checkNativeAnswerAndOperator(
+          s"SELECT id, _partition.ts_day, _partition.p, _change_type FROM $tableName.changes",
+          Seq(
+            Row(1, null, "east", "INSERT"),
+            Row(2, null, null, "INSERT"),
+            Row(3, day, null, "INSERT"),
+            Row(4, null, null, "INSERT"),
+            Row(1, null, "east", "DELETE")))
+      }
+    }
+
+    test(s"iceberg native changelog scan preserves null _partition structs: $format") {
+      val tableName = "local.db.t_changelog_partition_null"
+      withTable(tableName) {
+        sql(s"""CREATE TABLE $tableName (id INT, p STRING) USING iceberg
+            |TBLPROPERTIES ('format-version' = '2', 'write.format.default' = '$format')
+            |""".stripMargin)
+        checkSparkAnswerAndOperator(s"SELECT id, _partition FROM $tableName.changes")
+        sql(s"INSERT INTO $tableName VALUES (1, 'old')")
+        // Iceberg 1.10.1 dropChangelogMetadata drops the empty _partition struct.
+        checkNativeAnswerAndOperator(
+          s"SELECT id, _partition FROM $tableName.changes",
+          Seq(Row(1, null)))
+        sql(s"ALTER TABLE $tableName ADD PARTITION FIELD p")
+        sql(s"INSERT INTO $tableName VALUES (2, 'east'), (3, NULL)")
+        val evolved =
+          checkSparkAnswerAndOperator(s"SELECT id, _partition FROM $tableName.changes")
+        checkAnswer(evolved, Seq(Row(1, Row(null)), Row(2, Row("east")), Row(3, Row(null))))
+        checkSparkAnswerAndOperator(s"SELECT _partition FROM $tableName.changes")
+      }
+    }
+  }
+
+  test("iceberg native changelog scan prunes tasks while projecting _partition") {
+    val tableName = "local.db.t_changelog_partition_pruning"
+    withTable(tableName) {
+      sql(s"""CREATE TABLE $tableName (id INT, p STRING) USING iceberg PARTITIONED BY (p)
+          |TBLPROPERTIES ('format-version' = '2')""".stripMargin)
+      sql(s"INSERT INTO $tableName VALUES (0, 'seed')")
+      val startSnapshotId = currentSnapshotId(tableName)
+      sql(s"INSERT INTO $tableName VALUES (1, 'east')")
+      sql(s"DELETE FROM $tableName WHERE p = 'east'")
+      val endSnapshotId = currentSnapshotId(tableName)
+      val columns =
+        Seq("id", "_partition", "_change_type", "_change_ordinal", "_commit_snapshot_id")
+      val cases = Seq(
+        (
+          "_change_type",
+          Literal("DELETE"),
+          Seq(Row(1, Row("east"), "DELETE", 1, endSnapshotId)),
+          1),
+        ("_commit_snapshot_id", Literal(-1L), Seq.empty[Row], 0))
+
+      cases.foreach { case (column, value, expected, expectedTaskCount) =>
+        def filteredScan(projectPartition: Boolean): FilterExec = {
+          val selected = if (projectPartition) columns else columns.filterNot(_ == "_partition")
+          val scan = rawChangelogScan(tableName, startSnapshotId, endSnapshotId, selected)
+          assert(scan.scan.readSchema().fieldNames.contains("_partition") == projectPartition)
+          FilterExec(EqualTo(scan.output.find(_.name == column).get, value), scan)
+        }
+
+        def checkRows(
+            plan: SparkPlan,
+            originalPlan: SparkPlan,
+            projectPartition: Boolean): Unit = {
+          val schema = originalPlan.schema
+          assert(plan.output.map(_.exprId) == originalPlan.output.map(_.exprId))
+          val selected = if (projectPartition) columns else columns.filterNot(_ == "_partition")
+          val rows = plan
+            .execute()
+            .mapPartitions { rows =>
+              val toScala = CatalystTypeConverters.createToScalaConverter(schema)
+              rows.map { row =>
+                val converted = toScala(row).asInstanceOf[Row]
+                Row.fromSeq(selected.map(name => converted.get(schema.fieldIndex(name))))
+              }
+            }
+            .collect()
+            .toSeq
+          val expectedRows = if (projectPartition) {
+            expected
+          } else {
+            expected.map(row =>
+              Row(row.getInt(0), row.getString(2), row.getInt(3), row.getLong(4)))
+          }
+          assert(rows == expectedRows, plan.treeString)
+        }
+
+        withSQLConf("spark.auron.enabled" -> "false") {
+          // Iceberg 1.10.1 mixes up _partition and changelog metadata in reader output.
+          val plan = filteredScan(projectPartition = false)
+          checkRows(plan, plan, projectPartition = false)
         }
         withSQLConf(
           "spark.auron.enabled" -> "true",
           "spark.auron.enable.iceberg.scan" -> "true") {
-          val df = sql(query)
-          checkAnswer(df, expected)
-          assert(!df.queryExecution.executedPlan.toString().contains("NativeIcebergTableScan"))
+          val original = filteredScan(projectPartition = true)
+          val transformed =
+            AuronColumnarOverrides(spark).preColumnarTransitions.apply(original)
+          val nativeScan = transformed.collectFirst { case native: NativeIcebergTableScanExec =>
+            native
+          }.get
+          assert(nativeScan.staticPlan.scanTasks.size == expectedTaskCount)
+          checkRows(transformed, original, projectPartition = true)
         }
+      }
+    }
+  }
+
+  test("iceberg _partition changelog scan falls back for existing delete files") {
+    val tableName = "local.db.t_changelog_partition_deletes"
+    withTable(tableName) {
+      sql(s"""CREATE TABLE $tableName (id INT, p STRING) USING iceberg PARTITIONED BY (p)
+          |TBLPROPERTIES ('format-version' = '2')""".stripMargin)
+      sql(s"INSERT INTO $tableName VALUES (0, 'seed')")
+      val startSnapshotId = currentSnapshotId(tableName)
+      sql(s"INSERT INTO $tableName VALUES (1, 'east')")
+      sql(s"DELETE FROM $tableName WHERE p = 'east'")
+      val endSnapshotId = currentSnapshotId(tableName)
+      val columns = Seq("id", "_partition", "_change_type")
+      val scan = rawChangelogScan(tableName, startSnapshotId, endSnapshotId, columns)
+      val tasks = scan.scan.toBatch
+        .planInputPartitions()
+        .toSeq
+        .flatMap(icebergScanTasks)
+      val added = tasks.collectFirst { case task: AddedRowsScanTask => task }.get
+      val deleted = tasks.collectFirst { case task: DeletedDataFileScanTask => task }.get
+      assert(added.deletes().isEmpty && deleted.existingDeletes().isEmpty)
+      assert(IcebergScanSupport.plan(scan).nonEmpty)
+
+      val deleteFile = FileMetadata
+        .deleteFileBuilder(added.spec())
+        .ofPositionDeletes()
+        .withPath(s"${added.file().location()}.delete")
+        .withFormat(FileFormat.PARQUET)
+        .withPartition(added.partition())
+        .withRecordCount(1L)
+        .withFileSizeInBytes(1L)
+        .build()
+      val deleteFiles = Seq(deleteFile).asJava
+      val addedWithDeletes = new AddedRowsScanTask {
+        override def file() = added.file()
+        override def spec() = added.spec()
+        override def start() = added.start()
+        override def length() = added.length()
+        override def residual() = added.residual()
+        override def changeOrdinal() = added.changeOrdinal()
+        override def commitSnapshotId() = added.commitSnapshotId()
+        override def deletes() = deleteFiles
+      }
+      val deletedWithDeletes = new DeletedDataFileScanTask {
+        override def file() = deleted.file()
+        override def spec() = deleted.spec()
+        override def start() = deleted.start()
+        override def length() = deleted.length()
+        override def residual() = deleted.residual()
+        override def changeOrdinal() = deleted.changeOrdinal()
+        override def commitSnapshotId() = deleted.commitSnapshotId()
+        override def existingDeletes() = deleteFiles
+      }
+      // Iceberg 1.10.1 rejects delete files before Auron receives changelog tasks.
+      val unsupportedTasks: Seq[ChangelogScanTask] = Seq(addedWithDeletes, deletedWithDeletes)
+      unsupportedTasks.foreach { task =>
+        val unsupportedScan = rawChangelogScan(tableName, startSnapshotId, endSnapshotId, columns)
+        val taskGroup = new BaseScanTaskGroup[ChangelogScanTask](Seq(task).asJava)
+        FieldUtils.writeField(unsupportedScan.scan, "taskGroups", Seq(taskGroup).asJava, true)
+        assert(IcebergScanSupport.plan(unsupportedScan).isEmpty)
       }
     }
   }
@@ -1996,6 +2250,11 @@ class AuronIcebergIntegrationSuite
           task.file().format()
         }
         assert(formats.toSet == Set(FileFormat.PARQUET, FileFormat.ORC), formats)
+        val partitionScan = sql(
+          "SELECT id, _partition, _change_type FROM local.db.t_changelog_mixed_formats.changes").queryExecution.sparkPlan.collectFirst {
+          case scan: BatchScanExec => scan
+        }.get
+        assert(IcebergScanSupport.plan(partitionScan).isEmpty)
         withSQLConf(
           "spark.auron.enabled" -> "true",
           "spark.auron.enable.iceberg.scan" -> "true") {
@@ -2133,11 +2392,13 @@ class AuronIcebergIntegrationSuite
   private def rawChangelogScan(
       tableName: String,
       startSnapshotId: Long,
-      endSnapshotId: Long): BatchScanExec = {
+      endSnapshotId: Long,
+      columns: Seq[String] = Seq("*")): BatchScanExec = {
     spark.read
       .option("start-snapshot-id", startSnapshotId)
       .option("end-snapshot-id", endSnapshotId)
       .table(s"$tableName.changes")
+      .selectExpr(columns: _*)
       .queryExecution
       .sparkPlan
       .collectFirst {
@@ -2174,6 +2435,14 @@ class AuronIcebergIntegrationSuite
       }
     }
     df
+  }
+
+  private def checkNativeAnswerAndOperator(sqlText: String, expected: Seq[Row]): Unit = {
+    withSQLConf("spark.auron.enabled" -> "true", "spark.auron.enable.iceberg.scan" -> "true") {
+      val df = sql(sqlText)
+      checkAnswer(df, expected)
+      executedNativeIcebergTableScanExec(df)
+    }
   }
 
   private def checkNativeScanMetrics(
