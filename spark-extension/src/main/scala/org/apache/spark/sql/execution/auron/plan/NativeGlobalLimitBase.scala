@@ -51,6 +51,10 @@ abstract class NativeGlobalLimitBase(limit: Int, offset: Int, override val child
   override def outputOrdering: Seq[SortOrder] = child.outputOrdering
   override def requiredChildDistribution: List[Distribution] = AllTuples :: Nil
 
+  /** Mirrors SizeInBytesOnlyStatsPlanVisitor.visitGlobalLimit: bound the output by the limit. */
+  override def runtimeSize: Option[BigInt] =
+    NativeSupports.limitRuntimeSize(limit, output, child)
+
   override def doExecuteNative(): NativeRDD = {
     val inputRDD = NativeHelper.executeNative(child)
     val nativeMetrics = SparkMetricNode(metrics, inputRDD.metrics :: Nil)
