@@ -16,6 +16,8 @@
  */
 package org.apache.auron
 
+import scala.util.Try
+
 import org.apache.spark.sql.{AuronQueryTest, Row}
 import org.apache.spark.sql.auron.NativeRDD
 import org.apache.spark.sql.auron.join.JoinBuildSides.{JoinBuildLeft, JoinBuildRight}
@@ -1428,6 +1430,69 @@ class AuronQuerySuite extends AuronQueryTest with BaseAuronSQLSuite with AuronSQ
       // OR drops the b-branch -> pushes only `id = 5` -> row groups without id=5 are skipped,
       // losing the row where b='900000'
       checkSparkAnswerAndOperator("select * from orc_or where id = 5 or b = 900000")
+    }
+  }
+
+  test("parquet page filtering keeps rows matching filters on list values") {
+    withTempPath { path =>
+      sql("""SELECT /*+ COALESCE(1) */ * FROM VALUES
+        |(1, array(named_struct('a', 1L, 'b', 2L)), array(timestamp'2020-01-01 00:00:00')),
+        |(2, array(named_struct('a', 2L, 'b', 1L)), array(timestamp'2021-01-01 00:00:00')),
+        |(3, array(named_struct('a', 3L, 'b', CAST(NULL AS BIGINT))), NULL),
+        |(4, array(named_struct('a', CAST(NULL AS BIGINT), 'b', 2L)), NULL),
+        |(5, NULL, NULL),
+        |(NULL, array(named_struct('a', 4L, 'b', 4L)), NULL)
+        |AS t(id, events, ts)""".stripMargin).write.parquet(path.getCanonicalPath)
+
+      withSparkConf("spark.auron.parquet.enable.pageFiltering" -> "true") {
+        Seq(
+          "id IS NULL OR events[0].b = 2",
+          "events[0].b IS NULL",
+          "events[0].b IS NOT NULL AND events[0].b = 2",
+          "id IS NULL OR ts[0] = timestamp'2021-01-01 00:00:00'").foreach { filter =>
+          checkSparkAnswerAndOperator(() =>
+            spark.read.parquet(path.getCanonicalPath).where(filter).select("id"))
+        }
+
+        checkSparkAnswerAndOperator(() =>
+          spark.read
+            .schema("id INT, events ARRAY<STRUCT<b: BIGINT, a: BIGINT>>")
+            .parquet(path.getCanonicalPath)
+            .where("id IS NULL OR events[0] = named_struct('b', 2L, 'a', 1L)")
+            .select("id"))
+      }
+    }
+  }
+
+  test("parquet page filtering keeps ANSI errors from filters on list values") {
+    withTempPath { path =>
+      sql(
+        "SELECT /*+ COALESCE(1) */ * FROM VALUES (0, array(13)), (1, array(5)) AS t(id, m)").write
+        .parquet(path.getCanonicalPath)
+
+      withSparkConf("spark.auron.parquet.enable.pageFiltering" -> "true") {
+        withSQLConf(
+          "spark.sql.ansi.enabled" -> "true",
+          "spark.auron.enableNativeDateTimeFunctions" -> "true") {
+          Seq(
+            "make_date(2020, m[0], 1) IS NOT NULL AND id = 1",
+            "id = 1 AND make_date(2020, m[0], 1) IS NOT NULL").foreach { filter =>
+            def result: Try[Seq[Row]] =
+              Try(
+                spark.read
+                  .parquet(path.getCanonicalPath)
+                  .where(filter)
+                  .select("id")
+                  .collect()
+                  .toSeq)
+            var expected: Try[Seq[Row]] = null
+            withSQLConf("spark.auron.enable" -> "false") {
+              expected = result
+            }
+            assert(result.toOption == expected.toOption, filter)
+          }
+        }
+      }
     }
   }
 }
