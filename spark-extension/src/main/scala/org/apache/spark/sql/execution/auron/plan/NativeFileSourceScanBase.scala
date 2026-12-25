@@ -19,16 +19,15 @@ package org.apache.spark.sql.execution.auron.plan
 import java.net.URI
 import java.security.PrivilegedExceptionAction
 
+import scala.collection.mutable
 import scala.jdk.CollectionConverters._
 
 import org.apache.commons.lang3.reflect.MethodUtils
 import org.apache.hadoop.fs.FileSystem
+import org.apache.spark.{Partition, SparkContext, TaskContext}
 import org.apache.spark.broadcast.Broadcast
 import org.apache.spark.rdd.MapPartitionsRDD
-import org.apache.spark.sql.auron.NativeConverters
-import org.apache.spark.sql.auron.NativeHelper
-import org.apache.spark.sql.auron.NativeSupports
-import org.apache.spark.sql.auron.Shims
+import org.apache.spark.sql.auron.{NativeConverters, NativeHelper, NativeRDD, NativeSupports, Shims}
 import org.apache.spark.sql.catalyst.expressions.Attribute
 import org.apache.spark.sql.catalyst.expressions.Literal
 import org.apache.spark.sql.catalyst.plans.physical.Partitioning
@@ -42,6 +41,8 @@ import org.apache.spark.util.SerializableConfiguration
 
 import org.apache.auron.{protobuf => pb}
 import org.apache.auron.jni.JniBridge
+import org.apache.auron.metric.SparkMetricNode
+import org.apache.auron.protobuf.PhysicalPlanNode
 
 abstract class NativeFileSourceScanBase(basedFileScan: FileSourceScanExec)
     extends LeafExecNode
@@ -78,13 +79,6 @@ abstract class NativeFileSourceScanBase(basedFileScan: FileSourceScanExec)
 
   private val partitionSchema = basedFileScan.relation.partitionSchema
 
-  private val fileSizes = inputFileScanRDD.filePartitions
-    .flatMap(_.files)
-    .groupBy(_.filePath)
-    .mapValues(_.foldLeft(0L)(_ + _.length))
-    .map(identity) // make this map serializable
-    .toMap
-
   // predicate pruning is buggy for decimal type, so we need to
   // temporarily disable predicate pruning for decimal type
   // see https://github.com/apache/auron/issues/1032
@@ -105,58 +99,10 @@ abstract class NativeFileSourceScanBase(basedFileScan: FileSourceScanExec)
   protected def nativePartitionSchema: pb.Schema =
     NativeConverters.convertSchema(partitionSchema)
 
-  protected def nativeFileGroups: FilePartition => pb.FileGroup = (partition: FilePartition) => {
-    // list input file statuses
-    val nativePartitionedFile = (file: PartitionedFile) => {
-      val nativePartitionValues = partitionSchema.zipWithIndex.map { case (field, index) =>
-        NativeConverters
-          .convertExpr(Literal(file.partitionValues.get(index, field.dataType), field.dataType))
-          .getLiteral
-      }
-      pb.PartitionedFile
-        .newBuilder()
-        .setPath(s"${file.filePath}")
-        .setSize(fileSizes(file.filePath))
-        .addAllPartitionValues(nativePartitionValues.asJava)
-        .setLastModifiedNs(0)
-        .setRange(
-          pb.FileRange
-            .newBuilder()
-            .setStart(file.start)
-            .setEnd(file.start + file.length)
-            .build())
-        .build()
-    }
-    pb.FileGroup
-      .newBuilder()
-      .addAllFiles(partition.files.map(nativePartitionedFile).toList.asJava)
-      .build()
-  }
-
   // check whether native converting is supported
   nativePruningPredicateFilters
   nativeFileSchema
   nativePartitionSchema
-  nativeFileGroups
-
-  protected def putJniBridgeResource(
-      resourceId: String,
-      broadcastedHadoopConf: Broadcast[SerializableConfiguration]): Unit = {
-    val sharedConf = broadcastedHadoopConf.value.value
-    JniBridge.putResource(
-      resourceId,
-      (location: String) => {
-        val getFsTimeMetric = metrics("io_time_getfs")
-        val currentTimeMillis = System.currentTimeMillis()
-        val fs = NativeHelper.currentUser.doAs(new PrivilegedExceptionAction[FileSystem] {
-          override def run(): FileSystem = {
-            FileSystem.get(new URI(location), sharedConf)
-          }
-        })
-        getFsTimeMetric.add((System.currentTimeMillis() - currentTimeMillis) * 1000000)
-        fs
-      })
-  }
 
   protected def broadcastedHadoopConf: Broadcast[SerializableConfiguration] = {
     val sparkSession = Shims.get.getSqlContext(basedFileScan).sparkSession
@@ -169,5 +115,108 @@ abstract class NativeFileSourceScanBase(basedFileScan: FileSourceScanExec)
 
   override def verboseStringWithOperatorId(): String = {
     basedFileScan.verboseStringWithOperatorId()
+  }
+}
+
+final private[sql] case class NativeFilePartition(
+    override val index: Int,
+    filePartition: FilePartition,
+    fileSizes: Array[Long])
+    extends Partition
+
+final private[sql] class NativeFileScanRDD(
+    sparkContext: SparkContext,
+    metrics: SparkMetricNode,
+    partitions: Array[Partition],
+    nativePlan: (Partition, TaskContext) => PhysicalPlanNode,
+    friendlyName: String)
+    extends NativeRDD(
+      sparkContext,
+      metrics,
+      partitions,
+      None,
+      Nil,
+      rddShuffleReadFull = true,
+      nativePlan = nativePlan,
+      friendlyName = friendlyName) {
+
+  override protected def getPreferredLocations(split: Partition): Seq[String] =
+    split
+      .asInstanceOf[NativeFilePartition]
+      .filePartition
+      .preferredLocations()
+      .toSeq
+}
+
+object NativeFileSourceScanBase {
+
+  private[sql] def attachFileSizes[K](
+      partitions: Array[FilePartition],
+      pathOf: PartitionedFile => K): Array[NativeFilePartition] = {
+    val totalSizesByPath = mutable.HashMap.empty[K, Long]
+    partitions.foreach { partition =>
+      partition.files.foreach { file =>
+        val path = pathOf(file)
+        totalSizesByPath.update(path, totalSizesByPath.getOrElse(path, 0L) + file.length)
+      }
+    }
+
+    partitions.map { partition =>
+      NativeFilePartition(
+        partition.index,
+        partition,
+        partition.files.map(file => totalSizesByPath(pathOf(file))))
+    }
+  }
+
+  private[sql] def buildFileGroup(
+      partition: NativeFilePartition,
+      partitionSchema: StructType): pb.FileGroup = {
+    val files = partition.filePartition.files
+    require(
+      files.length == partition.fileSizes.length,
+      "file count must match the number of file sizes")
+
+    val nativeFiles = files.indices.map { fileIndex =>
+      val file = files(fileIndex)
+      val nativePartitionValues = partitionSchema.zipWithIndex.map { case (field, index) =>
+        NativeConverters
+          .convertExpr(Literal(file.partitionValues.get(index, field.dataType), field.dataType))
+          .getLiteral
+      }
+      pb.PartitionedFile
+        .newBuilder()
+        .setPath(s"${file.filePath}")
+        .setSize(partition.fileSizes(fileIndex))
+        .addAllPartitionValues(nativePartitionValues.asJava)
+        .setLastModifiedNs(0)
+        .setRange(
+          pb.FileRange
+            .newBuilder()
+            .setStart(file.start)
+            .setEnd(file.start + file.length)
+            .build())
+        .build()
+    }
+    pb.FileGroup.newBuilder().addAllFiles(nativeFiles.asJava).build()
+  }
+
+  private[sql] def registerJniFsResource(
+      resourceId: String,
+      broadcastedHadoopConf: Broadcast[SerializableConfiguration],
+      getFsTimeMetric: SQLMetric): Unit = {
+    val sharedConf = broadcastedHadoopConf.value.value
+    JniBridge.putResource(
+      resourceId,
+      (location: String) => {
+        val currentTimeMillis = System.currentTimeMillis()
+        val fs = NativeHelper.currentUser.doAs(new PrivilegedExceptionAction[FileSystem] {
+          override def run(): FileSystem = {
+            FileSystem.get(new URI(location), sharedConf)
+          }
+        })
+        getFsTimeMetric.add((System.currentTimeMillis() - currentTimeMillis) * 1000000)
+        fs
+      })
   }
 }

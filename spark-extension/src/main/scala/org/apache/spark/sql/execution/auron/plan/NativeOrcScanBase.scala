@@ -24,7 +24,7 @@ import org.apache.spark.Partition
 import org.apache.spark.TaskContext
 import org.apache.spark.sql.auron.{EmptyNativeRDD, NativeRDD}
 import org.apache.spark.sql.execution.FileSourceScanExec
-import org.apache.spark.sql.execution.datasources.FilePartition
+import org.apache.spark.sql.execution.datasources.PartitionedFile
 
 import org.apache.auron.{protobuf => pb}
 import org.apache.auron.metric.SparkMetricNode
@@ -33,8 +33,11 @@ abstract class NativeOrcScanBase(basedFileScan: FileSourceScanExec)
     extends NativeFileSourceScanBase(basedFileScan) {
 
   override def doExecuteNative(): NativeRDD = {
-    val partitions = inputFileScanRDD.filePartitions.toArray
-    if (partitions.length > 0) {
+    val filePartitions = inputFileScanRDD.filePartitions.toArray
+    if (filePartitions.nonEmpty) {
+      val partitions = NativeFileSourceScanBase.attachFileSizes(
+        filePartitions,
+        (file: PartitionedFile) => file.filePath)
       val nativeMetrics = SparkMetricNode(
         metrics,
         Nil,
@@ -49,24 +52,27 @@ abstract class NativeOrcScanBase(basedFileScan: FileSourceScanExec)
         }))
       val nativePruningPredicateFilters = this.nativePruningPredicateFilters
       val nativeFileSchema = this.nativeFileSchema
-      val nativeFileGroups = this.nativeFileGroups
       val nativePartitionSchema = this.nativePartitionSchema
+      val partitionSchema = basedFileScan.relation.partitionSchema
       val projection = schema.map(field => basedFileScan.relation.schema.fieldIndex(field.name))
       val broadcastedHadoopConf = this.broadcastedHadoopConf
+      val getFsTimeMetric = metrics("io_time_getfs")
       val numPartitions = partitions.length
 
-      new NativeRDD(
+      new NativeFileScanRDD(
         sparkContext,
         nativeMetrics,
         partitions.asInstanceOf[Array[Partition]],
-        None,
-        Nil,
-        rddShuffleReadFull = true,
         (partition, _) => {
           val resourceId = s"NativeOrcScanExec:${UUID.randomUUID().toString}"
-          putJniBridgeResource(resourceId, broadcastedHadoopConf)
+          NativeFileSourceScanBase.registerJniFsResource(
+            resourceId,
+            broadcastedHadoopConf,
+            getFsTimeMetric)
 
-          val nativeFileGroup = nativeFileGroups(partition.asInstanceOf[FilePartition])
+          val nativeFileGroup = NativeFileSourceScanBase.buildFileGroup(
+            partition.asInstanceOf[NativeFilePartition],
+            partitionSchema)
           val nativeFileScanExecConf = pb.FileScanExecConf
             .newBuilder()
             .setNumPartitions(numPartitions)
@@ -89,10 +95,7 @@ abstract class NativeOrcScanBase(basedFileScan: FileSourceScanExec)
             .setOrcScan(nativeOrcScanExecBuilder.build())
             .build()
         },
-        friendlyName = "NativeRDD.OrcScan") {
-        override protected def getPreferredLocations(split: Partition): Seq[String] =
-          split.asInstanceOf[FilePartition].preferredLocations().toSeq
-      }
+        friendlyName = "NativeRDD.OrcScan")
     } else {
       new EmptyNativeRDD(sparkContext)
     }
