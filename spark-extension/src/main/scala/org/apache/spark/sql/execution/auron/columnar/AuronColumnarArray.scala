@@ -166,13 +166,23 @@ class AuronColumnarArray(data: AuronColumnVector, offset: Int, length: Int) exte
     throw new UnsupportedOperationException
   }
 
-  @sparkver("4.0 / 4.1 / 4.2")
+  @sparkver("4.0 / 4.1 / 4.2 / 4.3")
   override def getVariant(i: Int): org.apache.spark.unsafe.types.VariantVal = {
     throw new UnsupportedOperationException
   }
 
-  @sparkver("4.2")
+  @sparkver("4.2 / 4.3")
   override def getBinaryView(i: Int): org.apache.spark.unsafe.types.BinaryView = {
+    throw new UnsupportedOperationException
+  }
+
+  @sparkver("4.3")
+  override def getTimestampNTZNanos(i: Int): org.apache.spark.unsafe.types.TimestampNanosVal = {
+    throw new UnsupportedOperationException
+  }
+
+  @sparkver("4.3")
+  override def getTimestampLTZNanos(i: Int): org.apache.spark.unsafe.types.TimestampNanosVal = {
     throw new UnsupportedOperationException
   }
 }

@@ -302,7 +302,7 @@ abstract class NativeBroadcastExchangeBase(
     }
   }
 
-  @sparkver("4.0 / 4.1 / 4.2")
+  @sparkver("4.0 / 4.1 / 4.2 / 4.3")
   private def getRelationFuture = {
     SQLExecution.withThreadLocalCaptured[Broadcast[Any]](
       this.session.sqlContext.sparkSession,

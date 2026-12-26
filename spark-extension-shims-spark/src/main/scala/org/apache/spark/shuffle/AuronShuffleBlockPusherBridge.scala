@@ -24,7 +24,7 @@ import org.apache.auron.sparkverEnableMembers
 // push-based shuffle (SPARK-32923) only exists on Spark 3.2+; on older shims
 // the object shell stays with an empty body (a top-level object cannot be
 // macro-expanded away entirely)
-@sparkverEnableMembers("3.2 / 3.3 / 3.4 / 3.5 / 4.0 / 4.1 / 4.2")
+@sparkverEnableMembers("3.2 / 3.3 / 3.4 / 3.5 / 4.0 / 4.1 / 4.2 / 4.3")
 private[spark] object AuronShuffleBlockPusherBridge {
 
   /**

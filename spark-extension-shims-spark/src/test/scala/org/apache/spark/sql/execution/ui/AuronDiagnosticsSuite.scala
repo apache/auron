@@ -31,7 +31,7 @@ class AuronDiagnosticsSuite extends SparkFunSuite {
   private def writeEvent(event: org.apache.spark.scheduler.SparkListenerEvent): String =
     org.json4s.jackson.JsonMethods.compact(JsonProtocol.sparkEventToJson(event))
 
-  @sparkver("3.4 / 3.5 / 4.0 / 4.1 / 4.2")
+  @sparkver("3.4 / 3.5 / 4.0 / 4.1 / 4.2 / 4.3")
   private def writeEvent(event: org.apache.spark.scheduler.SparkListenerEvent): String =
     JsonProtocol.sparkEventToJsonString(event)
 
@@ -39,14 +39,14 @@ class AuronDiagnosticsSuite extends SparkFunSuite {
   private def readEvent(json: String): org.apache.spark.scheduler.SparkListenerEvent =
     JsonProtocol.sparkEventFromJson(org.json4s.jackson.JsonMethods.parse(json))
 
-  @sparkver("3.4 / 3.5 / 4.0 / 4.1 / 4.2")
+  @sparkver("3.4 / 3.5 / 4.0 / 4.1 / 4.2 / 4.3")
   private def readEvent(json: String): org.apache.spark.scheduler.SparkListenerEvent =
     JsonProtocol.sparkEventFromJson(json)
 
   @sparkver("3.0 / 3.1 / 3.2 / 3.3 / 3.4 / 3.5")
   private def emptyScan(): LocalTableScanExec = LocalTableScanExec(Nil, Nil)
 
-  @sparkver("4.0 / 4.1 / 4.2")
+  @sparkver("4.0 / 4.1 / 4.2 / 4.3")
   private def emptyScan(): LocalTableScanExec = LocalTableScanExec(Nil, Nil, None)
 
   @sparkver("3.0")
@@ -59,7 +59,7 @@ class AuronDiagnosticsSuite extends SparkFunSuite {
     org.apache.spark.sql.execution.adaptive
       .CustomShuffleReaderExec(child, Seq(CoalescedPartitionSpec(0, 1)))
 
-  @sparkver("3.2 / 3.3 / 3.4 / 3.5 / 4.0 / 4.1 / 4.2")
+  @sparkver("3.2 / 3.3 / 3.4 / 3.5 / 4.0 / 4.1 / 4.2 / 4.3")
   private def shuffleReader(child: SparkPlan): SparkPlan =
     org.apache.spark.sql.execution.adaptive
       .AQEShuffleReadExec(child, Seq(CoalescedPartitionSpec(0, 1)))

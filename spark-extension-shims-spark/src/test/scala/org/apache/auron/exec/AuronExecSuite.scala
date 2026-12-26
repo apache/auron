@@ -16,18 +16,20 @@
  */
 package org.apache.auron.exec
 
-import org.apache.spark.sql.AuronQueryTest
+import org.apache.spark.sql.{AuronQueryTest, DataFrame}
 import org.apache.spark.sql.catalyst.expressions.Alias
 import org.apache.spark.sql.catalyst.expressions.PercentRank
 import org.apache.spark.sql.catalyst.expressions.SortOrder
 import org.apache.spark.sql.catalyst.expressions.WindowExpression
 import org.apache.spark.sql.catalyst.expressions.WindowSpecDefinition
+import org.apache.spark.sql.catalyst.expressions.aggregate.Complete
+import org.apache.spark.sql.execution.aggregate.BaseAggregateExec
 import org.apache.spark.sql.execution.auron.plan.{NativeCollectLimitExec, NativeGlobalLimitExec, NativeLocalLimitExec, NativeTakeOrderedExec}
 import org.apache.spark.sql.execution.auron.plan.NativeWindowExec
 import org.apache.spark.sql.internal.SQLConf
 
 import org.apache.auron.BaseAuronSQLSuite
-import org.apache.auron.util.AuronTestUtils
+import org.apache.auron.util.{AuronTestUtils, SparkVersionUtil}
 
 class AuronExecSuite extends AuronQueryTest with BaseAuronSQLSuite {
 
@@ -107,11 +109,29 @@ class AuronExecSuite extends AuronQueryTest with BaseAuronSQLSuite {
     }
   }
 
+  private def checkLimitWithAggregation(dataframe: () => DataFrame): DataFrame = {
+    if (SparkVersionUtil.SPARK_RUNTIME_VERSION < "4.3") {
+      checkSparkAnswerAndOperator(dataframe)
+    } else {
+      val df = checkSparkAnswerAndOperator(dataframe, requireNative = false)
+      // Spark can plan a single Complete aggregate over a single-partition limit input.
+      val unexpected = stripAQEPlan(df.queryExecution.executedPlan).collect {
+        case agg: BaseAggregateExec
+            if agg.aggregateExpressions.nonEmpty && agg.aggregateExpressions.forall(
+              _.mode == Complete) =>
+          None
+        case op if !isNativeOrPassThrough(op) => Some(op)
+      }.flatten
+      assert(unexpected.isEmpty, s"Unexpected Spark operators: ${unexpected.map(_.nodeName)}")
+      df
+    }
+  }
+
   test("GlobalLimit and LocalLimit") {
     withTempView("t1") {
       sql("create table if not exists t1(id INT) using parquet")
       sql("insert into t1 values(1),(2),(3),(3),(3),(4),(5),(6),(7),(8),(9),(10)")
-      val df = checkSparkAnswerAndOperator(() =>
+      val df = checkLimitWithAggregation(() =>
         spark
           .sql(s"""
                |select id from (
@@ -135,7 +155,7 @@ class AuronExecSuite extends AuronQueryTest with BaseAuronSQLSuite {
         Seq((5, 0), (10, 0), (5, 2), (10, 2), (1, 5), (3, 8)).foreach {
           case (limit, offset) => {
             val query = s"select * from t1 limit $limit offset $offset"
-            val df = checkSparkAnswerAndOperator(() => spark.sql(query).groupBy("id").count())
+            val df = checkLimitWithAggregation(() => spark.sql(query).groupBy("id").count())
             assert(collect(df.queryExecution.executedPlan) { case e: NativeGlobalLimitExec =>
               e
             }.size == 1)
@@ -149,7 +169,7 @@ class AuronExecSuite extends AuronQueryTest with BaseAuronSQLSuite {
     withTempView("t1") {
       sql("create table if not exists t1(id INT) using parquet")
       sql("insert into t1 values(1),(2),(3),(3),(3),(4),(5),(6),(7),(8),(9),(10)")
-      val df = checkSparkAnswerAndOperator(() =>
+      val df = checkLimitWithAggregation(() =>
         spark
           .sql(s"""
                | select id from t1 order by id limit 5
@@ -180,7 +200,7 @@ class AuronExecSuite extends AuronQueryTest with BaseAuronSQLSuite {
         Seq((5, 0), (10, 0), (5, 2), (10, 2), (1, 5), (3, 8)).foreach {
           case (limit, offset) => {
             val query = s"select * from t1 order by id limit $limit offset $offset"
-            val df = checkSparkAnswerAndOperator(() => spark.sql(query).groupBy("id").count())
+            val df = checkLimitWithAggregation(() => spark.sql(query).groupBy("id").count())
             assert(collect(df.queryExecution.executedPlan) { case e: NativeTakeOrderedExec =>
               e
             }.size == 1)

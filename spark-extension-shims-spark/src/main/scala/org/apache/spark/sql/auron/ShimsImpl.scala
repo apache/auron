@@ -29,7 +29,9 @@ import org.apache.spark.internal.config
 import org.apache.spark.rdd.RDD
 import org.apache.spark.scheduler.MapStatus
 import org.apache.spark.shuffle.IndexShuffleBlockResolver
+import org.apache.spark.shuffle.ShuffleBlockResolver
 import org.apache.spark.shuffle.ShuffleHandle
+import org.apache.spark.shuffle.ShuffleManager
 import org.apache.spark.shuffle.ShuffleWriteMetricsReporter
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.SQLContext
@@ -97,7 +99,7 @@ import org.apache.spark.sql.execution.auron.plan.NativeUnionExec
 import org.apache.spark.sql.execution.auron.plan.NativeWindowBase
 import org.apache.spark.sql.execution.auron.plan.NativeWindowExec
 import org.apache.spark.sql.execution.auron.plan.Util
-import org.apache.spark.sql.execution.auron.shuffle.{AuronBlockStoreShuffleReaderBase, AuronRssShuffleManagerBase, RssPartitionWriterBase}
+import org.apache.spark.sql.execution.auron.shuffle.{AuronBlockStoreShuffleReaderBase, RssPartitionWriterBase}
 import org.apache.spark.sql.execution.datasources.PartitionedFile
 import org.apache.spark.sql.execution.datasources.v2.BatchScanExec
 import org.apache.spark.sql.execution.exchange.{BroadcastExchangeLike, ReusedExchangeExec, ShuffleExchangeExec}
@@ -150,7 +152,7 @@ class ShimsImpl extends Shims with Logging {
     value
   }
 
-  @sparkver("3.3 / 3.4 / 3.5 / 4.0 / 4.1 / 4.2")
+  @sparkver("3.3 / 3.4 / 3.5 / 4.0 / 4.1 / 4.2 / 4.3")
   override private[auron] def executorMemoryOverheadFactor(conf: SparkConf): Double =
     conf.get(org.apache.spark.internal.config.EXECUTOR_MEMORY_OVERHEAD_FACTOR)
 
@@ -173,7 +175,10 @@ class ShimsImpl extends Shims with Logging {
   @sparkver("4.2")
   override def shimVersion: String = "spark-4.2"
 
-  @sparkver("3.2 / 3.3 / 3.4 / 3.5 / 4.0 / 4.1 / 4.2")
+  @sparkver("4.3")
+  override def shimVersion: String = "spark-4.3"
+
+  @sparkver("3.2 / 3.3 / 3.4 / 3.5 / 4.0 / 4.1 / 4.2 / 4.3")
   override def initExtension(): Unit = {
     ValidateSparkPlanInjector.inject()
 
@@ -388,22 +393,22 @@ class ShimsImpl extends Shims with Logging {
       runtimeFilters: Seq[Expression]): BatchScanExec =
     exec.copy(exec.output, exec.scan, runtimeFilters, exec.ordering, exec.table, exec.spjParams)
 
-  @sparkver("4.2")
+  @sparkver("4.2 / 4.3")
   override def copyBatchScanExecWithRuntimeFilters(
       exec: BatchScanExec,
       runtimeFilters: Seq[Expression]): BatchScanExec =
     exec.copy(exec.output, exec.scan, runtimeFilters, exec.ordering, exec.table)
 
-  @sparkver("3.4 / 3.5 / 4.0 / 4.1 / 4.2")
+  @sparkver("3.4 / 3.5 / 4.0 / 4.1 / 4.2 / 4.3")
   private def effectiveLimit(rawLimit: Int): Int =
     if (rawLimit == -1) Int.MaxValue else rawLimit
 
-  @sparkver("3.4 / 3.5 / 4.0 / 4.1 / 4.2")
+  @sparkver("3.4 / 3.5 / 4.0 / 4.1 / 4.2 / 4.3")
   override def getLimitAndOffset(plan: GlobalLimitExec): (Int, Int) = {
     (effectiveLimit(plan.limit), plan.offset)
   }
 
-  @sparkver("3.4 / 3.5 / 4.0 / 4.1 / 4.2")
+  @sparkver("3.4 / 3.5 / 4.0 / 4.1 / 4.2 / 4.3")
   override def getLimitAndOffset(plan: TakeOrderedAndProjectExec): (Int, Int) = {
     (effectiveLimit(plan.limit), plan.offset)
   }
@@ -417,7 +422,7 @@ class ShimsImpl extends Shims with Logging {
   override def createNativeLocalLimitExec(limit: Int, child: SparkPlan): NativeLocalLimitBase =
     NativeLocalLimitExec(limit, child)
 
-  @sparkver("3.4 / 3.5 / 4.0 / 4.1 / 4.2")
+  @sparkver("3.4 / 3.5 / 4.0 / 4.1 / 4.2 / 4.3")
   override def getLimitAndOffset(plan: CollectLimitExec): (Int, Int) = {
     (effectiveLimit(plan.limit), plan.offset)
   }
@@ -582,7 +587,7 @@ class ShimsImpl extends Shims with Logging {
       length: Long,
       numRecords: Long): FileSegment = new FileSegment(file, offset, length)
 
-  @sparkver("3.2 / 3.3 / 3.4 / 3.5 / 4.0 / 4.1 / 4.2")
+  @sparkver("3.2 / 3.3 / 3.4 / 3.5 / 4.0 / 4.1 / 4.2 / 4.3")
   override def commit(
       dep: ShuffleDependency[_, _, _],
       shuffleBlockResolver: IndexShuffleBlockResolver,
@@ -632,11 +637,43 @@ class ShimsImpl extends Shims with Logging {
       mapId: Long): MapStatus =
     MapStatus.apply(shuffleServerId, partitionLengthMap, mapId)
 
+  @sparkver("3.0 / 3.1 / 3.2 / 3.3 / 3.4 / 3.5 / 4.0 / 4.1 / 4.2")
+  override def shuffleManagerFor(dependency: ShuffleDependency[_, _, _]): ShuffleManager =
+    SparkEnv.get.shuffleManager
+
+  @sparkver("4.3")
+  override def shuffleManagerFor(dependency: ShuffleDependency[_, _, _]): ShuffleManager =
+    SparkEnv.get.shuffleManagerFor(dependency)
+
+  @sparkver("3.0 / 3.1 / 3.2 / 3.3 / 3.4 / 3.5 / 4.0 / 4.1 / 4.2")
+  override def shuffleBlockResolver(
+      dependency: ShuffleDependency[_, _, _]): Option[ShuffleBlockResolver] =
+    Option(shuffleManagerFor(dependency).shuffleBlockResolver)
+
+  @sparkver("4.3")
+  override def shuffleBlockResolver(
+      dependency: ShuffleDependency[_, _, _]): Option[ShuffleBlockResolver] = {
+    shuffleManagerFor(dependency) match {
+      case manager: org.apache.spark.shuffle.BlockingShuffleManager =>
+        Option(manager.shuffleBlockResolver)
+      case _ => None
+    }
+  }
+
+  @sparkver("3.0 / 3.1 / 3.2 / 3.3 / 3.4 / 3.5 / 4.0 / 4.1 / 4.2")
+  private def usesRssShuffleManager: Boolean = {
+    import org.apache.spark.sql.execution.auron.shuffle.AuronRssShuffleManagerBase
+    SparkEnv.get.shuffleManager.isInstanceOf[AuronRssShuffleManagerBase]
+  }
+
+  @sparkver("4.3")
+  private def usesRssShuffleManager: Boolean = false // Spark 4.3 supports local shuffle only.
+
   override def getShuffleWriteExec(
       input: pb.PhysicalPlanNode,
       nativeOutputPartitioning: pb.PhysicalRepartition.Builder): pb.PhysicalPlanNode = {
 
-    if (SparkEnv.get.shuffleManager.isInstanceOf[AuronRssShuffleManagerBase]) {
+    if (usesRssShuffleManager) {
       return pb.PhysicalPlanNode
         .newBuilder()
         .setRssShuffleWriter(
@@ -739,7 +776,7 @@ class ShimsImpl extends Shims with Logging {
       isPruningExpr: Boolean,
       fallback: Expression => pb.PhysicalExprNode): Option[pb.PhysicalExprNode] = None
 
-  @sparkver("4.0 / 4.1 / 4.2")
+  @sparkver("4.0 / 4.1 / 4.2 / 4.3")
   private def convertCollationAwareMurmur3Hash(
       e: Expression,
       isPruningExpr: Boolean,
@@ -779,7 +816,7 @@ class ShimsImpl extends Shims with Logging {
       isPruningExpr: Boolean,
       fallback: Expression => pb.PhysicalExprNode): Option[pb.PhysicalExprNode] = None
 
-  @sparkver("4.2")
+  @sparkver("4.2 / 4.3")
   private def convertFloatingArrayNormalization(
       e: Expression,
       isPruningExpr: Boolean,
@@ -813,7 +850,7 @@ class ShimsImpl extends Shims with Logging {
   @nowarn("cat=unused")
   private def isUnixDateConversion(e: Expression): Boolean = false
 
-  @sparkver("3.1 / 3.2 / 3.3 / 3.4 / 3.5 / 4.0 / 4.1 / 4.2")
+  @sparkver("3.1 / 3.2 / 3.3 / 3.4 / 3.5 / 4.0 / 4.1 / 4.2 / 4.3")
   private def isUnixDateConversion(e: Expression): Boolean = {
     import org.apache.spark.sql.catalyst.expressions.{DateFromUnixDate, UnixDate}
     e.isInstanceOf[UnixDate] || e.isInstanceOf[DateFromUnixDate]
@@ -862,7 +899,7 @@ class ShimsImpl extends Shims with Logging {
   @sparkver("3.0")
   override def getMakeDateFailOnError(expr: Expression): Boolean = false
 
-  @sparkver("3.1 / 3.2 / 3.3 / 3.4 / 3.5 / 4.0 / 4.1 / 4.2")
+  @sparkver("3.1 / 3.2 / 3.3 / 3.4 / 3.5 / 4.0 / 4.1 / 4.2 / 4.3")
   override def getMakeDateFailOnError(expr: Expression): Boolean = {
     import org.apache.spark.sql.catalyst.expressions.MakeDate
     expr.asInstanceOf[MakeDate].failOnError
@@ -871,7 +908,7 @@ class ShimsImpl extends Shims with Logging {
   @sparkver("3.0 / 3.1 / 3.2 / 3.3")
   override def getRoundFailOnError(expr: Expression): Boolean = false
 
-  @sparkver("3.4 / 3.5 / 4.0 / 4.1 / 4.2")
+  @sparkver("3.4 / 3.5 / 4.0 / 4.1 / 4.2 / 4.3")
   override def getRoundFailOnError(expr: Expression): Boolean = {
     import org.apache.spark.sql.catalyst.expressions.{BRound, Round}
     expr match {
@@ -883,7 +920,7 @@ class ShimsImpl extends Shims with Logging {
   @sparkver("3.0 / 3.1")
   override def getNextDayFailOnError(expr: Expression): Boolean = false
 
-  @sparkver("3.2 / 3.3 / 3.4 / 3.5 / 4.0 / 4.1 / 4.2")
+  @sparkver("3.2 / 3.3 / 3.4 / 3.5 / 4.0 / 4.1 / 4.2 / 4.3")
   override def getNextDayFailOnError(expr: Expression): Boolean = {
     import org.apache.spark.sql.catalyst.expressions.NextDay
     expr.asInstanceOf[NextDay].failOnError
@@ -927,7 +964,7 @@ class ShimsImpl extends Shims with Logging {
     expr.asInstanceOf[AggregateExpression].filter
   }
 
-  @sparkver("3.2 / 3.3 / 3.4 / 3.5 / 4.0 / 4.1 / 4.2")
+  @sparkver("3.2 / 3.3 / 3.4 / 3.5 / 4.0 / 4.1 / 4.2 / 4.3")
   private def isAQEShuffleRead(exec: SparkPlan): Boolean = {
     import org.apache.spark.sql.execution.adaptive.AQEShuffleReadExec
     exec.isInstanceOf[AQEShuffleReadExec]
@@ -939,7 +976,7 @@ class ShimsImpl extends Shims with Logging {
     exec.isInstanceOf[CustomShuffleReaderExec]
   }
 
-  @sparkver("3.2 / 3.3 / 3.4 / 3.5 / 4.0 / 4.1 / 4.2")
+  @sparkver("3.2 / 3.3 / 3.4 / 3.5 / 4.0 / 4.1 / 4.2 / 4.3")
   private def executeNativeAQEShuffleReader(exec: SparkPlan): NativeRDD = {
     import org.apache.spark.sql.execution.adaptive.AQEShuffleReadExec
     import org.apache.spark.sql.execution.CoalescedMapperPartitionSpec
@@ -947,7 +984,8 @@ class ShimsImpl extends Shims with Logging {
     exec match {
       case AQEShuffleReadExec(child, _) if isNative(child) =>
         val shuffledRDD = exec.execute().asInstanceOf[ShuffledRowRDD]
-        val shuffleHandle = shuffledRDD.dependency.shuffleHandle
+        val dependency = shuffledRDD.dependency
+        val shuffleHandle = dependency.shuffleHandle
 
         val inputRDD = executeNative(child)
         val nativeShuffle = getUnderlyingNativePlan(child).asInstanceOf[NativeShuffleExchangeExec]
@@ -981,9 +1019,10 @@ class ShimsImpl extends Shims with Logging {
             val spec = FieldUtils
               .readDeclaredField(partition, "spec", true)
               .asInstanceOf[ShufflePartitionSpec]
+            val shuffleManager = Shims.get.shuffleManagerFor(dependency)
             val reader = spec match {
               case CoalescedPartitionSpec(startReducerIndex, endReducerIndex, _) =>
-                SparkEnv.get.shuffleManager.getReader(
+                shuffleManager.getReader(
                   shuffleHandle,
                   startReducerIndex,
                   endReducerIndex,
@@ -991,7 +1030,7 @@ class ShimsImpl extends Shims with Logging {
                   sqlMetricsReporter)
 
               case CoalescedMapperPartitionSpec(startMapIndex, endMapIndex, numReducers) =>
-                SparkEnv.get.shuffleManager.getReader(
+                shuffleManager.getReader(
                   shuffleHandle,
                   startMapIndex,
                   endMapIndex,
@@ -1001,7 +1040,7 @@ class ShimsImpl extends Shims with Logging {
                   sqlMetricsReporter)
 
               case PartialReducerPartitionSpec(reducerIndex, startMapIndex, endMapIndex, _) =>
-                SparkEnv.get.shuffleManager.getReader(
+                shuffleManager.getReader(
                   shuffleHandle,
                   startMapIndex,
                   endMapIndex,
@@ -1011,7 +1050,7 @@ class ShimsImpl extends Shims with Logging {
                   sqlMetricsReporter)
 
               case PartialMapperPartitionSpec(mapIndex, startReducerIndex, endReducerIndex) =>
-                SparkEnv.get.shuffleManager.getReader(
+                shuffleManager.getReader(
                   shuffleHandle,
                   mapIndex,
                   mapIndex + 1,
@@ -1239,7 +1278,7 @@ class ShimsImpl extends Shims with Logging {
     }
   }
 
-  @sparkver("3.2 / 3.3 / 3.4 / 3.5 / 4.0 / 4.1 / 4.2")
+  @sparkver("3.2 / 3.3 / 3.4 / 3.5 / 4.0 / 4.1 / 4.2 / 4.3")
   override def getSqlContext(sparkPlan: SparkPlan): SQLContext =
     sparkPlan.session.sqlContext
 
@@ -1261,7 +1300,7 @@ class ShimsImpl extends Shims with Logging {
       size: Long): PartitionedFile =
     PartitionedFile(partitionValues, filePath, offset, size)
 
-  @sparkver("3.4 / 3.5 / 4.0 / 4.1 / 4.2")
+  @sparkver("3.4 / 3.5 / 4.0 / 4.1 / 4.2 / 4.3")
   override def getPartitionedFile(
       partitionValues: InternalRow,
       filePath: String,
@@ -1272,7 +1311,7 @@ class ShimsImpl extends Shims with Logging {
     PartitionedFile(partitionValues, SparkPath.fromPath(new Path(filePath)), offset, size)
   }
 
-  @sparkver("3.1 / 3.2 / 3.3 / 3.4 / 3.5 / 4.0 / 4.1 / 4.2")
+  @sparkver("3.1 / 3.2 / 3.3 / 3.4 / 3.5 / 4.0 / 4.1 / 4.2 / 4.3")
   override def getMinPartitionNum(sparkSession: SparkSession): Int =
     sparkSession.sessionState.conf.filesMinPartitionNum
       .getOrElse(sparkSession.sparkContext.defaultParallelism)
@@ -1295,13 +1334,13 @@ class ShimsImpl extends Shims with Logging {
   }
 
   @nowarn("cat=unused") // Some params temporarily unused
-  @sparkver("3.4 / 3.5 / 4.0 / 4.1 / 4.2")
+  @sparkver("3.4 / 3.5 / 4.0 / 4.1 / 4.2 / 4.3")
   private def convertPromotePrecision(
       e: Expression,
       isPruningExpr: Boolean,
       fallback: Expression => pb.PhysicalExprNode): Option[pb.PhysicalExprNode] = None
 
-  @sparkver("3.3 / 3.4 / 3.5 / 4.0 / 4.1 / 4.2")
+  @sparkver("3.3 / 3.4 / 3.5 / 4.0 / 4.1 / 4.2 / 4.3")
   private def convertBloomFilterAgg(
       agg: AggregateFunction): Option[pb.PhysicalAggExprNode.Builder] = {
     import org.apache.spark.sql.catalyst.expressions.aggregate.BloomFilterAggregate
@@ -1332,7 +1371,7 @@ class ShimsImpl extends Shims with Logging {
   private def convertBloomFilterAgg(
       agg: AggregateFunction): Option[pb.PhysicalAggExprNode.Builder] = None
 
-  @sparkver("3.3 / 3.4 / 3.5 / 4.0 / 4.1 / 4.2")
+  @sparkver("3.3 / 3.4 / 3.5 / 4.0 / 4.1 / 4.2 / 4.3")
   private def convertBloomFilterMightContain(
       e: Expression,
       isPruningExpr: Boolean,
@@ -1367,7 +1406,7 @@ class ShimsImpl extends Shims with Logging {
     exec.initialPlan
   }
 
-  @sparkver("3.1 / 3.2 / 3.3 / 3.4 / 3.5 / 4.0 / 4.1 / 4.2")
+  @sparkver("3.1 / 3.2 / 3.3 / 3.4 / 3.5 / 4.0 / 4.1 / 4.2 / 4.3")
   override def getAdaptiveInputPlan(exec: AdaptiveSparkPlanExec): SparkPlan = {
     exec.inputPlan
   }
@@ -1397,7 +1436,7 @@ class ShimsImpl extends Shims with Logging {
       })
   }
 
-  @sparkver("3.1 / 3.2 / 3.3 / 3.4 / 3.5 / 4.0 / 4.1 / 4.2")
+  @sparkver("3.1 / 3.2 / 3.3 / 3.4 / 3.5 / 4.0 / 4.1 / 4.2 / 4.3")
   override def getJoinBuildSide(exec: SparkPlan): JoinBuildSide = {
     import org.apache.spark.sql.catalyst.optimizer.BuildLeft
     convertJoinBuildSide(
@@ -1408,13 +1447,13 @@ class ShimsImpl extends Shims with Logging {
       })
   }
 
-  @sparkver("3.2 / 3.3 / 3.4 / 3.5 / 4.0 / 4.1 / 4.2")
+  @sparkver("3.2 / 3.3 / 3.4 / 3.5 / 4.0 / 4.1 / 4.2 / 4.3")
   override def getIsSkewJoinFromSHJ(exec: ShuffledHashJoinExec): Boolean = exec.isSkewJoin
 
   @sparkver("3.0 / 3.1")
   override def getIsSkewJoinFromSHJ(exec: ShuffledHashJoinExec): Boolean = false
 
-  @sparkver("3.2 / 3.3 / 3.4 / 3.5 / 4.0 / 4.1 / 4.2")
+  @sparkver("3.2 / 3.3 / 3.4 / 3.5 / 4.0 / 4.1 / 4.2 / 4.3")
   override def getShuffleStagePartitionBytes(exec: SparkPlan): Option[Array[Long]] = {
     exec match {
       case stage: ShuffleQueryStageExec if stage.isMaterialized =>
@@ -1434,13 +1473,13 @@ class ShimsImpl extends Shims with Logging {
     }
   }
 
-  @sparkver("3.1 / 3.2 / 3.3 / 3.4 / 3.5 / 4.0 / 4.1 / 4.2")
+  @sparkver("3.1 / 3.2 / 3.3 / 3.4 / 3.5 / 4.0 / 4.1 / 4.2 / 4.3")
   override def getShuffleOrigin(exec: ShuffleExchangeExec): Option[Any] = Some(exec.shuffleOrigin)
 
   @sparkver("3.0")
   override def getShuffleOrigin(exec: ShuffleExchangeExec): Option[Any] = None
 
-  @sparkver("3.1 / 3.2 / 3.3 / 3.4 / 3.5 / 4.0 / 4.1 / 4.2")
+  @sparkver("3.1 / 3.2 / 3.3 / 3.4 / 3.5 / 4.0 / 4.1 / 4.2 / 4.3")
   override def isNullAwareAntiJoin(exec: BroadcastHashJoinExec): Boolean =
     exec.isNullAwareAntiJoin
 
@@ -1451,7 +1490,7 @@ class ShimsImpl extends Shims with Logging {
 case class ForceNativeExecutionWrapper(override val child: SparkPlan)
     extends ForceNativeExecutionWrapperBase(child) {
 
-  @sparkver("3.2 / 3.3 / 3.4 / 3.5 / 4.0 / 4.1 / 4.2")
+  @sparkver("3.2 / 3.3 / 3.4 / 3.5 / 4.0 / 4.1 / 4.2 / 4.3")
   override def withNewChildInternal(newChild: SparkPlan): SparkPlan =
     copy(child = newChild)
 
@@ -1466,6 +1505,6 @@ case class NativeExprWrapper(
     override val nullable: Boolean)
     extends NativeExprWrapperBase(nativeExpr, dataType, nullable) {
 
-  @sparkver("3.2 / 3.3 / 3.4 / 3.5 / 4.0 / 4.1 / 4.2")
+  @sparkver("3.2 / 3.3 / 3.4 / 3.5 / 4.0 / 4.1 / 4.2 / 4.3")
   override def withNewChildrenInternal(newChildren: IndexedSeq[Expression]): Expression = copy()
 }

@@ -410,6 +410,14 @@
     </profile>
 
     <profile>
+      <id>spark-4.3</id>
+      <properties>
+        <shimName>spark-4.3</shimName>
+        <sparkVersion>4.3.0</sparkVersion>
+      </properties>
+    </profile>
+
+    <profile>
       <id>scala-2.12</id>
       <properties>
         <scalaVersion>2.12</scalaVersion>
