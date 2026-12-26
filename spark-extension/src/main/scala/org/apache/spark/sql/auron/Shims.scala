@@ -255,6 +255,12 @@ abstract class Shims {
 
   def getLikeEscapeChar(expr: Expression): Char
 
+  /**
+   * Returns whether Spark trims this leading or trailing byte when casting a string to an
+   * integral or boolean type.
+   */
+  def shouldTrimForIntegralOrBooleanCast(b: Byte): Boolean
+
   def getMakeDateFailOnError(expr: Expression): Boolean
 
   def getRoundFailOnError(expr: Expression): Boolean
