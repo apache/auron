@@ -48,7 +48,8 @@ final case class PaimonScanPlan(
     fileFormat: String,
     readSchema: StructType,
     fileSchema: StructType,
-    partitionSchema: StructType)
+    partitionSchema: StructType,
+    fieldIdsByName: Map[String, Int])
 
 object PaimonScanSupport extends Logging {
 
@@ -139,6 +140,20 @@ object PaimonScanSupport extends Logging {
     val partitionSchema = StructType(partitionFields)
     val fileSchema = StructType(fileFields)
 
+    // Parquet files written before a rename still carry the original physical column name.
+    // Map the requested names to Paimon's stable field IDs for the native reader.
+    val fieldIdsByName = if (fileFormat.equalsIgnoreCase(PaimonUtil.parquetFormat)) {
+      val resolver = SQLConf.get.resolver
+      val physicalFields = table.schema().fields().asScala
+      fileSchema.fieldNames.flatMap { name =>
+        physicalFields
+          .find(field => resolver(field.name(), name))
+          .map(field => name -> field.id())
+      }.toMap
+    } else {
+      Map.empty[String, Int]
+    }
+
     val partitions = inputPartitions(exec) match {
       case Some(p) => p
       case None =>
@@ -148,7 +163,14 @@ object PaimonScanSupport extends Logging {
     if (partitions.isEmpty) {
       logDebug("Paimon scan planned with empty input partitions.")
       return Some(
-        PaimonScanPlan(table, Seq.empty, fileFormat, readSchema, fileSchema, partitionSchema))
+        PaimonScanPlan(
+          table,
+          Seq.empty,
+          fileFormat,
+          readSchema,
+          fileSchema,
+          partitionSchema,
+          fieldIdsByName))
     }
 
     val splitsOpt = collectSplits(partitions)
@@ -211,7 +233,15 @@ object PaimonScanSupport extends Logging {
       }
     }
 
-    Some(PaimonScanPlan(table, files, fileFormat, readSchema, fileSchema, partitionSchema))
+    Some(
+      PaimonScanPlan(
+        table,
+        files,
+        fileFormat,
+        readSchema,
+        fileSchema,
+        partitionSchema,
+        fieldIdsByName))
   }
 
   private def containsName(names: Set[String], target: String): Boolean = {
