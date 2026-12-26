@@ -16,8 +16,8 @@ AdaptiveSparkPlan (80)
                                     +- ShuffleQueryStage (39), Statistics(X)
                                        +- NativeShuffleExchange (38)
                                           +- NativeHashAggregate (37)
-                                             +- NativeProject (36)
-                                                +- NativeExpand (35)
+                                             +- NativeExpand (36)
+                                                +- NativeProject (35)
                                                    +- NativeProject (34)
                                                       +- NativeSortMergeJoin Inner (33)
                                                          :- NativeSort (24)
@@ -228,77 +228,77 @@ Join condition: None
 Output [3]: [ws_net_paid#3, i_category#8, i_class#7]
 Input [5]: [ws_item_sk#2, ws_net_paid#3, #6#6, #7#7, #8#8]
 
-(35) NativeExpand
+(35) NativeProject
+Output [3]: [i_category#8, i_class#7, UnscaledValue(ws_net_paid#3) AS _c3#9]
 Input [3]: [ws_net_paid#3, i_category#8, i_class#7]
-Arguments: [[ws_net_paid#3, i_category#8, i_class#7, 0], [ws_net_paid#3, i_category#8, null, 1], [ws_net_paid#3, null, null, 3]], [ws_net_paid#3, i_category#9, i_class#10, spark_grouping_id#11]
 
-(36) NativeProject
-Output [4]: [i_category#9 AS i_category#9, i_class#10 AS i_class#10, spark_grouping_id#11 AS spark_grouping_id#11, UnscaledValue(ws_net_paid#3) AS _c3#12]
-Input [4]: [ws_net_paid#3, i_category#9, i_class#10, spark_grouping_id#11]
+(36) NativeExpand
+Input [3]: [i_category#8, i_class#7, _c3#9]
+Arguments: [[i_category#8, i_class#7, 0, _c3#9], [i_category#8, null, 1, _c3#9], [null, null, 3, _c3#9]], [i_category#10, i_class#11, spark_grouping_id#12, _c3#13]
 
 (37) NativeHashAggregate
-Input [4]: [i_category#9, i_class#10, spark_grouping_id#11, _c3#12]
-Keys [3]: [i_category#9, i_class#10, spark_grouping_id#11]
-Functions [1]: [partial_sum(_c3#12)]
-Aggregate Attributes [1]: [sum#13]
-Results [4]: [i_category#9, i_class#10, spark_grouping_id#11, #14]
+Input [4]: [i_category#10, i_class#11, spark_grouping_id#12, _c3#13]
+Keys [3]: [i_category#10, i_class#11, spark_grouping_id#12]
+Functions [1]: [partial_sum(_c3#13)]
+Aggregate Attributes [1]: [sum#14]
+Results [4]: [i_category#10, i_class#11, spark_grouping_id#12, #15]
 
 (38) NativeShuffleExchange
-Input [4]: [i_category#9, i_class#10, spark_grouping_id#11, #14]
-Arguments: hashpartitioning(i_category#9, i_class#10, spark_grouping_id#11, 100), ENSURE_REQUIREMENTS, [plan_id=5]
+Input [4]: [i_category#10, i_class#11, spark_grouping_id#12, #15]
+Arguments: hashpartitioning(i_category#10, i_class#11, spark_grouping_id#12, 100), ENSURE_REQUIREMENTS, [plan_id=5]
 
 (39) ShuffleQueryStage
-Output [4]: [i_category#9, i_class#10, spark_grouping_id#11, #14]
+Output [4]: [i_category#10, i_class#11, spark_grouping_id#12, #15]
 Arguments: X
 
 (40) AQEShuffleRead
-Input [4]: [i_category#9, i_class#10, spark_grouping_id#11, #14]
+Input [4]: [i_category#10, i_class#11, spark_grouping_id#12, #15]
 Arguments: coalesced
 
 (41) InputAdapter
-Input [4]: [i_category#9, i_class#10, spark_grouping_id#11, #14]
+Input [4]: [i_category#10, i_class#11, spark_grouping_id#12, #15]
 
 (42) NativeHashAggregate
-Input [4]: [i_category#9, i_class#10, spark_grouping_id#11, #14]
-Keys [3]: [i_category#9, i_class#10, spark_grouping_id#11]
+Input [4]: [i_category#10, i_class#11, spark_grouping_id#12, #15]
+Keys [3]: [i_category#10, i_class#11, spark_grouping_id#12]
 Functions [1]: [sum(UnscaledValue(ws_net_paid#3))]
-Aggregate Attributes [1]: [sum(UnscaledValue(ws_net_paid#3))#15]
-Results [4]: [i_category#9, i_class#10, spark_grouping_id#11, sum(UnscaledValue(ws_net_paid#3))#15]
+Aggregate Attributes [1]: [sum(UnscaledValue(ws_net_paid#3))#16]
+Results [4]: [i_category#10, i_class#11, spark_grouping_id#12, sum(UnscaledValue(ws_net_paid#3))#16]
 
 (43) NativeProject
-Output [7]: [MakeDecimal(sum(UnscaledValue(ws_net_paid#3))#15,17,2) AS total_sum#16, i_category#9, i_class#10, (cast((shiftright(spark_grouping_id#11, 1) & 1) as tinyint) + cast((shiftright(spark_grouping_id#11, 0) & 1) as tinyint)) AS lochierarchy#17, MakeDecimal(sum(UnscaledValue(ws_net_paid#3))#15,17,2) AS _w0#18, (cast((shiftright(spark_grouping_id#11, 1) & 1) as tinyint) + cast((shiftright(spark_grouping_id#11, 0) & 1) as tinyint)) AS _w1#19, CASE WHEN (cast((shiftright(spark_grouping_id#11, 0) & 1) as tinyint) = 0) THEN i_category#9 END AS _w2#20]
-Input [4]: [i_category#9, i_class#10, spark_grouping_id#11, sum(UnscaledValue(ws_net_paid#3))#15]
+Output [7]: [MakeDecimal(sum(UnscaledValue(ws_net_paid#3))#16,17,2) AS total_sum#17, i_category#10, i_class#11, (cast((shiftright(spark_grouping_id#12, 1) & 1) as tinyint) + cast((shiftright(spark_grouping_id#12, 0) & 1) as tinyint)) AS lochierarchy#18, MakeDecimal(sum(UnscaledValue(ws_net_paid#3))#16,17,2) AS _w0#19, (cast((shiftright(spark_grouping_id#12, 1) & 1) as tinyint) + cast((shiftright(spark_grouping_id#12, 0) & 1) as tinyint)) AS _w1#20, CASE WHEN (cast((shiftright(spark_grouping_id#12, 0) & 1) as tinyint) = 0) THEN i_category#10 END AS _w2#21]
+Input [4]: [i_category#10, i_class#11, spark_grouping_id#12, sum(UnscaledValue(ws_net_paid#3))#16]
 
 (44) NativeShuffleExchange
-Input [7]: [total_sum#16, i_category#9, i_class#10, lochierarchy#17, _w0#18, _w1#19, _w2#20]
-Arguments: hashpartitioning(_w1#19, _w2#20, 100), ENSURE_REQUIREMENTS, [plan_id=6]
+Input [7]: [total_sum#17, i_category#10, i_class#11, lochierarchy#18, _w0#19, _w1#20, _w2#21]
+Arguments: hashpartitioning(_w1#20, _w2#21, 100), ENSURE_REQUIREMENTS, [plan_id=6]
 
 (45) ShuffleQueryStage
-Output [7]: [total_sum#16, i_category#9, i_class#10, lochierarchy#17, _w0#18, _w1#19, _w2#20]
+Output [7]: [total_sum#17, i_category#10, i_class#11, lochierarchy#18, _w0#19, _w1#20, _w2#21]
 Arguments: X
 
 (46) AQEShuffleRead
-Input [7]: [total_sum#16, i_category#9, i_class#10, lochierarchy#17, _w0#18, _w1#19, _w2#20]
+Input [7]: [total_sum#17, i_category#10, i_class#11, lochierarchy#18, _w0#19, _w1#20, _w2#21]
 Arguments: coalesced
 
 (47) InputAdapter
-Input [7]: [total_sum#16, i_category#9, i_class#10, lochierarchy#17, _w0#18, _w1#19, _w2#20]
+Input [7]: [total_sum#17, i_category#10, i_class#11, lochierarchy#18, _w0#19, _w1#20, _w2#21]
 
 (48) NativeSort
-Input [7]: [total_sum#16, i_category#9, i_class#10, lochierarchy#17, _w0#18, _w1#19, _w2#20]
-Arguments: [_w1#19 ASC NULLS FIRST, _w2#20 ASC NULLS FIRST, _w0#18 DESC NULLS LAST], false
+Input [7]: [total_sum#17, i_category#10, i_class#11, lochierarchy#18, _w0#19, _w1#20, _w2#21]
+Arguments: [_w1#20 ASC NULLS FIRST, _w2#21 ASC NULLS FIRST, _w0#19 DESC NULLS LAST], false
 
 (49) NativeWindow
-Input [7]: [total_sum#16, i_category#9, i_class#10, lochierarchy#17, _w0#18, _w1#19, _w2#20]
-Arguments: [rank(_w0#18) windowspecdefinition(_w1#19, _w2#20, _w0#18 DESC NULLS LAST, specifiedwindowframe(RowFrame, unboundedpreceding$(), currentrow$())) AS rank_within_parent#21], [_w1#19, _w2#20], [_w0#18 DESC NULLS LAST]
+Input [7]: [total_sum#17, i_category#10, i_class#11, lochierarchy#18, _w0#19, _w1#20, _w2#21]
+Arguments: [rank(_w0#19) windowspecdefinition(_w1#20, _w2#21, _w0#19 DESC NULLS LAST, specifiedwindowframe(RowFrame, unboundedpreceding$(), currentrow$())) AS rank_within_parent#22], [_w1#20, _w2#21], [_w0#19 DESC NULLS LAST]
 
 (50) NativeProject
-Output [5]: [total_sum#16, i_category#9, i_class#10, lochierarchy#17, rank_within_parent#21]
-Input [8]: [total_sum#16, i_category#9, i_class#10, lochierarchy#17, _w0#18, _w1#19, _w2#20, rank_within_parent#21]
+Output [5]: [total_sum#17, i_category#10, i_class#11, lochierarchy#18, rank_within_parent#22]
+Input [8]: [total_sum#17, i_category#10, i_class#11, lochierarchy#18, _w0#19, _w1#20, _w2#21, rank_within_parent#22]
 
 (51) NativeTakeOrdered
-Input [5]: [total_sum#16, i_category#9, i_class#10, lochierarchy#17, rank_within_parent#21]
-Arguments: X, X, [lochierarchy#17 DESC NULLS LAST, CASE WHEN (lochierarchy#17 = 0) THEN i_category#9 END ASC NULLS FIRST, rank_within_parent#21 ASC NULLS FIRST]
+Input [5]: [total_sum#17, i_category#10, i_class#11, lochierarchy#18, rank_within_parent#22]
+Arguments: X, X, [lochierarchy#18 DESC NULLS LAST, CASE WHEN (lochierarchy#18 = 0) THEN i_category#10 END ASC NULLS FIRST, rank_within_parent#22 ASC NULLS FIRST]
 
 (52) Scan parquet
 Output [3]: [ws_sold_date_sk#1, ws_item_sk#2, ws_net_paid#3]
@@ -391,47 +391,47 @@ Input [5]: [ws_item_sk#2, ws_net_paid#3, i_item_sk#6, i_class#7, i_category#8]
 
 (71) Expand
 Input [3]: [ws_net_paid#3, i_category#8, i_class#7]
-Arguments: [[ws_net_paid#3, i_category#8, i_class#7, 0], [ws_net_paid#3, i_category#8, null, 1], [ws_net_paid#3, null, null, 3]], [ws_net_paid#3, i_category#9, i_class#10, spark_grouping_id#11]
+Arguments: [[ws_net_paid#3, i_category#8, i_class#7, 0], [ws_net_paid#3, i_category#8, null, 1], [ws_net_paid#3, null, null, 3]], [ws_net_paid#3, i_category#10, i_class#11, spark_grouping_id#12]
 
 (72) HashAggregate
-Input [4]: [ws_net_paid#3, i_category#9, i_class#10, spark_grouping_id#11]
-Keys [3]: [i_category#9, i_class#10, spark_grouping_id#11]
+Input [4]: [ws_net_paid#3, i_category#10, i_class#11, spark_grouping_id#12]
+Keys [3]: [i_category#10, i_class#11, spark_grouping_id#12]
 Functions [1]: [partial_sum(UnscaledValue(ws_net_paid#3))]
-Aggregate Attributes [1]: [sum#13]
-Results [4]: [i_category#9, i_class#10, spark_grouping_id#11, sum#22]
+Aggregate Attributes [1]: [sum#14]
+Results [4]: [i_category#10, i_class#11, spark_grouping_id#12, sum#23]
 
 (73) Exchange
-Input [4]: [i_category#9, i_class#10, spark_grouping_id#11, sum#22]
-Arguments: hashpartitioning(i_category#9, i_class#10, spark_grouping_id#11, 100), ENSURE_REQUIREMENTS, [plan_id=11]
+Input [4]: [i_category#10, i_class#11, spark_grouping_id#12, sum#23]
+Arguments: hashpartitioning(i_category#10, i_class#11, spark_grouping_id#12, 100), ENSURE_REQUIREMENTS, [plan_id=11]
 
 (74) HashAggregate
-Input [4]: [i_category#9, i_class#10, spark_grouping_id#11, sum#22]
-Keys [3]: [i_category#9, i_class#10, spark_grouping_id#11]
+Input [4]: [i_category#10, i_class#11, spark_grouping_id#12, sum#23]
+Keys [3]: [i_category#10, i_class#11, spark_grouping_id#12]
 Functions [1]: [sum(UnscaledValue(ws_net_paid#3))]
-Aggregate Attributes [1]: [sum(UnscaledValue(ws_net_paid#3))#15]
-Results [7]: [MakeDecimal(sum(UnscaledValue(ws_net_paid#3))#15,17,2) AS total_sum#16, i_category#9, i_class#10, (cast((shiftright(spark_grouping_id#11, 1) & 1) as tinyint) + cast((shiftright(spark_grouping_id#11, 0) & 1) as tinyint)) AS lochierarchy#17, MakeDecimal(sum(UnscaledValue(ws_net_paid#3))#15,17,2) AS _w0#18, (cast((shiftright(spark_grouping_id#11, 1) & 1) as tinyint) + cast((shiftright(spark_grouping_id#11, 0) & 1) as tinyint)) AS _w1#19, CASE WHEN (cast((shiftright(spark_grouping_id#11, 0) & 1) as tinyint) = 0) THEN i_category#9 END AS _w2#20]
+Aggregate Attributes [1]: [sum(UnscaledValue(ws_net_paid#3))#16]
+Results [7]: [MakeDecimal(sum(UnscaledValue(ws_net_paid#3))#16,17,2) AS total_sum#17, i_category#10, i_class#11, (cast((shiftright(spark_grouping_id#12, 1) & 1) as tinyint) + cast((shiftright(spark_grouping_id#12, 0) & 1) as tinyint)) AS lochierarchy#18, MakeDecimal(sum(UnscaledValue(ws_net_paid#3))#16,17,2) AS _w0#19, (cast((shiftright(spark_grouping_id#12, 1) & 1) as tinyint) + cast((shiftright(spark_grouping_id#12, 0) & 1) as tinyint)) AS _w1#20, CASE WHEN (cast((shiftright(spark_grouping_id#12, 0) & 1) as tinyint) = 0) THEN i_category#10 END AS _w2#21]
 
 (75) Exchange
-Input [7]: [total_sum#16, i_category#9, i_class#10, lochierarchy#17, _w0#18, _w1#19, _w2#20]
-Arguments: hashpartitioning(_w1#19, _w2#20, 100), ENSURE_REQUIREMENTS, [plan_id=12]
+Input [7]: [total_sum#17, i_category#10, i_class#11, lochierarchy#18, _w0#19, _w1#20, _w2#21]
+Arguments: hashpartitioning(_w1#20, _w2#21, 100), ENSURE_REQUIREMENTS, [plan_id=12]
 
 (76) Sort
-Input [7]: [total_sum#16, i_category#9, i_class#10, lochierarchy#17, _w0#18, _w1#19, _w2#20]
-Arguments: [_w1#19 ASC NULLS FIRST, _w2#20 ASC NULLS FIRST, _w0#18 DESC NULLS LAST], false, 0
+Input [7]: [total_sum#17, i_category#10, i_class#11, lochierarchy#18, _w0#19, _w1#20, _w2#21]
+Arguments: [_w1#20 ASC NULLS FIRST, _w2#21 ASC NULLS FIRST, _w0#19 DESC NULLS LAST], false, 0
 
 (77) Window
-Input [7]: [total_sum#16, i_category#9, i_class#10, lochierarchy#17, _w0#18, _w1#19, _w2#20]
-Arguments: [rank(_w0#18) windowspecdefinition(_w1#19, _w2#20, _w0#18 DESC NULLS LAST, specifiedwindowframe(RowFrame, unboundedpreceding$(), currentrow$())) AS rank_within_parent#21], [_w1#19, _w2#20], [_w0#18 DESC NULLS LAST]
+Input [7]: [total_sum#17, i_category#10, i_class#11, lochierarchy#18, _w0#19, _w1#20, _w2#21]
+Arguments: [rank(_w0#19) windowspecdefinition(_w1#20, _w2#21, _w0#19 DESC NULLS LAST, specifiedwindowframe(RowFrame, unboundedpreceding$(), currentrow$())) AS rank_within_parent#22], [_w1#20, _w2#21], [_w0#19 DESC NULLS LAST]
 
 (78) Project
-Output [5]: [total_sum#16, i_category#9, i_class#10, lochierarchy#17, rank_within_parent#21]
-Input [8]: [total_sum#16, i_category#9, i_class#10, lochierarchy#17, _w0#18, _w1#19, _w2#20, rank_within_parent#21]
+Output [5]: [total_sum#17, i_category#10, i_class#11, lochierarchy#18, rank_within_parent#22]
+Input [8]: [total_sum#17, i_category#10, i_class#11, lochierarchy#18, _w0#19, _w1#20, _w2#21, rank_within_parent#22]
 
 (79) TakeOrderedAndProject
-Input [5]: [total_sum#16, i_category#9, i_class#10, lochierarchy#17, rank_within_parent#21]
-Arguments: X, [lochierarchy#17 DESC NULLS LAST, CASE WHEN (lochierarchy#17 = 0) THEN i_category#9 END ASC NULLS FIRST, rank_within_parent#21 ASC NULLS FIRST], [total_sum#16, i_category#9, i_class#10, lochierarchy#17, rank_within_parent#21]
+Input [5]: [total_sum#17, i_category#10, i_class#11, lochierarchy#18, rank_within_parent#22]
+Arguments: X, [lochierarchy#18 DESC NULLS LAST, CASE WHEN (lochierarchy#18 = 0) THEN i_category#10 END ASC NULLS FIRST, rank_within_parent#22 ASC NULLS FIRST], [total_sum#17, i_category#10, i_class#11, lochierarchy#18, rank_within_parent#22]
 
 (80) AdaptiveSparkPlan
-Output [5]: [total_sum#16, i_category#9, i_class#10, lochierarchy#17, rank_within_parent#21]
+Output [5]: [total_sum#17, i_category#10, i_class#11, lochierarchy#18, rank_within_parent#22]
 Arguments: isFinalPlan=true
 
