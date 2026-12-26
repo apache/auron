@@ -963,7 +963,8 @@ object AuronConverters extends Logging {
           condition,
           isPruningExpr = false,
           expr => throw new NotImplementedError(s"unsupported join condition expression: $expr"))
-      case _ =>
+      // Join filters are otherwise converted only when the native plan executes.
+      case _ => NativeConverters.checkNativeExpression(condition)
     }
   }
 
@@ -1074,6 +1075,11 @@ object AuronConverters extends Logging {
   }
 
   def convertBroadcastExchangeExec(exec: BroadcastExchangeExec): SparkPlan = {
+    exec.mode match {
+      case mode: HashedRelationBroadcastMode =>
+        mode.key.foreach(NativeConverters.checkNativeExpression)
+      case _ =>
+    }
     logDebugPlanConversion(exec, Seq("mode" -> exec.mode))
     val converted = Shims.get.createNativeBroadcastExchangeExec(exec.mode, exec.child)
     converted.setTagValue(NativeBroadcastExchangeBase.nativeExecutionTag, true)
