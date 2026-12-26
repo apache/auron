@@ -163,6 +163,91 @@ class AuronPaimonV2IntegrationSuite
     }
   }
 
+  test("paimon v2 native COW scan preserves values after a column rename") {
+    withTable("paimon.db.t_cow_rename") {
+      sql("""
+            |create table paimon.db.t_cow_rename (id int, v string, p string)
+            |using paimon
+            |partitioned by (p)
+            |tblproperties (
+            |  'primary-key' = 'p,id',
+            |  'bucket' = '1',
+            |  'file.format' = 'parquet',
+            |  'full-compaction.delta-commits' = '1'
+            |)
+            |""".stripMargin)
+      // Separate partitions ensure the second write does not compact away the older file.
+      sql("insert into paimon.db.t_cow_rename values (1, 'before', 'old')")
+      sql("alter table paimon.db.t_cow_rename rename column v to renamed")
+      sql("insert into paimon.db.t_cow_rename (id, renamed, p) values (2, 'after', 'new')")
+
+      val query = "select id, renamed, p from paimon.db.t_cow_rename"
+      val expected = Seq(Row(1, "before", "old"), Row(2, "after", "new"))
+      withSQLConf("spark.sql.adaptive.enabled" -> "false") {
+        withSQLConf("spark.auron.enable.paimon.scan" -> "false") {
+          val df = sql(query)
+          val plan = df.queryExecution.executedPlan
+          val scan = plan.collectFirst { case node: BatchScanExec => node }.getOrElse {
+            fail(s"expected a Java Paimon batch scan in the plan:\n$plan")
+          }
+          val splits = paimonDataSplits(scan)
+          assert(splits.map(_.snapshotId()).distinct.size == 1)
+          assert(splits.forall(_.rawConvertible()))
+          val schemaIds = splits.flatMap(_.dataFiles().asScala.map(_.schemaId())).toSet
+          assert(schemaIds.size == 2, s"expected two file schema IDs, got $schemaIds")
+          checkAnswer(df, expected)
+        }
+
+        val df = sql(query)
+        checkAnswer(df, expected)
+        assertNativePaimonScanApplied(df)
+      }
+    }
+  }
+
+  test("paimon v2 native COW scan keeps dropped column values out of a same-name replacement") {
+    withTable("paimon.db.t_cow_readd") {
+      sql("""
+            |create table paimon.db.t_cow_readd (id int, v string, p string)
+            |using paimon
+            |partitioned by (p)
+            |tblproperties (
+            |  'primary-key' = 'p,id',
+            |  'bucket' = '1',
+            |  'file.format' = 'parquet',
+            |  'full-compaction.delta-commits' = '1'
+            |)
+            |""".stripMargin)
+      // Separate partitions ensure the second write does not compact away the older file.
+      sql("insert into paimon.db.t_cow_readd values (1, 'before', 'old')")
+      sql("alter table paimon.db.t_cow_readd drop column v")
+      sql("alter table paimon.db.t_cow_readd add columns (v string)")
+      sql("insert into paimon.db.t_cow_readd (id, v, p) values (2, 'after', 'new')")
+
+      val query = "select id, v, p from paimon.db.t_cow_readd"
+      val expected = Seq(Row(1, null, "old"), Row(2, "after", "new"))
+      withSQLConf("spark.sql.adaptive.enabled" -> "false") {
+        withSQLConf("spark.auron.enable.paimon.scan" -> "false") {
+          val df = sql(query)
+          val plan = df.queryExecution.executedPlan
+          val scan = plan.collectFirst { case node: BatchScanExec => node }.getOrElse {
+            fail(s"expected a Java Paimon batch scan in the plan:\n$plan")
+          }
+          val splits = paimonDataSplits(scan)
+          assert(splits.map(_.snapshotId()).distinct.size == 1)
+          assert(splits.forall(_.rawConvertible()))
+          val schemaIds = splits.flatMap(_.dataFiles().asScala.map(_.schemaId())).toSet
+          assert(schemaIds.size == 2, s"expected two file schema IDs, got $schemaIds")
+          checkAnswer(df, expected)
+        }
+
+        val df = sql(query)
+        checkAnswer(df, expected)
+        assertNativePaimonScanApplied(df)
+      }
+    }
+  }
+
   test("paimon v2 native scan handles empty table") {
     withTable("paimon.db.t_empty") {
       sql("create table paimon.db.t_empty (id int, v string) using paimon")
