@@ -750,6 +750,89 @@ class AuronQuerySuite extends AuronQueryTest with BaseAuronSQLSuite with AuronSQ
     }
   }
 
+  test("cast float and double to string") {
+    val expectsNative = java.lang.Double.toString(1e23) == "1.0E23"
+    def checkQuery(query: String): Unit = {
+      if (expectsNative) {
+        checkSparkAnswerAndOperator(query)
+      } else {
+        val df = checkSparkAnswer(query)
+        val plan = stripAQEPlan(df.queryExecution.executedPlan)
+        assert(plan.collectFirst { case op if !isNativeOrPassThrough(op) => op }.nonEmpty)
+        withSQLConf("spark.auron.udf.singleChildFallback.enabled" -> "true") {
+          checkSparkAnswerAndOperator(query)
+        }
+      }
+    }
+
+    withTable("t_float_to_string") {
+      val rows = Seq[(Int, Option[Float], Option[Double])](
+        (1, Some(1e7f), Some(1e7d)),
+        (2, Some(-1e7f), Some(-1e7d)),
+        (3, Some(1e-4f), Some(1e-4d)),
+        (4, Some(-1e-4f), Some(-1e-4d)),
+        (5, Some(1e-3f), Some(1e-3d)),
+        (6, Some(9999999.0f), Some(9999999.0d)),
+        (7, Some(1e20f), Some(1e20d)),
+        (8, Some(Float.PositiveInfinity), Some(Double.PositiveInfinity)),
+        (9, Some(Float.NegativeInfinity), Some(Double.NegativeInfinity)),
+        (10, Some(Float.NaN), Some(Double.NaN)),
+        (11, Some(0.0f), Some(0.0d)),
+        (12, Some(-0.0f), Some(-0.0d)),
+        (13, Some(123.456f), Some(123.456d)),
+        (14, Some(Float.MinPositiveValue), Some(Double.MinPositiveValue)),
+        (15, Some(Float.MaxValue), Some(Double.MaxValue)),
+        (16, Some(1788236.25f), Some(9999999.999999998d)),
+        (17, Some(1e11f), Some(1e23d)),
+        (18, Some(-1e11f), Some(java.lang.Double.longBitsToDouble(2L))),
+        (19, None, Some(1e7d)),
+        (20, None, None))
+      rows
+        .toDF("id", "f", "d")
+        .write
+        .format("parquet")
+        .saveAsTable("t_float_to_string")
+
+      checkQuery(
+        "select id, cast(f as string), cast(d as string), concat('f=', f), concat('d=', d) from t_float_to_string")
+      checkQuery(
+        "select id from t_float_to_string where cast(d as string) = '9.999999999999999E22'")
+      checkQuery("select id from t_float_to_string where cast(d as string) = '1.0E23'")
+      checkQuery(
+        "select id, cast(array(f) as array<string>), cast(array(d) as array<string>) from t_float_to_string")
+
+      withTable("t_float_keys") {
+        Seq(("legacy", "9.999999999999999E22"), ("jdk19", "1.0E23"), ("sci", "1.0E7"))
+          .toDF("label", "s")
+          .write
+          .format("parquet")
+          .saveAsTable("t_float_keys")
+
+        checkQuery("""
+              |select t.id, k.label
+              |from t_float_to_string t
+              |join t_float_keys k on cast(t.d as string) = k.s
+              |""".stripMargin)
+      }
+
+      if (AuronTestUtils.isSparkV31OrGreater) {
+        checkQuery(
+          "select id, cast(named_struct('f', f, 'd', d) as string) from t_float_to_string")
+
+        withTable("t_float_map") {
+          rows
+            .map { case (id, f, d) => (id, d.map(k => Map(k -> f))) }
+            .toDF("id", "m")
+            .write
+            .format("parquet")
+            .saveAsTable("t_float_map")
+
+          checkQuery("select id, cast(m as string) from t_float_map")
+        }
+      }
+    }
+  }
+
   test("cume_dist window") {
     withTable("t_cume_dist") {
       sql("""

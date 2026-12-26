@@ -1335,6 +1335,7 @@ dependencies = [
  "once_cell",
  "paste",
  "rand 0.10.3",
+ "ryu",
  "smallvec 2.0.0-beta.2",
  "tokio",
  "unchecked-index",

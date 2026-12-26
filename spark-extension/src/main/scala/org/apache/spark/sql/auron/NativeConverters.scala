@@ -25,6 +25,7 @@ import scala.collection.mutable
 import scala.jdk.CollectionConverters._
 import scala.math.max
 import scala.math.min
+import scala.util.Try
 import scala.util.control.NonFatal
 
 import com.google.protobuf.ByteString
@@ -98,6 +99,49 @@ object NativeConverters extends Logging {
   def castTrimStringEnabled: Boolean = SparkAuronConfiguration.CAST_STRING_TRIM_ENABLE.get()
   def singleChildFallbackEnabled: Boolean =
     SparkAuronConfiguration.UDF_SINGLE_CHILD_FALLBACK_ENABLED.get()
+
+  // JDK 19 (JDK-4511638) updated Float.toString and Double.toString to the shortest
+  // decimal representation implemented by the native cast.
+  private lazy val supportsNativeFloatToString: Boolean =
+    parseJavaMajorVersion(System.getProperty("java.specification.version")).exists(_ >= 19)
+
+  private def parseJavaMajorVersion(version: String): Option[Int] = {
+    Option(version).map(_.trim).filter(_.nonEmpty).flatMap { v =>
+      val majorToken =
+        if (v.startsWith("1.")) {
+          v.stripPrefix("1.").takeWhile(_.isDigit)
+        } else {
+          v.takeWhile(_.isDigit)
+        }
+      Try(majorToken.toInt).toOption
+    }
+  }
+
+  private def containsFloatOrDouble(dataType: DataType): Boolean = dataType match {
+    case FloatType | DoubleType => true
+    case ArrayType(elementType, _) => containsFloatOrDouble(elementType)
+    case MapType(keyType, valueType, _) =>
+      containsFloatOrDouble(keyType) || containsFloatOrDouble(valueType)
+    case StructType(fields) =>
+      fields.exists(field => containsFloatOrDouble(field.dataType))
+    case _ => false
+  }
+
+  private def involvesFloatToStringCast(from: DataType, to: DataType): Boolean =
+    (from, to) match {
+      case (_, _: StringType) => containsFloatOrDouble(from)
+      case (ArrayType(fromElement, _), ArrayType(toElement, _)) =>
+        involvesFloatToStringCast(fromElement, toElement)
+      case (MapType(fromKey, fromValue, _), MapType(toKey, toValue, _)) =>
+        involvesFloatToStringCast(fromKey, toKey) ||
+        involvesFloatToStringCast(fromValue, toValue)
+      case (StructType(fromFields), StructType(toFields)) =>
+        fromFields.length == toFields.length &&
+        fromFields.zip(toFields).exists { case (fromField, toField) =>
+          involvesFloatToStringCast(fromField.dataType, toField.dataType)
+        }
+      case _ => false
+    }
 
   /**
    * Is the data type(scalar or complex) supported by Auron.
@@ -573,6 +617,9 @@ object NativeConverters extends Logging {
           // Keep timestamp/date casts executable in native projects by wrapping
           // the Spark expression, since native cast does not support these types directly.
           buildSparkUdfWrapperExpr(cast, fallback)
+        } else if (!supportsNativeFloatToString &&
+          involvesFloatToStringCast(cast.child.dataType, cast.dataType)) {
+          fallback(cast)
         } else {
           val castChild =
             if (cast.child.dataType == StringType &&
