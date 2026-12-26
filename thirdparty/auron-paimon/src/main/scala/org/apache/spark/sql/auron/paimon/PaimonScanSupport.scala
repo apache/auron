@@ -16,6 +16,7 @@
  */
 package org.apache.spark.sql.auron.paimon
 
+import java.lang.reflect.InvocationTargetException
 import java.util.Locale
 
 import scala.collection.JavaConverters._
@@ -81,7 +82,38 @@ object PaimonScanSupport extends Logging {
     }
   }
 
-  private def computePlan(exec: BatchScanExec): Option[PaimonScanPlan] = {
+  private def computePlan(exec: BatchScanExec): Option[PaimonScanPlan] =
+    computePlan(exec, inputPartitions(exec))
+
+  def runtimePlan(exec: BatchScanExec): Option[PaimonScanPlan] = {
+    exec.prepare()
+    val filtered =
+      try {
+        MethodUtils.invokeMethod(exec, true, "waitForSubqueries")
+        MethodUtils.invokeMethod(exec, true, "filteredPartitions")
+      } catch {
+        case e: InvocationTargetException if e.getCause != null => throw e.getCause
+        case e: InvocationTargetException => throw e
+        case NonFatal(e) =>
+          logDebug("Unable to access Spark's runtime-filtered Paimon partitions.", e)
+          return None
+      }
+    def flatten(x: Any): Option[Seq[InputPartition]] = x match {
+      case p: InputPartition => Some(Seq(p))
+      // Spark 4.2 wraps partitions in Option to represent empty partition slots.
+      case Some(value) => flatten(value)
+      case None => Some(Seq.empty)
+      case xs: scala.collection.Seq[_] =>
+        val groups = xs.map(flatten)
+        if (groups.forall(_.isDefined)) Some(groups.flatten.flatten.toSeq) else None
+      case _ => None
+    }
+    flatten(filtered).flatMap(parts => computePlan(exec, Some(parts)))
+  }
+
+  private def computePlan(
+      exec: BatchScanExec,
+      planned: => Option[Seq[InputPartition]]): Option[PaimonScanPlan] = {
     val scan = exec.scan
     if (!isPaimonScan(scan)) {
       return None
@@ -139,7 +171,7 @@ object PaimonScanSupport extends Logging {
     val partitionSchema = StructType(partitionFields)
     val fileSchema = StructType(fileFields)
 
-    val partitions = inputPartitions(exec) match {
+    val partitions = planned match {
       case Some(p) => p
       case None =>
         logDebug("Skip native Paimon scan: failed to obtain input partitions.")

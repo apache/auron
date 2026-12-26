@@ -27,6 +27,8 @@ import org.apache.paimon.table.source.DataSplit
 import org.apache.spark.scheduler.{SparkListener, SparkListenerEvent}
 import org.apache.spark.sql.{DataFrame, Row}
 import org.apache.spark.sql.auron.paimon.PaimonScanSupport
+import org.apache.spark.sql.execution.SparkPlan
+import org.apache.spark.sql.execution.adaptive.{AdaptiveSparkPlanExec, QueryStageExec}
 import org.apache.spark.sql.execution.auron.plan.NativePaimonV2TableScanExec
 import org.apache.spark.sql.execution.datasources.v2.BatchScanExec
 import org.apache.spark.sql.execution.ui.SparkListenerDriverAccumUpdates
@@ -436,6 +438,59 @@ class AuronPaimonV2IntegrationSuite
       checkAnswer(df, Seq(Row(1, new java.math.BigDecimal("123.4500000000"))))
       val plan = df.queryExecution.executedPlan.toString()
       assert(!plan.contains("NativePaimonV2TableScan"))
+    }
+  }
+
+  for (aqe <- Seq(false, true)) {
+    test(s"paimon v2 native scan applies dynamic partition pruning with AQE=$aqe") {
+      withTable("paimon.db.dpp_fact", "paimon.db.dpp_dim") {
+        sql("""
+              |create table paimon.db.dpp_fact (id int, v string, p int)
+              |using paimon partitioned by (p) tblproperties ('file.format' = 'parquet')
+              |""".stripMargin)
+        sql("insert into paimon.db.dpp_fact values (1, 'a', 1), (2, 'b', 2), (3, 'c', 3)")
+        sql("create table paimon.db.dpp_dim (k int, p int) using paimon")
+        sql("insert into paimon.db.dpp_dim values (1, 2), (2, 9), (3, 1)")
+
+        withSQLConf(
+          "spark.sql.adaptive.enabled" -> aqe.toString,
+          "spark.sql.exchange.reuse" -> "true",
+          "spark.sql.optimizer.dynamicPartitionPruning.enabled" -> "true",
+          "spark.sql.optimizer.dynamicPartitionPruning.reuseBroadcastOnly" -> "true") {
+          def query(key: Int): DataFrame = sql(s"""
+               |select /*+ BROADCAST(d) */ f.id, f.v, f.p
+               |from paimon.db.dpp_fact f join paimon.db.dpp_dim d on f.p = d.p
+               |where d.k = $key
+               |""".stripMargin)
+
+          def nodes(plan: SparkPlan): Seq[SparkPlan] = plan match {
+            case a: AdaptiveSparkPlanExec => nodes(a.executedPlan)
+            case q: QueryStageExec => nodes(q.plan)
+            case n => n +: n.children.flatMap(nodes)
+          }
+
+          for ((key, expected, fileCount) <-
+              Seq((1, Seq(Row(2, "b", 2)), 1L), (2, Seq.empty[Row], 0L))) {
+            withSQLConf("spark.auron.enable.paimon.scan" -> "false") {
+              val df = query(key)
+              checkAnswer(df, expected)
+              val scan = nodes(df.queryExecution.executedPlan).collectFirst {
+                case b: BatchScanExec if b.output.exists(_.name == "v") => b
+              }.get
+              assert(scan.runtimeFilters.nonEmpty)
+              assert(scan.metrics("resultedTableFiles").value == fileCount)
+            }
+
+            val df = query(key)
+            checkAnswer(df, expected)
+            val scan = nodes(df.queryExecution.executedPlan).collectFirst {
+              case n: NativePaimonV2TableScanExec if n.output.exists(_.name == "v") => n
+            }.get
+            assert(scan.runtimeFilters.nonEmpty)
+            assert(scan.metrics("numFiles").value == fileCount)
+          }
+        }
+      }
     }
   }
 

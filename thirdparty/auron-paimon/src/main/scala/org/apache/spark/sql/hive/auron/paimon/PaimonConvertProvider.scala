@@ -91,7 +91,8 @@ class PaimonConvertProvider extends AuronConvertProvider with Logging {
             "output" -> exec.output,
             "fileFormat" -> plan.fileFormat,
             "numFiles" -> plan.files.size))
-        AuronConverters.addRenameColumnsExec(NativePaimonV2TableScanExec(exec, plan))
+        AuronConverters.addRenameColumnsExec(
+          NativePaimonV2TableScanExec(exec, plan, exec.runtimeFilters))
       case None => exec
     }
   }
