@@ -62,6 +62,8 @@ final case class IcebergScanPlan(
 object IcebergScanSupport extends Logging {
   private val scanPlanTag: TreeNodeTag[Option[IcebergScanPlan]] = TreeNodeTag(
     "auron.iceberg.scan.plan")
+  private val scanFallbackReasonTag: TreeNodeTag[String] = TreeNodeTag(
+    "auron.iceberg.scan.fallback.reason")
   private val runtimeFilteredScanPlanTag: TreeNodeTag[Option[IcebergScanPlan]] = TreeNodeTag(
     "auron.iceberg.runtime.filtered.scan.plan")
   private val changelogTaskFilterTag: TreeNodeTag[SparkExpression] = TreeNodeTag(
@@ -110,11 +112,14 @@ object IcebergScanSupport extends Logging {
   }
 
   def fallbackReason(exec: BatchScanExec): Option[String] = {
-    val scan = exec.scan
-    if (!isIcebergScan(scan)) {
-      return None
+    if (isIcebergScan(exec.scan)) {
+      prePlanningFallbackReason(exec.scan).orElse(exec.getTagValue(scanFallbackReasonTag))
+    } else {
+      None
     }
+  }
 
+  private def prePlanningFallbackReason(scan: Scan): Option[String] = {
     val isChangelogScan = scan.getClass.getName == SparkChangelogScanClassName
     // shortcut: also exclude files with IDs until native scans can honor name mapping.
     if (AuronIcebergSourceUtil.hasNameMapping(scan.asInstanceOf[AnyRef])) {
@@ -134,19 +139,34 @@ object IcebergScanSupport extends Logging {
   }
 
   def plan(exec: BatchScanExec, useRuntimeFilters: Boolean = false): Option[IcebergScanPlan] = {
-    val tag =
-      if (useRuntimeFilters && exec.runtimeFilters.nonEmpty) {
-        runtimeFilteredScanPlanTag
-      } else {
-        scanPlanTag
-      }
+    val runtimeFiltered = useRuntimeFilters && exec.runtimeFilters.nonEmpty
+    val tag = if (runtimeFiltered) runtimeFilteredScanPlanTag else scanPlanTag
     exec.getTagValue(tag) match {
       case Some(cached) => cached
       case None =>
-        val planned = planUncached(exec, useRuntimeFilters)
+        if (!runtimeFiltered) {
+          exec.unsetTagValue(scanFallbackReasonTag)
+        }
+        val planned = planUncached(exec, runtimeFiltered)
         exec.setTagValue(tag, planned)
         planned
     }
+  }
+
+  private def rejectScan(
+      exec: BatchScanExec,
+      useRuntimeFilters: Boolean,
+      reason: String): Option[IcebergScanPlan] = {
+    // A failed runtime replan uses the original native plan, not Spark's reader.
+    if (!useRuntimeFilters) {
+      exec.setTagValue(scanFallbackReasonTag, reason)
+    }
+    None
+  }
+
+  private def mixedFormatsReason(formats: Seq[FileFormat]): String = {
+    val names = formats.map(_.name()).sorted.mkString(", ")
+    s"Mixed Iceberg data file formats are not supported by native scans: $names."
   }
 
   // Native scans carry runtime filters explicitly, independent from the underlying BatchScanExec.
@@ -171,7 +191,7 @@ object IcebergScanSupport extends Logging {
     val scan = exec.scan
     val scanClassName = scan.getClass.getName
     // Only handle Iceberg scans; other sources must stay on Spark's path.
-    if (!isIcebergScan(scan) || fallbackReason(exec).nonEmpty) {
+    if (!isIcebergScan(scan) || prePlanningFallbackReason(scan).nonEmpty) {
       return None
     }
 
@@ -233,13 +253,16 @@ object IcebergScanSupport extends Logging {
 
     // Native scan does not apply delete files; only allow pure data files (COW).
     if (!fileTasks.forall(task => deletesEmpty(task.deletes()))) {
-      return None
+      return rejectScan(
+        exec,
+        useRuntimeFilters,
+        "Iceberg delete files are not supported by native scans.")
     }
 
     // Native scan handles a single file format; mixed formats must fallback.
     val formats = fileTasks.map(_.file().format()).distinct
     if (formats.size > 1) {
-      return None
+      return rejectScan(exec, useRuntimeFilters, mixedFormatsReason(formats))
     }
 
     val format = formats.headOption.getOrElse(FileFormat.PARQUET)
@@ -323,7 +346,7 @@ object IcebergScanSupport extends Logging {
 
     val formats = nativeChangelogTasks.map(_.file.format()).distinct
     if (formats.size > 1) {
-      return None
+      return rejectScan(exec, useRuntimeFilters, mixedFormatsReason(formats))
     }
 
     val format = formats.headOption.getOrElse(FileFormat.PARQUET)
