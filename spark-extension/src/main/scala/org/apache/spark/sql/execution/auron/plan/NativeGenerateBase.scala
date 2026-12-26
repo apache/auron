@@ -74,6 +74,12 @@ abstract class NativeGenerateBase(
   override def outputPartitioning: Partitioning = child.outputPartitioning
   override def outputOrdering: Seq[SortOrder] = Nil
 
+  /**
+   * Mirrors SizeInBytesOnlyStatsPlanVisitor.visitGenerate, which falls back to the default and
+   * keeps the child's size.
+   */
+  override def runtimeSize: Option[BigInt] = NativeSupports.sumRuntimeSizes(children)
+
   private def nativeGenerator = generator match {
     case Explode(child) =>
       pb.Generator

@@ -646,18 +646,18 @@ object AuronConverters extends Logging {
     import org.apache.spark.sql.execution.auron.plan.NativeRenameColumnsBase
 
     plan match {
-      // A materialized shuffle stage is the only place where Spark records the size of every
-      // shuffle partition, which is what the skew-aware build side needs. Any other stage, or a
-      // stage that is not materialized yet, only contributes its total size.
+      // The total size comes from the stage's own runtime statistics, the same notion
+      // [[NativeSupports.runtimeSizeOf]] reports when it sees through native operators, so the
+      // two sides of a comparison stay on one scale. The per-partition sizes only exist for a
+      // materialized shuffle stage, which is the only place where Spark records how many bytes
+      // each shuffle partition produced; they feed the skew-aware build side.
       case stage: QueryStageExec =>
-        Shims.get
-          .getShuffleStagePartitionBytes(stage)
-          .filter(_.nonEmpty)
-          .map { bytes =>
-            SideStats(totalBytes = BigInt(bytes.sum), maxPartitionBytes = Some(BigInt(bytes.max)))
-          }
-          .filter(stats => validSize(stats.totalBytes))
-          .orElse(runtimeSideStats(stage))
+        val partitionBytes = Shims.get.getShuffleStagePartitionBytes(stage).filter(_.nonEmpty)
+        val totalBytes = runtimeSideStats(stage)
+          .map(_.totalBytes)
+          .orElse(partitionBytes.map(bytes => BigInt(bytes.sum)))
+          .filter(validSize)
+        totalBytes.map(SideStats(_, partitionBytes.map(bytes => BigInt(bytes.max))))
       case _: NativeSortBase | _: SortExec | _: NativeRenameColumnsBase | _: ConvertToNativeBase |
           _: InputAdapter | _: ForceNativeExecutionWrapperBase =>
         plan.children.headOption.flatMap(joinSideStats)

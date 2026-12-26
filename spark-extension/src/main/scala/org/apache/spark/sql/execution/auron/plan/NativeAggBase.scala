@@ -159,6 +159,18 @@ abstract class NativeAggBase(
 
   override def output: Seq[Attribute] = outputAttributes
 
+  /**
+   * Mirrors SizeInBytesOnlyStatsPlanVisitor.visitAggregate: an aggregate without grouping outputs
+   * exactly one row, otherwise its child's size scaled by the output row width.
+   */
+  override def runtimeSize: Option[BigInt] = {
+    if (groupingExpressions.isEmpty) {
+      Some(NativeSupports.oneRowRuntimeSize(output))
+    } else {
+      NativeSupports.defaultRuntimeSize(this)
+    }
+  }
+
   override def outputPartitioning: Partitioning =
     child.outputPartitioning
 

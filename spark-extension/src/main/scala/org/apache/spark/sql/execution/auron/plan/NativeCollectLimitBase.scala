@@ -39,6 +39,10 @@ abstract class NativeCollectLimitBase(limit: Int, offset: Int, override val chil
     with NativeSupports {
   override def output: Seq[Attribute] = child.output
 
+  /** Mirrors SizeInBytesOnlyStatsPlanVisitor.visitGlobalLimit: bound the output by the limit. */
+  override def runtimeSize: Option[BigInt] =
+    NativeSupports.limitRuntimeSize(limit, output, child)
+
   override lazy val metrics: Map[String, SQLMetric] =
     (mutable.LinkedHashMap[String, SQLMetric]() ++
       Map(

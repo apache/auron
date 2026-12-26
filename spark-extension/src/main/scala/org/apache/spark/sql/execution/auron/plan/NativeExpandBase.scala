@@ -61,6 +61,13 @@ abstract class NativeExpandBase(
   override def outputPartitioning: Partitioning = UnknownPartitioning(0)
   override def outputOrdering: Seq[SortOrder] = Nil
 
+  /**
+   * Mirrors SizeInBytesOnlyStatsPlanVisitor.visitExpand: one output row per input row per
+   * projection.
+   */
+  override def runtimeSize: Option[BigInt] =
+    NativeSupports.defaultRuntimeSize(this).map(_ * projections.length)
+
   private def nativeSchema = Util.getNativeSchema(output)
   private def nativeProjections = projections.map { projection =>
     projection

@@ -63,6 +63,9 @@ abstract class NativeFilterBase(condition: Expression, override val child: Spark
   override def outputPartitioning: Partitioning = child.outputPartitioning
   override def outputOrdering: Seq[SortOrder] = child.outputOrdering
 
+  /** The child's size scaled by the output row width and by the condition's selectivity. */
+  override def runtimeSize: Option[BigInt] = NativeSupports.filterRuntimeSize(condition, this)
+
   private def nativeFilterExprs = {
     val splittedExprs = ArrayBuffer[PhysicalExprNode]()
 

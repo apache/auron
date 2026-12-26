@@ -65,6 +65,10 @@ abstract class NativeTakeOrderedBase(
   override def outputPartitioning: Partitioning = SinglePartition
   override def outputOrdering: Seq[SortOrder] = sortOrder
 
+  /** Mirrors SizeInBytesOnlyStatsPlanVisitor.visitGlobalLimit: bound the output by the limit. */
+  override def runtimeSize: Option[BigInt] =
+    NativeSupports.limitRuntimeSize(limit, output, child)
+
   private def nativeSortExprs = sortOrder.map { sortOrder =>
     PhysicalExprNode
       .newBuilder()
