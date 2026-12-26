@@ -20,7 +20,7 @@ import org.apache.spark.sql.AuronQueryTest
 import org.apache.spark.sql.auron.NativeConverters
 import org.apache.spark.sql.catalyst.expressions.{Add, AttributeReference, Cast, Expression, FromUnixTime, GreaterThan, Literal, Upper}
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.{BooleanType, DataType, DoubleType, FloatType, IntegerType, StringType, StructType}
+import org.apache.spark.sql.types.{ArrayType, BooleanType, DataType, DoubleType, FloatType, IntegerType, MapType, StringType, StructField, StructType}
 
 import org.apache.auron.protobuf.ScalarFunction
 import org.apache.auron.spark.configuration.SparkAuronConfiguration
@@ -383,6 +383,84 @@ class NativeConvertersSuite
       val rowFilter = NativeConverters.convertExpr(expr).getBinaryExpr
       assert(rowFilter.getL.getScalarFunction.getName == "Spark_NormalizeNanAndZero")
       assert(rowFilter.getR.getScalarFunction.getName == "Spark_NormalizeNanAndZero")
+    }
+  }
+
+  test("float and double casts to string follow runtime JDK formatting compatibility") {
+    val expectsNative = java.lang.Double.toString(1e23) == "1.0E23"
+    val floatToStringCasts = Seq(
+      Cast(AttributeReference("f", FloatType)(), StringType),
+      Cast(AttributeReference("d", DoubleType)(), StringType),
+      Cast(
+        AttributeReference(
+          "s",
+          StructType(Seq(StructField("f", FloatType), StructField("d", DoubleType))))(),
+        StringType),
+      Cast(AttributeReference("m", MapType(DoubleType, FloatType))(), StringType),
+      Cast(AttributeReference("a", ArrayType(DoubleType))(), StringType),
+      Cast(AttributeReference("a", ArrayType(DoubleType))(), ArrayType(StringType)),
+      Cast(
+        AttributeReference("s", StructType(Seq(StructField("d", DoubleType))))(),
+        StructType(Seq(StructField("d", StringType)))),
+      Cast(
+        AttributeReference("m", MapType(IntegerType, DoubleType))(),
+        MapType(IntegerType, StringType)),
+      Cast(
+        AttributeReference("m", MapType(DoubleType, IntegerType))(),
+        MapType(StringType, IntegerType)))
+
+    withSQLConf("spark.auron.udf.singleChildFallback.enabled" -> "true") {
+      for (expr <- floatToStringCasts) {
+        val converted = NativeConverters.convertExpr(expr)
+        if (expectsNative) {
+          assert(converted.hasTryCast)
+        } else {
+          assert(converted.hasSparkUdfWrapperExpr)
+        }
+
+        for (isPruningExpr <- Seq(false, true)) {
+          var fallbackCalled = false
+          val direct = NativeConverters.convertExprWithFallback(
+            expr,
+            isPruningExpr,
+            e => {
+              assert(e == expr)
+              fallbackCalled = true
+              org.apache.auron.protobuf.PhysicalExprNode.getDefaultInstance
+            })
+          if (expectsNative) {
+            assert(!fallbackCalled)
+            assert(direct.hasTryCast)
+          } else {
+            assert(fallbackCalled)
+          }
+        }
+      }
+    }
+
+    withSQLConf("spark.auron.udf.singleChildFallback.enabled" -> "false") {
+      val doubleToString = Cast(AttributeReference("d", DoubleType)(), StringType)
+      if (expectsNative) {
+        assert(NativeConverters.convertExpr(doubleToString).hasTryCast)
+      } else {
+        intercept[NotImplementedError](NativeConverters.convertExpr(doubleToString))
+      }
+    }
+
+    val unaffectedCasts = Seq(
+      Cast(AttributeReference("i", IntegerType)(), StringType),
+      Cast(
+        AttributeReference(
+          "s",
+          StructType(Seq(StructField("i", IntegerType), StructField("t", StringType))))(),
+        StringType),
+      Cast(AttributeReference("d", DoubleType)(), IntegerType),
+      Cast(AttributeReference("t", StringType)(), DoubleType),
+      Cast(
+        AttributeReference("s", StructType(Seq(StructField("d", DoubleType))))(),
+        StructType(Seq(StructField("d", DoubleType)))))
+    unaffectedCasts.foreach { expr =>
+      assert(NativeConverters.convertExpr(expr).hasTryCast)
     }
   }
 }
