@@ -27,7 +27,9 @@ import org.apache.spark.TaskContext
 import org.apache.spark.rdd.RDD
 import org.apache.spark.scheduler.MapStatus
 import org.apache.spark.shuffle.IndexShuffleBlockResolver
+import org.apache.spark.shuffle.ShuffleBlockResolver
 import org.apache.spark.shuffle.ShuffleHandle
+import org.apache.spark.shuffle.ShuffleManager
 import org.apache.spark.shuffle.ShuffleWriteMetricsReporter
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.SQLContext
@@ -284,6 +286,10 @@ abstract class Shims {
       shuffleServerId: BlockManagerId,
       partitionLengthMap: Array[Long],
       mapId: Long): MapStatus
+
+  def shuffleManagerFor(dependency: ShuffleDependency[_, _, _]): ShuffleManager
+
+  def shuffleBlockResolver(dependency: ShuffleDependency[_, _, _]): Option[ShuffleBlockResolver]
 
   def getShuffleWriteExec(
       input: pb.PhysicalPlanNode,

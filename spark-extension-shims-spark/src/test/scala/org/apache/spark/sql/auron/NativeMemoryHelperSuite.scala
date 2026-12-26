@@ -29,7 +29,7 @@ class NativeMemoryHelperSuite extends SparkFunSuite {
     assert(Shims.get.executorMemoryOverheadFactor(new SparkConf(false)) == 0.10)
   }
 
-  @sparkver("3.3 / 3.4 / 3.5 / 4.0 / 4.1 / 4.2")
+  @sparkver("3.3 / 3.4 / 3.5 / 4.0 / 4.1 / 4.2 / 4.3")
   private def checkGenericFactor(): Unit = {
     import org.apache.spark.internal.config
 

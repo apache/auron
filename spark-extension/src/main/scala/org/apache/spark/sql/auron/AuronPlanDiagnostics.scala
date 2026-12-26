@@ -39,7 +39,7 @@ object AuronPlanDiagnostics extends Logging {
   private def isAdaptiveShuffleReader(plan: SparkPlan): Boolean =
     plan.isInstanceOf[org.apache.spark.sql.execution.adaptive.CustomShuffleReaderExec]
 
-  @org.apache.auron.sparkver("3.2 / 3.3 / 3.4 / 3.5 / 4.0 / 4.1 / 4.2")
+  @org.apache.auron.sparkver("3.2 / 3.3 / 3.4 / 3.5 / 4.0 / 4.1 / 4.2 / 4.3")
   private def isAdaptiveShuffleReader(plan: SparkPlan): Boolean =
     plan.isInstanceOf[org.apache.spark.sql.execution.adaptive.AQEShuffleReadExec]
 

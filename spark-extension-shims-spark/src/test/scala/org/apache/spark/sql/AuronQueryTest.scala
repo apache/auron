@@ -27,7 +27,7 @@ import org.apache.auron.sparkverExcludeParents
  * Base test class under org.apache.spark.sql to extends [[QueryTest]] for comparisons and checks.
  * Before spark-4.1 also extends package-private [[org.apache.spark.sql.test.SQLTestUtils]].
  */
-@sparkverExcludeParents("4.2", "org.apache.spark.sql.test.SQLTestUtils")
+@sparkverExcludeParents("4.2 / 4.3", "org.apache.spark.sql.test.SQLTestUtils")
 abstract class AuronQueryTest
     extends QueryTest
     with BeforeAndAfterEach

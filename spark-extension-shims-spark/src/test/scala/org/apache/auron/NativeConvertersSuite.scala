@@ -34,7 +34,7 @@ class NativeConvertersSuite
   @sparkver("3.0 / 3.1 / 3.2 / 3.3 / 3.4 / 3.5")
   private def checkCollationAwareHashConversion(): Unit = {}
 
-  @sparkver("4.0 / 4.1 / 4.2")
+  @sparkver("4.0 / 4.1 / 4.2 / 4.3")
   private def checkCollationAwareHashConversion(): Unit = {
     import org.apache.spark.sql.catalyst.expressions.CollationAwareMurmur3Hash
     import org.apache.spark.sql.types.{ArrayType, MapType, StructField, StructType}
@@ -72,6 +72,30 @@ class NativeConvertersSuite
   test("collation-aware hash conversion preserves binary equality and fallback") {
     checkCollationAwareHashConversion()
   }
+
+  @sparkver("4.3")
+  private def testNanosecondTimestampFallback(): Unit = {
+    import org.apache.spark.sql.types.{TimestampLTZNanosType, TimestampNTZNanosType}
+
+    test("nanosecond timestamps stay on Spark") {
+      withSQLConf("spark.sql.timestampNanosTypes.enabled" -> "true") {
+        for ((sqlType, dataType) <- Seq(
+            "TIMESTAMP_NTZ(9)" -> TimestampNTZNanosType(9),
+            "TIMESTAMP_LTZ(9)" -> TimestampLTZNanosType(9))) {
+          assert(!NativeConverters.isTypeSupported(dataType))
+          val df =
+            spark.sql(s"SELECT IF(id = 0, NULL, CAST(NULL AS $sqlType)) AS ts FROM range(2)")
+          assert(df.schema("ts").dataType == dataType)
+          checkAnswer(df, Seq.fill(2)(org.apache.spark.sql.Row(null)))
+        }
+      }
+    }
+  }
+
+  @sparkver("3.0 / 3.1 / 3.2 / 3.3 / 3.4 / 3.5 / 4.0 / 4.1 / 4.2")
+  private def testNanosecondTimestampFallback(): Unit = ()
+
+  testNanosecondTimestampFallback()
 
   private def dateTimeExpressions: Seq[Expression] = {
     val functions = Seq(

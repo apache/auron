@@ -479,6 +479,15 @@ object NativeConverters extends Logging {
     val buildExtScalarFunction: (String, Seq[Expression], DataType) => PhysicalExprNode =
       this.buildExtScalarFunctionNode(_, _, _, isPruningExpr, fallback)
 
+    def normalizeFloatingPointArray(expr: Expression): Expression = expr.dataType match {
+      // Spark 4.3 treats signed zeros as equal for these array operations without
+      // adding a normalization expression to the optimized plan.
+      case ArrayType(FloatType | DoubleType, _)
+          if SparkVersionUtil.SPARK_RUNTIME_VERSION >= "4.3" =>
+        NormalizeNaNAndZero(expr)
+      case _ => expr
+    }
+
     def buildIndexedField(child: Expression, key: Literal): PhysicalExprNode =
       buildExprNode {
         _.setGetIndexedFieldExpr(
@@ -1256,7 +1265,11 @@ object NativeConverters extends Logging {
         buildExtScalarFunction("Spark_CheckOverflow", args, DecimalType(precision, scale))
 
       case e: NormalizeNaNAndZero
-          if e.dataType.isInstanceOf[FloatType] || e.dataType.isInstanceOf[DoubleType] =>
+          if e.dataType.isInstanceOf[FloatType] || e.dataType.isInstanceOf[DoubleType] ||
+            (e.dataType match {
+              case ArrayType(FloatType | DoubleType, _) => true
+              case _ => false
+            }) =>
         buildExtScalarFunction("Spark_NormalizeNanAndZero", e.children, e.dataType)
 
       case e @ (_: ArrayDistinct | _: ArrayUnion) if (e.dataType match {
@@ -1270,7 +1283,7 @@ object NativeConverters extends Logging {
           }) =>
         buildExtScalarFunction(
           if (e.isInstanceOf[ArrayUnion]) "Spark_ArrayUnion" else "Spark_ArrayDistinct",
-          e.children,
+          e.children.map(normalizeFloatingPointArray),
           e.dataType)
       case e: CreateArray => buildExtScalarFunction("Spark_MakeArray", e.children, e.dataType)
       case e: ArrayContains
@@ -1286,7 +1299,10 @@ object NativeConverters extends Logging {
             case ArrayType(_: AtomicType, _) => true
             case _ => false
           }) =>
-        buildExtScalarFunction("Spark_ArraysOverlap", e.children, e.dataType)
+        buildExtScalarFunction(
+          "Spark_ArraysOverlap",
+          e.children.map(normalizeFloatingPointArray),
+          e.dataType)
       case e: Flatten => buildExtScalarFunction("Spark_ArrayFlatten", e.children, e.dataType)
       case e: Size =>
         buildExtScalarFunction(

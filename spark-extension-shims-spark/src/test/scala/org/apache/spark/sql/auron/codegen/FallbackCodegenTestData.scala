@@ -137,7 +137,7 @@ private[codegen] object FallbackCodegenTestData {
 case class InterpretedAddOne(child: Expression) extends UnaryExpression with CodegenFallback {
   override def dataType: DataType = LongType
   override protected def nullSafeEval(value: Any): Any = value.asInstanceOf[Long] + 1L
-  @sparkver("3.2 / 3.3 / 3.4 / 3.5 / 4.0 / 4.1 / 4.2")
+  @sparkver("3.2 / 3.3 / 3.4 / 3.5 / 4.0 / 4.1 / 4.2 / 4.3")
   override protected def withNewChildInternal(newChild: Expression): Expression =
     copy(child = newChild)
 }
@@ -147,7 +147,7 @@ case class RejectCodegen(child: Expression) extends UnaryExpression {
   override protected def nullSafeEval(value: Any): Any = value.asInstanceOf[Long] + 1L
   override protected def doGenCode(ctx: CodegenContext, ev: ExprCode): ExprCode =
     throw new UnsupportedOperationException("intentional test codegen rejection")
-  @sparkver("3.2 / 3.3 / 3.4 / 3.5 / 4.0 / 4.1 / 4.2")
+  @sparkver("3.2 / 3.3 / 3.4 / 3.5 / 4.0 / 4.1 / 4.2 / 4.3")
   override protected def withNewChildInternal(newChild: Expression): Expression =
     copy(child = newChild)
 }
@@ -162,7 +162,7 @@ case class ThrowOnFirstEvaluation(child: Expression, calls: AtomicInteger)
       throw new IllegalStateException("intentional evaluation failure")
     value
   }
-  @sparkver("3.2 / 3.3 / 3.4 / 3.5 / 4.0 / 4.1 / 4.2")
+  @sparkver("3.2 / 3.3 / 3.4 / 3.5 / 4.0 / 4.1 / 4.2 / 4.3")
   override protected def withNewChildInternal(newChild: Expression): Expression =
     copy(child = newChild)
 }
@@ -170,7 +170,7 @@ case class ThrowOnFirstEvaluation(child: Expression, calls: AtomicInteger)
 case class CopyInputString(child: Expression) extends UnaryExpression with CodegenFallback {
   override def dataType: DataType = StringType
   override def eval(input: InternalRow): Any = child.eval(input.copy())
-  @sparkver("3.2 / 3.3 / 3.4 / 3.5 / 4.0 / 4.1 / 4.2")
+  @sparkver("3.2 / 3.3 / 3.4 / 3.5 / 4.0 / 4.1 / 4.2 / 4.3")
   override protected def withNewChildInternal(newChild: Expression): Expression =
     copy(child = newChild)
 }
@@ -205,7 +205,7 @@ case class CpuHeavy(left: Expression, right: Expression, rounds: Int = 256)
       ${ev.value} = $mixed ^ ($mixed >>> 32);
     """)
   }
-  @sparkver("3.2 / 3.3 / 3.4 / 3.5 / 4.0 / 4.1 / 4.2")
+  @sparkver("3.2 / 3.3 / 3.4 / 3.5 / 4.0 / 4.1 / 4.2 / 4.3")
   override protected def withNewChildrenInternal(
       newLeft: Expression,
       newRight: Expression): Expression = copy(left = newLeft, right = newRight)
