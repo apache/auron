@@ -52,6 +52,7 @@ import org.apache.spark.sql.catalyst.plans.physical.Partitioning
 import org.apache.spark.sql.execution.SparkPlan
 import org.apache.spark.sql.execution.UnaryExecNode
 import org.apache.spark.sql.execution.metric.SQLMetric
+import org.apache.spark.sql.types.{ArrayType, DataType, DoubleType, FloatType, MapType, StructType}
 
 import org.apache.auron.{protobuf => pb}
 import org.apache.auron.metric.SparkMetricNode
@@ -65,6 +66,18 @@ abstract class NativeWindowBase(
     override val child: SparkPlan)
     extends UnaryExecNode
     with NativeSupports {
+
+  private def containsFloat(dataType: DataType): Boolean = dataType match {
+    case FloatType | DoubleType => true
+    case ArrayType(elementType, _) => containsFloat(elementType)
+    case MapType(keyType, valueType, _) => containsFloat(keyType) || containsFloat(valueType)
+    case StructType(fields) => fields.exists(field => containsFloat(field.dataType))
+    case _ => false
+  }
+
+  require(
+    !(partitionSpec ++ orderSpec.map(_.child)).exists(expr => containsFloat(expr.dataType)),
+    "native window does not support floating-point partition or ordering keys")
 
   override val nodeName: String = groupLimit match {
     case Some(_) => "NativeWindowGroupLimit"
