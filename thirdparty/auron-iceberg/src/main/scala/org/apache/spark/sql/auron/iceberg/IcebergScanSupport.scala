@@ -344,7 +344,11 @@ object IcebergScanSupport extends Logging {
       return None
     }
 
-    val formats = nativeChangelogTasks.map(_.file.format()).distinct
+    val filteredTasks = exec
+      .getTagValue(changelogTaskFilterTag)
+      .fold(nativeChangelogTasks)(filterChangelogTasks(nativeChangelogTasks, _, partitionSchema))
+
+    val formats = filteredTasks.map(_.file.format()).distinct
     if (formats.size > 1) {
       return rejectScan(exec, useRuntimeFilters, mixedFormatsReason(formats))
     }
@@ -361,9 +365,6 @@ object IcebergScanSupport extends Logging {
 
     val pruningPredicates =
       collectPruningPredicates(scan.asInstanceOf[AnyRef], readSchema, format)
-    val filteredTasks = exec
-      .getTagValue(changelogTaskFilterTag)
-      .fold(nativeChangelogTasks)(filterChangelogTasks(nativeChangelogTasks, _, partitionSchema))
     val nativeTasks = filteredTasks.map(task => toNativeScanTask(task, partitionSchema))
     withIdentityPartitions(
       IcebergScanPlan(
