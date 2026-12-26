@@ -48,6 +48,10 @@ class NativeRDD(
 
   private val numRddPartitions: Int = rddPartitions.length
 
+  @transient private var currentTaskPartition: Partition = _
+
+  private[sql] def getCurrentTaskPartition: Partition = currentTaskPartition
+
   // use serializable wrapper to avoid serializing nativePlan
   val nativePlanWrapper = new NativePlanWrapper(nativePlan)
 
@@ -75,9 +79,12 @@ class NativeRDD(
     // SPARK-44605: Spark 4+ refines ShuffleWriteProcessor API (early execution of native
     // shuffle-writer iterators). Adaptation for Spark 4.x: defer both native shuffle-writer
     // plan types (SHUFFLE_WRITER and RSS_SHUFFLE_WRITER) to ShuffleWriteProcessor.write() to
-    // align with Spark 3.x logic.
+    // align with Spark 3.x logic. The writer only receives mapIndex, so retain the current
+    // partition on this per-task RDD instance instead of serializing all partitions in the
+    // ShuffleDependency.
     if (SparkVersionUtil.isSparkV40OrGreater && (computingNativePlan.getPhysicalPlanTypeCase == PhysicalPlanNode.PhysicalPlanTypeCase.SHUFFLE_WRITER
         || computingNativePlan.getPhysicalPlanTypeCase == PhysicalPlanNode.PhysicalPlanTypeCase.RSS_SHUFFLE_WRITER)) {
+      currentTaskPartition = split
       Iterator.empty
     } else {
       NativeHelper.executeNativePlan(computingNativePlan, metrics, split, Some(context))

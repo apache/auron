@@ -20,10 +20,10 @@ import scala.collection.mutable
 import scala.concurrent.Future
 
 import org.apache.spark._
-import org.apache.spark.rdd.RDD
+import org.apache.spark.rdd.{MapPartitionsRDD, RDD}
 import org.apache.spark.shuffle.ShuffleWriteMetricsReporter
 import org.apache.spark.shuffle.ShuffleWriteProcessor
-import org.apache.spark.sql.auron.NativeHelper
+import org.apache.spark.sql.auron.{NativeHelper, NativeRDD}
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.plans.logical.Statistics
 import org.apache.spark.sql.catalyst.plans.physical._
@@ -152,7 +152,12 @@ case class NativeShuffleExchangeExec(
           "Input iterator must be empty (SPARK-44605: adapt to Spark 4+ ShuffleWriteProcessor API changes)")
 
         val rdd = dep.asInstanceOf[AuronShuffleDependency[_, _, _]].inputRdd
-        val partition = dep.asInstanceOf[AuronShuffleDependency[_, _, _]].rddPartitions(mapIndex)
+        val nativeShuffleRDD =
+          rdd.asInstanceOf[MapPartitionsRDD[_, _]].prev.asInstanceOf[NativeRDD]
+        val partition = nativeShuffleRDD.getCurrentTaskPartition
+        assert(
+          partition != null && partition.index == mapIndex,
+          s"Native shuffle partition mismatch: mapIndex=$mapIndex, partition=$partition")
         internalWrite(rdd, dep, mapId, context, partition)
       }
 
@@ -162,8 +167,6 @@ case class NativeShuffleExchangeExec(
           mapId: Long,
           context: TaskContext,
           partition: Partition): org.apache.spark.scheduler.MapStatus = {
-        import org.apache.spark.rdd.MapPartitionsRDD
-        import org.apache.spark.sql.auron.NativeRDD
         import org.apache.spark.sql.execution.auron.shuffle.AuronRssShuffleWriterBase
         import org.apache.spark.sql.execution.auron.shuffle.AuronShuffleWriterBase
 

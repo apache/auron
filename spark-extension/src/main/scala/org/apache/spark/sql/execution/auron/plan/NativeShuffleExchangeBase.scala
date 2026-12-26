@@ -311,8 +311,7 @@ abstract class NativeShuffleExchangeBase(
 
         override def getPartition(key: Any): Int = key.asInstanceOf[Int]
       },
-      schema = Util.getSchema(outputAttributes, useExprId = false),
-      rddPartitions = nativeInputPartitions.toArray)
+      schema = Util.getSchema(outputAttributes, useExprId = false))
     metrics("numPartitions").set(numPartitionsRest)
     val executionId = sparkContext.getLocalProperty(SQLExecution.EXECUTION_ID_KEY)
     SQLMetrics.postDriverMetricUpdates(sparkContext, executionId, metrics("numPartitions") :: Nil)
