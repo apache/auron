@@ -118,6 +118,9 @@ abstract class NativeBroadcastJoinBase(
     case JoinBuildRight => pb.JoinSide.RIGHT_SIDE
   }
 
+  override def runtimeSize: Option[BigInt] =
+    NativeSupports.joinRuntimeSizeOf(joinType, left, right, leftKeys.nonEmpty)
+
   protected def rewriteKeyExprToLong(exprs: Seq[Expression]): Seq[Expression]
 
   // check whether native converting is supported
