@@ -425,13 +425,44 @@ fn build_arrow_field(field: &protobuf::Field) -> Result<Field, PlanSerDeError> {
         field.nullable,
     );
 
-    if field.field_id == 0 {
-        Ok(arrow_field)
-    } else {
-        Ok(arrow_field.with_metadata(HashMap::from([(
+    match field.field_id {
+        Some(field_id) => Ok(arrow_field.with_metadata(HashMap::from([(
             PARQUET_FIELD_ID_META_KEY.to_string(),
-            field.field_id.to_string(),
-        )])))
+            field_id.to_string(),
+        )]))),
+        None => Ok(arrow_field),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use prost::Message;
+
+    use super::*;
+
+    #[test]
+    fn parquet_field_id_preserves_presence() {
+        for field_id in [None, Some(0), Some(1)] {
+            let field = protobuf::Field {
+                name: "value".into(),
+                arrow_type: Some(Box::new(protobuf::ArrowType {
+                    arrow_type_enum: Some(protobuf::arrow_type::ArrowTypeEnum::Int32(
+                        protobuf::EmptyMessage {},
+                    )),
+                })),
+                field_id,
+                ..Default::default()
+            };
+            let decoded = protobuf::Field::decode(field.encode_to_vec().as_slice()).unwrap();
+            let arrow_field = build_arrow_field(&decoded).unwrap();
+            assert_eq!(
+                arrow_field
+                    .metadata()
+                    .get(PARQUET_FIELD_ID_META_KEY)
+                    .cloned(),
+                field_id.map(|id| id.to_string()),
+            );
+        }
     }
 }
 

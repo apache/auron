@@ -163,10 +163,10 @@ class AuronPaimonV2IntegrationSuite
     }
   }
 
-  test("paimon v2 native COW scan preserves values after a column rename") {
+  test("paimon v2 native COW scan preserves values after renaming field ID zero") {
     withTable("paimon.db.t_cow_rename") {
       sql("""
-            |create table paimon.db.t_cow_rename (id int, v string, p string)
+            |create table paimon.db.t_cow_rename (v string, id int, p string)
             |using paimon
             |partitioned by (p)
             |tblproperties (
@@ -177,7 +177,7 @@ class AuronPaimonV2IntegrationSuite
             |)
             |""".stripMargin)
       // Separate partitions ensure the second write does not compact away the older file.
-      sql("insert into paimon.db.t_cow_rename values (1, 'before', 'old')")
+      sql("insert into paimon.db.t_cow_rename values ('before', 1, 'old')")
       sql("alter table paimon.db.t_cow_rename rename column v to renamed")
       sql("insert into paimon.db.t_cow_rename (id, renamed, p) values (2, 'after', 'new')")
 
@@ -199,8 +199,8 @@ class AuronPaimonV2IntegrationSuite
         }
 
         val df = sql(query)
+        assert(executedNativeScan(df).plan.fieldIdsByName.get("renamed").contains(0))
         checkAnswer(df, expected)
-        assertNativePaimonScanApplied(df)
       }
     }
   }
