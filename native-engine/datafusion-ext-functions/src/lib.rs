@@ -80,6 +80,8 @@ pub fn create_auron_ext_function(
         "Spark_ArrayReverse" => shared_function!(spark_array::array_reverse),
         "Spark_ArrayFlatten" => shared_function!(spark_array::array_flatten),
         "Spark_MapConcat" => shared_function!(spark_map::map_concat),
+        "Spark_MapKeys" => shared_function!(spark_map::map_keys),
+        "Spark_MapValues" => shared_function!(spark_map::map_values),
         "Spark_StringRepeat" => shared_function!(spark_strings::string_repeat),
         "Spark_StringSplit" => shared_function!(spark_strings::string_split),
         "Spark_StringLower" => shared_function!(spark_strings::string_lower),

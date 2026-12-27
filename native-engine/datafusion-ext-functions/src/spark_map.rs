@@ -918,6 +918,67 @@ pub fn map_from_arrays(args: &[ColumnarValue]) -> Result<ColumnarValue> {
     ))))
 }
 
+fn map_entries_to_list(
+    args: &[ColumnarValue],
+    func_name: &str,
+    extract_values: fn(&MapArray) -> &ArrayRef,
+) -> Result<ColumnarValue> {
+    if args.len() != 1 {
+        return df_execution_err!("{func_name} requires exactly 1 argument");
+    }
+
+    let extract = |map_array: &MapArray| -> Result<ListArray> {
+        let values = Arc::clone(extract_values(map_array));
+        // Spark's MapKeys and MapValues both type their output with nullable list elements.
+        let item_field = Arc::new(Field::new_list_field(values.data_type().clone(), true));
+        Ok(ListArray::try_new(
+            item_field,
+            map_array.offsets().clone(),
+            values,
+            map_array.nulls().cloned(),
+        )?)
+    };
+
+    match &args[0] {
+        ColumnarValue::Array(array) if matches!(array.data_type(), DataType::Null) => {
+            Ok(ColumnarValue::Array(Arc::new(new_null_list_array(
+                new_null_list_field(),
+                array.len(),
+            ))))
+        }
+        ColumnarValue::Array(array) => {
+            let map_array = array.as_any().downcast_ref::<MapArray>().ok_or_else(|| {
+                datafusion::error::DataFusionError::Execution(format!(
+                    "{func_name} arg must be map, found {:?}",
+                    array.data_type()
+                ))
+            })?;
+            Ok(ColumnarValue::Array(Arc::new(extract(map_array)?)))
+        }
+        ColumnarValue::Scalar(ScalarValue::Null) => Ok(ColumnarValue::Scalar(ScalarValue::List(
+            Arc::new(new_null_list_array(new_null_list_field(), 1)),
+        ))),
+        ColumnarValue::Scalar(ScalarValue::Map(map_array)) => {
+            let list = extract(map_array.as_ref())?;
+            Ok(ColumnarValue::Scalar(ScalarValue::try_from_array(
+                &list, 0,
+            )?))
+        }
+        ColumnarValue::Scalar(scalar) => df_execution_err!(
+            "{func_name} arg must be map, found {:?}",
+            scalar.data_type()
+        ),
+    }
+}
+
+pub fn map_keys(args: &[ColumnarValue]) -> Result<ColumnarValue> {
+    map_entries_to_list(args, "map_keys", MapArray::keys)
+}
+
+pub fn map_values(args: &[ColumnarValue]) -> Result<ColumnarValue> {
+    map_entries_to_list(args, "map_values", MapArray::values)
+}
+
 #[cfg(test)]
 mod test {
     use arrow::{
@@ -1511,6 +1572,374 @@ mod test {
         ])])) as ArrayRef;
 
         assert_eq!(&actual, &expected);
+        Ok(())
+    }
+
+    #[test]
+    fn test_map_keys_and_map_values() -> Result<()> {
+        let input = Arc::new(build_string_int_map_array(vec![
+            Some(vec![("a", Some(1)), ("b", None)]),
+            Some(vec![]),
+            None,
+            Some(vec![("c", Some(3))]),
+        ])) as ArrayRef;
+
+        let actual_keys = map_keys(&[ColumnarValue::Array(Arc::clone(&input))])?.into_array(4)?;
+        let expected_keys = Arc::new(build_string_list_array(vec![
+            Some(vec![Some("a"), Some("b")]),
+            Some(vec![]),
+            None,
+            Some(vec![Some("c")]),
+        ])) as ArrayRef;
+        assert_eq!(&actual_keys, &expected_keys);
+        assert_eq!(
+            actual_keys.data_type(),
+            &DataType::List(Arc::new(Field::new_list_field(DataType::Utf8, true)))
+        );
+
+        let actual_values = map_values(&[ColumnarValue::Array(input)])?.into_array(4)?;
+        let expected_values = Arc::new(build_int_list_array(vec![
+            Some(vec![Some(1), None]),
+            Some(vec![]),
+            None,
+            Some(vec![Some(3)]),
+        ])) as ArrayRef;
+        assert_eq!(&actual_values, &expected_values);
+        assert_eq!(
+            actual_values.data_type(),
+            &DataType::List(Arc::new(Field::new_list_field(DataType::Int32, true)))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_map_values_non_nullable_value_field() -> Result<()> {
+        let key_field = Arc::new(Field::new("key", DataType::Utf8, false));
+        let value_field = Arc::new(Field::new("value", DataType::Int32, false));
+        let entries_field = Arc::new(Field::new(
+            "entries",
+            DataType::Struct(Fields::from(vec![
+                key_field.as_ref().clone(),
+                value_field.as_ref().clone(),
+            ])),
+            false,
+        ));
+        let entries = StructArray::from(vec![
+            (
+                key_field,
+                Arc::new(StringArray::from(vec!["a", "b"])) as ArrayRef,
+            ),
+            (
+                value_field,
+                Arc::new(Int32Array::from(vec![10, 20])) as ArrayRef,
+            ),
+        ]);
+        let input = Arc::new(MapArray::new(
+            entries_field,
+            OffsetBuffer::new(ScalarBuffer::from(vec![0i32, 2])),
+            entries,
+            None,
+            false,
+        )) as ArrayRef;
+
+        let actual = map_values(&[ColumnarValue::Array(input)])?.into_array(1)?;
+        let expected =
+            Arc::new(build_int_list_array(vec![Some(vec![Some(10), Some(20)])])) as ArrayRef;
+        assert_eq!(&actual, &expected);
+        assert_eq!(
+            actual.data_type(),
+            &DataType::List(Arc::new(Field::new_list_field(DataType::Int32, true)))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_map_keys_and_map_values_sliced_and_empty_batch() -> Result<()> {
+        let input = build_string_int_map_array(vec![
+            Some(vec![("ignored", Some(0))]),
+            Some(vec![("a", Some(1)), ("b", None)]),
+            Some(vec![]),
+            None,
+            Some(vec![("c", Some(3))]),
+        ]);
+        let sliced = Arc::new(input.slice(1, 3)) as ArrayRef;
+
+        let actual_keys = map_keys(&[ColumnarValue::Array(Arc::clone(&sliced))])?.into_array(3)?;
+        let expected_keys = Arc::new(build_string_list_array(vec![
+            Some(vec![Some("a"), Some("b")]),
+            Some(vec![]),
+            None,
+        ])) as ArrayRef;
+        assert_eq!(&actual_keys, &expected_keys);
+
+        let actual_values = map_values(&[ColumnarValue::Array(sliced)])?.into_array(3)?;
+        let expected_values = Arc::new(build_int_list_array(vec![
+            Some(vec![Some(1), None]),
+            Some(vec![]),
+            None,
+        ])) as ArrayRef;
+        assert_eq!(&actual_values, &expected_values);
+
+        let empty = Arc::new(input.slice(2, 0)) as ArrayRef;
+        let empty_keys = map_keys(&[ColumnarValue::Array(Arc::clone(&empty))])?.into_array(0)?;
+        assert_eq!(empty_keys.len(), 0);
+        assert_eq!(
+            empty_keys.data_type(),
+            &DataType::List(Arc::new(Field::new_list_field(DataType::Utf8, true)))
+        );
+        let empty_values = map_values(&[ColumnarValue::Array(empty)])?.into_array(0)?;
+        assert_eq!(empty_values.len(), 0);
+        assert_eq!(
+            empty_values.data_type(),
+            &DataType::List(Arc::new(Field::new_list_field(DataType::Int32, true)))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_map_keys_and_map_values_scalar_and_null_inputs() -> Result<()> {
+        let input = Arc::new(build_string_int_map_array(vec![
+            Some(vec![("a", Some(1)), ("b", None)]),
+            Some(vec![]),
+            None,
+        ])) as ArrayRef;
+
+        for (row, expected_keys_row, expected_values_row) in [
+            (
+                0,
+                Some(vec![Some("a"), Some("b")]),
+                Some(vec![Some(1), None]),
+            ),
+            (1, Some(vec![]), Some(vec![])),
+            (2, None, None),
+        ] {
+            let scalar = ScalarValue::try_from_array(&input, row)?;
+
+            let keys_out = map_keys(&[ColumnarValue::Scalar(scalar.clone())])?;
+            assert!(matches!(keys_out, ColumnarValue::Scalar(_)));
+            let expected_keys =
+                Arc::new(build_string_list_array(vec![expected_keys_row.clone(); 3])) as ArrayRef;
+            assert_eq!(&keys_out.into_array(3)?, &expected_keys);
+
+            let values_out = map_values(&[ColumnarValue::Scalar(scalar)])?;
+            assert!(matches!(values_out, ColumnarValue::Scalar(_)));
+            let expected_values =
+                Arc::new(build_int_list_array(vec![expected_values_row.clone(); 3])) as ArrayRef;
+            assert_eq!(&values_out.into_array(3)?, &expected_values);
+        }
+
+        let null_array = Arc::new(NullArray::new(2)) as ArrayRef;
+        for func in [map_keys, map_values] {
+            let arr_out = func(&[ColumnarValue::Array(Arc::clone(&null_array))])?.into_array(2)?;
+            assert_eq!(arr_out.len(), 2);
+            assert_eq!(arr_out.null_count(), 2);
+            assert_eq!(
+                arr_out.data_type(),
+                &DataType::List(Arc::new(Field::new_list_field(DataType::Null, true)))
+            );
+
+            let scalar_out = func(&[ColumnarValue::Scalar(ScalarValue::Null)])?;
+            assert!(matches!(scalar_out, ColumnarValue::Scalar(_)));
+            let broadcast = scalar_out.into_array(2)?;
+            assert_eq!(broadcast.len(), 2);
+            assert_eq!(broadcast.null_count(), 2);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_map_keys_and_map_values_nested_types() -> Result<()> {
+        let key_struct_fields = Fields::from(vec![
+            Field::new("k", DataType::Int32, false),
+            Field::new("tag", DataType::Utf8, true),
+        ]);
+        let key_array = StructArray::try_new(
+            key_struct_fields.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![1, 2])) as ArrayRef,
+                Arc::new(StringArray::from(vec![Some("x"), None])) as ArrayRef,
+            ],
+            None,
+        )?;
+
+        let value_array = build_int_list_array(vec![Some(vec![Some(10), None]), None]);
+        let key_field = Arc::new(Field::new(
+            "key",
+            DataType::Struct(key_struct_fields),
+            false,
+        ));
+        let value_field = Arc::new(Field::new("value", value_array.data_type().clone(), true));
+        let entries_field = Arc::new(Field::new(
+            "entries",
+            DataType::Struct(Fields::from(vec![
+                key_field.as_ref().clone(),
+                value_field.as_ref().clone(),
+            ])),
+            false,
+        ));
+        let entries = StructArray::from(vec![
+            (key_field, Arc::new(key_array.clone()) as ArrayRef),
+            (value_field, Arc::new(value_array.clone()) as ArrayRef),
+        ]);
+        let map_array = Arc::new(MapArray::new(
+            entries_field,
+            OffsetBuffer::new(ScalarBuffer::from(vec![0i32, 2, 2, 2])),
+            entries,
+            Some(NullBuffer::from(vec![true, true, false])),
+            false,
+        )) as ArrayRef;
+
+        let actual_keys =
+            map_keys(&[ColumnarValue::Array(Arc::clone(&map_array))])?.into_array(3)?;
+        let expected_keys = Arc::new(ListArray::try_new(
+            Arc::new(Field::new_list_field(key_array.data_type().clone(), true)),
+            OffsetBuffer::new(ScalarBuffer::from(vec![0i32, 2, 2, 2])),
+            Arc::new(key_array),
+            Some(NullBuffer::from(vec![true, true, false])),
+        )?) as ArrayRef;
+        assert_eq!(&actual_keys, &expected_keys);
+
+        let actual_values = map_values(&[ColumnarValue::Array(map_array)])?.into_array(3)?;
+        let expected_values = Arc::new(ListArray::try_new(
+            Arc::new(Field::new_list_field(value_array.data_type().clone(), true)),
+            OffsetBuffer::new(ScalarBuffer::from(vec![0i32, 2, 2, 2])),
+            Arc::new(value_array),
+            Some(NullBuffer::from(vec![true, true, false])),
+        )?) as ArrayRef;
+        assert_eq!(&actual_values, &expected_values);
+
+        // Map with NullType values (e.g. map('a', null)).
+        let null_val_key_field = Arc::new(Field::new("key", DataType::Utf8, false));
+        let null_val_field = Arc::new(Field::new("value", DataType::Null, true));
+        let null_val_entries_field = Arc::new(Field::new(
+            "entries",
+            DataType::Struct(Fields::from(vec![
+                null_val_key_field.as_ref().clone(),
+                null_val_field.as_ref().clone(),
+            ])),
+            false,
+        ));
+        let null_val_entries = StructArray::from(vec![
+            (
+                null_val_key_field,
+                Arc::new(StringArray::from(vec!["a", "b"])) as ArrayRef,
+            ),
+            (null_val_field, Arc::new(NullArray::new(2)) as ArrayRef),
+        ]);
+        let null_val_map = Arc::new(MapArray::new(
+            null_val_entries_field,
+            OffsetBuffer::new(ScalarBuffer::from(vec![0i32, 2, 2])),
+            null_val_entries,
+            Some(NullBuffer::from(vec![true, false])),
+            false,
+        )) as ArrayRef;
+        let null_val_out = map_values(&[ColumnarValue::Array(null_val_map)])?.into_array(2)?;
+        let expected_null_vals = Arc::new(ListArray::try_new(
+            Arc::new(Field::new_list_field(DataType::Null, true)),
+            OffsetBuffer::new(ScalarBuffer::from(vec![0i32, 2, 2])),
+            Arc::new(NullArray::new(2)),
+            Some(NullBuffer::from(vec![true, false])),
+        )?) as ArrayRef;
+        assert_eq!(&null_val_out, &expected_null_vals);
+        Ok(())
+    }
+
+    #[test]
+    fn test_map_keys_and_map_values_invalid_args() {
+        let map_arg =
+            ColumnarValue::Array(Arc::new(build_string_int_map_array(vec![Some(vec![(
+                "a",
+                Some(1),
+            )])])));
+        let int_arg = ColumnarValue::Array(Arc::new(Int32Array::from(vec![1])));
+
+        for (name, func) in [
+            (
+                "map_keys",
+                map_keys as fn(&[ColumnarValue]) -> Result<ColumnarValue>,
+            ),
+            ("map_values", map_values),
+        ] {
+            let err = func(&[]).expect_err("zero args must fail");
+            assert!(
+                err.to_string()
+                    .contains(&format!("{name} requires exactly 1 argument"))
+            );
+
+            let err = func(&[map_arg.clone(), map_arg.clone()]).expect_err("two args must fail");
+            assert!(
+                err.to_string()
+                    .contains(&format!("{name} requires exactly 1 argument"))
+            );
+
+            for bad_arg in [
+                int_arg.clone(),
+                ColumnarValue::Scalar(ScalarValue::Int32(Some(1))),
+                ColumnarValue::Scalar(ScalarValue::Int32(None)),
+            ] {
+                let err = func(&[bad_arg]).expect_err("non-map arg must fail");
+                assert!(err.to_string().contains(&format!("{name} arg must be map")));
+            }
+        }
+    }
+
+    #[test]
+    fn test_map_keys_with_array_contains_via_ext_udf() -> Result<()> {
+        use arrow::array::BooleanArray;
+        use datafusion::{common::config::ConfigOptions, logical_expr::ScalarFunctionArgs};
+
+        let input = Arc::new(build_string_int_map_array(vec![
+            Some(vec![("country", Some(1)), ("lang", None)]),
+            Some(vec![("lang", Some(2))]),
+            Some(vec![]),
+            None,
+        ])) as ArrayRef;
+        let map_type = input.data_type().clone();
+        let list_type = DataType::List(Arc::new(Field::new_list_field(DataType::Utf8, true)));
+
+        let map_keys_udf = crate::create_auron_ext_udf(
+            "Spark_MapKeys",
+            0,
+            vec![map_type.clone()],
+            list_type.clone(),
+        )?;
+        let keys = map_keys_udf.invoke_with_args(ScalarFunctionArgs {
+            args: vec![ColumnarValue::Array(input)],
+            arg_fields: vec![Arc::new(Field::new("m", map_type, true))],
+            number_rows: 4,
+            return_field: Arc::new(Field::new("result", list_type.clone(), true)),
+            config_options: Arc::new(ConfigOptions::default()),
+        })?;
+
+        let array_contains_udf = crate::create_auron_ext_udf(
+            "Spark_ArrayContains",
+            0,
+            vec![list_type.clone(), DataType::Utf8],
+            DataType::Boolean,
+        )?;
+        let contains = array_contains_udf
+            .invoke_with_args(ScalarFunctionArgs {
+                args: vec![
+                    keys,
+                    ColumnarValue::Scalar(ScalarValue::Utf8(Some("country".to_string()))),
+                ],
+                arg_fields: vec![
+                    Arc::new(Field::new("arr", list_type, true)),
+                    Arc::new(Field::new("key", DataType::Utf8, false)),
+                ],
+                number_rows: 4,
+                return_field: Arc::new(Field::new("result", DataType::Boolean, true)),
+                config_options: Arc::new(ConfigOptions::default()),
+            })?
+            .into_array(4)?;
+
+        let expected = Arc::new(BooleanArray::from(vec![
+            Some(true),
+            Some(false),
+            Some(false),
+            None,
+        ])) as ArrayRef;
+        assert_eq!(&contains, &expected);
         Ok(())
     }
 }
