@@ -16,9 +16,7 @@
  */
 package org.apache.auron
 
-import scala.util.Try
-
-import org.apache.spark.sql.{AuronQueryTest, Row}
+import org.apache.spark.sql.{AuronQueryTest, DataFrame, Row}
 import org.apache.spark.sql.auron.NativeRDD
 import org.apache.spark.sql.auron.join.JoinBuildSides.{JoinBuildLeft, JoinBuildRight}
 import org.apache.spark.sql.execution.auron.plan.NativeAggBase
@@ -1474,22 +1472,22 @@ class AuronQuerySuite extends AuronQueryTest with BaseAuronSQLSuite with AuronSQ
         withSQLConf(
           "spark.sql.ansi.enabled" -> "true",
           "spark.auron.enableNativeDateTimeFunctions" -> "true") {
-          Seq(
-            "make_date(2020, m[0], 1) IS NOT NULL AND id = 1",
-            "id = 1 AND make_date(2020, m[0], 1) IS NOT NULL").foreach { filter =>
-            def result: Try[Seq[Row]] =
-              Try(
-                spark.read
-                  .parquet(path.getCanonicalPath)
-                  .where(filter)
-                  .select("id")
-                  .collect()
-                  .toSeq)
-            var expected: Try[Seq[Row]] = null
-            withSQLConf("spark.auron.enable" -> "false") {
-              expected = result
+          def query(filter: String): DataFrame =
+            spark.read.parquet(path.getCanonicalPath).where(filter).select("id")
+
+          checkSparkAnswerAndOperator(() =>
+            query("id = 1 AND make_date(2020, m[0], 1) IS NOT NULL"))
+
+          val listFilterFirst = "make_date(2020, m[0], 1) IS NOT NULL AND id = 1"
+          if (AuronTestUtils.isSparkV31OrGreater) {
+            val df = query(listFilterFirst)
+            val err = intercept[Exception] {
+              df.collect()
             }
-            assert(result.toOption == expected.toOption, filter)
+            assertPlanIsNative(df)
+            assert(allCauseMessages(err).toLowerCase.contains("invalid value for make_date"))
+          } else {
+            checkSparkAnswerAndOperator(() => query(listFilterFirst))
           }
         }
       }

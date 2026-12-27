@@ -2090,16 +2090,6 @@ class AuronFunctionSuite extends AuronQueryTest with BaseAuronSQLSuite with Auro
     }
   }
 
-  private def allCauseMessages(err: Throwable): String = {
-    val messages = scala.collection.mutable.ArrayBuffer.empty[String]
-    var current = err
-    while (current != null) {
-      Option(current.getMessage).foreach(messages += _)
-      current = current.getCause
-    }
-    messages.mkString(" | caused by: ")
-  }
-
   test("map_from_entries last win dedup policy") {
     withTable("t1") {
       sql("create table t1(c1 array<struct<k:string,v:int>>) using parquet")
