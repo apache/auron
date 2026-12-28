@@ -35,11 +35,8 @@ import org.apache.auron.util.SparkVersionUtil
 class NativeFileScanLocalitySuite extends QueryTest with SharedSparkSession {
 
   private def newNativeFilePartition(index: Int): NativePartition[Partition] = {
-    val file = Shims.get.getPartitionedFile(
-      InternalRow.empty,
-      s"file:/synthetic-$index.parquet",
-      0L,
-      1L)
+    val file =
+      Shims.get.getPartitionedFile(InternalRow.empty, s"file:/synthetic-$index.parquet", 0L, 1L)
     NativePartition[Partition](index, FilePartition(index, Array(file)))
   }
 
@@ -51,6 +48,7 @@ class NativeFileScanLocalitySuite extends QueryTest with SharedSparkSession {
   }
 
   private def withFileSourceScan[T](format: String)(f: FileSourceScanExec => T): T = {
+    var result: Option[T] = None
     withSQLConf("spark.sql.sources.useV1SourceList" -> "orc,parquet") {
       withTempPath { path =>
         spark.range(1).coalesce(1).write.format(format).save(path.getCanonicalPath)
@@ -61,23 +59,17 @@ class NativeFileScanLocalitySuite extends QueryTest with SharedSparkSession {
           .executedPlan
           .collectFirst { case scan: FileSourceScanExec => scan }
           .get
-        f(scan)
+        result = Some(f(scan))
       }
     }
+    result.get
   }
 
-  private def withSyntheticFileScan[T](
-      basedFileScan: FileSourceScanExec,
-      numFiles: Int)(f: FileSourceScanExec => T): T = {
+  private def withSyntheticFileScan[T](basedFileScan: FileSourceScanExec, numFiles: Int)(
+      f: FileSourceScanExec => T): T = {
     val rootPath = new Path(s"file:/synthetic-$numFiles")
     val files = Array.tabulate(numFiles) { index =>
-      new FileStatus(
-        1L,
-        false,
-        1,
-        1L,
-        0L,
-        new Path(rootPath, s"part-$index.parquet"))
+      new FileStatus(1L, false, 1, 1L, 0L, new Path(rootPath, s"part-$index.parquet"))
     }
     val fileStatusCache = new FileStatusCache {
       override def getLeafFiles(path: Path): Option[Array[FileStatus]] =
@@ -93,13 +85,11 @@ class NativeFileScanLocalitySuite extends QueryTest with SharedSparkSession {
       Map.empty,
       userSpecifiedSchema = None,
       fileStatusCache = fileStatusCache)
-    val relation = basedFileScan.relation.copy(location = fileIndex)
+    val relation = basedFileScan.relation.copy(location = fileIndex)(spark)
     f(basedFileScan.copy(relation = relation))
   }
 
-  private def newNativeRDD(
-      partitions: Array[Partition],
-      plan: pb.PhysicalPlanNode): NativeRDD = {
+  private def newNativeRDD(partitions: Array[Partition], plan: pb.PhysicalPlanNode): NativeRDD = {
     new NativeRDD(
       spark.sparkContext,
       SparkMetricNode(Map.empty, Nil),
@@ -160,8 +150,8 @@ class NativeFileScanLocalitySuite extends QueryTest with SharedSparkSession {
         val partitions =
           Array.tabulate[Partition](numPartitions)(index => newNativeFilePartition(index))
         val inputRDD = newNativeRDD(partitions, pb.PhysicalPlanNode.getDefaultInstance)
-        val metrics = Map(
-          "numPartitions" -> SQLMetrics.createMetric(spark.sparkContext, "numPartitions"))
+        val metrics =
+          Map("numPartitions" -> SQLMetrics.createMetric(spark.sparkContext, "numPartitions"))
         val dependency = exchange.prepareNativeShuffleDependency(
           inputRDD,
           nativeScan.output,
