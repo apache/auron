@@ -1,0 +1,103 @@
+diff --git a/datafusion/datasource-parquet/src/opener/legacy.rs b/datafusion/datasource-parquet/src/opener/legacy.rs
+index 04553fd..d19a658 100644
+--- a/datafusion/datasource-parquet/src/opener/legacy.rs
++++ b/datafusion/datasource-parquet/src/opener/legacy.rs
+@@ -41,6 +41,7 @@ use datafusion_common::{DataFusionError, Result, exec_err};
+ use datafusion_datasource::PartitionedFile;
+ use datafusion_datasource::file_stream::{FileOpenFuture, FileOpener};
+ use datafusion_datasource::schema_adapter::SchemaAdapterFactory;
++use datafusion_physical_expr::conjunction_opt;
+ use datafusion_physical_expr::simplifier::PhysicalExprSimplifier;
+ use datafusion_physical_expr_adapter::PhysicalExprAdapterFactory;
+ use datafusion_physical_expr_common::physical_expr::{
+@@ -182,6 +183,18 @@ pub struct ParquetOpener {
+
+ impl FileOpener for ParquetOpener {
+     fn open(&self, partitioned_file: PartitionedFile) -> Result<FileOpenFuture> {
++        self.open_with_row_group_predicate(partitioned_file, None)
++    }
++}
++
++impl ParquetOpener {
++    /// Apply the additional predicate to whole row groups only. Using it to
++    /// filter individual pages or rows could hide errors in a residual filter.
++    pub fn open_with_row_group_predicate(
++        &self,
++        partitioned_file: PartitionedFile,
++        mut row_group_only: Option<Arc<dyn PhysicalExpr>>,
++    ) -> Result<FileOpenFuture> {
+         let file_range = partitioned_file.range.clone();
+         let extensions = partitioned_file.extensions.clone();
+         let file_name = partitioned_file.object_meta.location.to_string();
+@@ -354,26 +367,29 @@ impl FileOpener for ParquetOpener {
+             // Adapt the predicate to the physical file schema.
+             // This evaluates missing columns and inserts any necessary casts.
+             if let Some(expr_adapter_factory) = expr_adapter_factory {
+-                predicate = predicate
+-                    .map(|p| {
+-                        let expr = expr_adapter_factory
+-                            .create(
+-                                Arc::clone(&logical_file_schema),
+-                                Arc::clone(&physical_file_schema),
+-                            )?
+-                            .rewrite(p)?;
++                if predicate.is_some() || row_group_only.is_some() {
++                    let adapter = expr_adapter_factory.create(
++                        Arc::clone(&logical_file_schema),
++                        Arc::clone(&physical_file_schema),
++                    )?;
++                    let simplifier = PhysicalExprSimplifier::new(&physical_file_schema);
++                    let adapt = |p| {
++                        let expr = adapter.rewrite(p)?;
+                         // After rewriting to the file schema, further simplifications may be possible.
+                         // For example, if `'a' = col_that_is_missing` becomes `'a' = NULL` that can then be simplified to `FALSE`
+                         // and we can avoid doing any more work on the file (bloom filters, loading the page index, etc.).
+-                        PhysicalExprSimplifier::new(&physical_file_schema).simplify(expr)
+-                    })
+-                    .transpose()?;
++                        simplifier.simplify(expr)
++                    };
++                    predicate = predicate.map(adapt).transpose()?;
++                    row_group_only = row_group_only.map(adapt).transpose()?;
++                }
+                 predicate_file_schema = Arc::clone(&physical_file_schema);
+             }
+
+             // Build predicates for this specific file
+             let (pruning_predicate, page_pruning_predicate) = build_pruning_predicates(
+                 predicate.as_ref(),
++                row_group_only,
+                 &predicate_file_schema,
+                 &predicate_creation_errors,
+             );
+@@ -707,22 +723,26 @@ fn build_page_pruning_predicate(
+
+ fn build_pruning_predicates(
+     predicate: Option<&Arc<dyn PhysicalExpr>>,
++    row_group_only: Option<Arc<dyn PhysicalExpr>>,
+     file_schema: &SchemaRef,
+     predicate_creation_errors: &Count,
+ ) -> (
+     Option<Arc<PruningPredicate>>,
+     Option<Arc<PagePruningAccessPlanFilter>>,
+ ) {
+-    let Some(predicate) = predicate.as_ref() else {
++    let Some(row_group_predicate) =
++        conjunction_opt(predicate.cloned().into_iter().chain(row_group_only))
++    else {
+         return (None, None);
+     };
+     let pruning_predicate = build_pruning_predicate(
+-        Arc::clone(predicate),
++        row_group_predicate,
+         file_schema,
+         predicate_creation_errors,
+     );
+-    let page_pruning_predicate = build_page_pruning_predicate(predicate, file_schema);
+-    (pruning_predicate, Some(page_pruning_predicate))
++    let page_pruning_predicate =
++        predicate.map(|p| build_page_pruning_predicate(p, file_schema));
++    (pruning_predicate, page_pruning_predicate)
+ }
+
+ /// Returns a `ArrowReaderMetadata` with the page index loaded, loading

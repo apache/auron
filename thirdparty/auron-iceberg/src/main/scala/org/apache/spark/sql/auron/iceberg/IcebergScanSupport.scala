@@ -57,7 +57,8 @@ final case class IcebergScanPlan(
     fileSchema: StructType,
     partitionSchema: StructType,
     pruningPredicates: Seq[pb.PhysicalExprNode],
-    fieldIdsByName: Map[String, Int])
+    fieldIdsByName: Map[String, Int],
+    rowGroupOnlyPredicates: Seq[pb.PhysicalExprNode] = Seq.empty)
 
 object IcebergScanSupport extends Logging {
   private val scanPlanTag: TreeNodeTag[Option[IcebergScanPlan]] = TreeNodeTag(
@@ -250,7 +251,7 @@ object IcebergScanSupport extends Logging {
       return None
     }
 
-    val pruningPredicates =
+    val (pruningPredicates, rowGroupOnlyPredicates) =
       collectPruningPredicates(scan.asInstanceOf[AnyRef], readSchema, format)
     val partitionType = AuronIcebergSourceUtil.expectedPartitionType(scan.asInstanceOf[AnyRef])
     val nativeTasks = fileTasks.map(task =>
@@ -263,7 +264,8 @@ object IcebergScanSupport extends Logging {
         fileSchema,
         partitionSchema,
         pruningPredicates,
-        fieldIdsByName),
+        fieldIdsByName,
+        rowGroupOnlyPredicates),
       fileTasks)
   }
 
@@ -334,7 +336,7 @@ object IcebergScanSupport extends Logging {
       return None
     }
 
-    val pruningPredicates =
+    val (pruningPredicates, rowGroupOnlyPredicates) =
       collectPruningPredicates(scan.asInstanceOf[AnyRef], readSchema, format)
     val filteredTasks = exec
       .getTagValue(changelogTaskFilterTag)
@@ -348,7 +350,8 @@ object IcebergScanSupport extends Logging {
         fileSchema,
         partitionSchema,
         pruningPredicates,
-        fieldIdsByName),
+        fieldIdsByName,
+        rowGroupOnlyPredicates),
       filteredTasks.map(_.changelogTask))
   }
 
@@ -800,27 +803,43 @@ object IcebergScanSupport extends Logging {
   private def collectPruningPredicates(
       scan: AnyRef,
       readSchema: StructType,
-      format: FileFormat): Seq[pb.PhysicalExprNode] = {
-    scanFilterExpressions(scan)
-      .flatMap(convertPruningConjuncts(_, readSchema, format))
-      .map(NativeConverters.convertScanPruningExpr)
+      format: FileFormat): (Seq[pb.PhysicalExprNode], Seq[pb.PhysicalExprNode]) = {
+    val predicates = Seq.newBuilder[pb.PhysicalExprNode]
+    val rowGroupOnly = Seq.newBuilder[pb.PhysicalExprNode]
+    scanFilterExpressions(scan).foreach { expr =>
+      val (supported, complete) = convertPruningConjuncts(expr, readSchema, format)
+      // Parquet may also use scan predicates as row filters. A partial conjunct
+      // can then hide an error in an earlier expression of the Spark filter.
+      val target = if (format == FileFormat.PARQUET && !complete) rowGroupOnly else predicates
+      target ++= supported.iterator.map(NativeConverters.convertScanPruningExpr)
+    }
+    // An explicit IS NOT NULL may already cover the check extracted from NOT IN.
+    val regular = predicates.result()
+    (regular, rowGroupOnly.result().distinct.diff(regular))
   }
 
   private[iceberg] def convertPruningConjuncts(
       expr: IcebergExpression,
       readSchema: StructType,
-      format: FileFormat): Iterator[SparkExpression] = expr match {
+      format: FileFormat): (Seq[SparkExpression], Boolean) = {
     // Iceberg can introduce ANDs after Spark splits filters, e.g. NOT NULL AND NOT IN.
     // Keep OR and NOT intact: their children need not hold for every matching row.
-    case and: IcebergAnd =>
-      convertPruningConjuncts(and.left(), readSchema, format) ++
-        convertPruningConjuncts(and.right(), readSchema, format)
-    case _ =>
-      val converted = convertIcebergFilterExpression(expr, readSchema, format)
-      if (converted.isEmpty) {
-        logDebug(s"Skip unsupported Iceberg pruning expression: $expr")
-      }
-      converted.iterator
+    val supported = Seq.newBuilder[SparkExpression]
+    var complete = true
+    def visit(current: IcebergExpression): Unit = current match {
+      case and: IcebergAnd =>
+        visit(and.left())
+        visit(and.right())
+      case _ =>
+        convertIcebergFilterExpression(current, readSchema, format) match {
+          case Some(predicate) => supported += predicate
+          case None =>
+            complete = false
+            logDebug(s"Skip unsupported Iceberg pruning expression: $current")
+        }
+    }
+    visit(expr)
+    (supported.result(), complete)
   }
 
   private def scanFilterExpressions(scan: AnyRef): Seq[IcebergExpression] = {

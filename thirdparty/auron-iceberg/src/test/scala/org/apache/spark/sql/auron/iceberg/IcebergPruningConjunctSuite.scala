@@ -36,7 +36,7 @@ class IcebergPruningConjunctSuite extends SparkFunSuite {
   private val unsupported = Expressions.equal("v", "x")
 
   private def pruning(expr: Expression, format: FileFormat = FileFormat.PARQUET) =
-    IcebergScanSupport.convertPruningConjuncts(expr, schema, format).toList
+    IcebergScanSupport.convertPruningConjuncts(expr, schema, format)._1
 
   test("keep supported conjuncts on either side of nested ANDs") {
     val mixed =
@@ -44,11 +44,15 @@ class IcebergPruningConjunctSuite extends SparkFunSuite {
     val icebergSchema = new Schema(
       Types.NestedField.optional(1, "id", Types.IntegerType.get()),
       Types.NestedField.optional(2, "v", Types.StringType.get()))
-    Seq(mixed, Binder.bind(icebergSchema.asStruct(), mixed, true), Expressions.and(lower, upper))
-      .foreach { expr =>
-        val predicates = pruning(expr)
-        assert(predicates.map(_.getClass) == Seq(classOf[GreaterThan], classOf[LessThan]))
-      }
+    Seq(
+      mixed -> false,
+      Binder.bind(icebergSchema.asStruct(), mixed, true) -> false,
+      Expressions.and(lower, upper) -> true).foreach { case (expr, expectedComplete) =>
+      val (predicates, complete) =
+        IcebergScanSupport.convertPruningConjuncts(expr, schema, FileFormat.PARQUET)
+      assert(complete == expectedComplete)
+      assert(predicates.map(_.getClass) == Seq(classOf[GreaterThan], classOf[LessThan]))
+    }
     assert(pruning(Expressions.and(unsupported, Expressions.notNull("missing"))).isEmpty)
   }
 
