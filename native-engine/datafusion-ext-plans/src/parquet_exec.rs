@@ -498,11 +498,10 @@ impl AsyncFileReader for ParquetFileReaderRef {
             .map_err(|e| ParquetError::External(Box::new(e)))?;
 
             let merged_bytes = &*merged_bytes.lock();
-            let mut sorted_range_bytes = Vec::with_capacity(num_ranges);
+            let mut range_bytes = vec![Bytes::new(); num_ranges];
             let mut m = 0;
-            for range in sorted_ranges {
+            for (idx, range) in sorted_range_indices.into_iter().zip(sorted_ranges) {
                 if range.is_empty() {
-                    sorted_range_bytes.push(Bytes::new());
                     continue;
                 }
                 while merged_ranges[m].end <= range.start {
@@ -511,16 +510,11 @@ impl AsyncFileReader for ParquetFileReaderRef {
                 let len = range.end - range.start;
                 if len < merged_ranges[m].end - merged_ranges[m].start {
                     let offset = range.start - merged_ranges[m].start;
-                    sorted_range_bytes
-                        .push(merged_bytes[m].slice(offset as usize..(offset + len) as usize));
+                    range_bytes[idx] =
+                        merged_bytes[m].slice(offset as usize..(offset + len) as usize);
                 } else {
-                    sorted_range_bytes.push(merged_bytes[m].clone());
+                    range_bytes[idx] = merged_bytes[m].clone();
                 }
-            }
-
-            let mut range_bytes = Vec::with_capacity(num_ranges);
-            for i in 0..num_ranges {
-                range_bytes.push(sorted_range_bytes[sorted_range_indices[i]].clone());
             }
             Ok(range_bytes)
         }
