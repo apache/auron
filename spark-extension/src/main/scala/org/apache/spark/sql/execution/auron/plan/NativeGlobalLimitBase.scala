@@ -37,9 +37,11 @@ import org.apache.auron.metric.SparkMetricNode
 import org.apache.auron.protobuf.LimitExecNode
 import org.apache.auron.protobuf.PhysicalPlanNode
 
-abstract class NativeGlobalLimitBase(limit: Int, offset: Int, override val child: SparkPlan)
+abstract class NativeGlobalLimitBase(rawLimit: Int, offset: Int, override val child: SparkPlan)
     extends UnaryExecNode
     with NativeSupports {
+
+  private val limit = if (rawLimit == -1) Int.MaxValue else rawLimit
 
   override lazy val metrics: Map[String, SQLMetric] = SortedMap[String, SQLMetric]() ++ Map(
     NativeHelper
@@ -51,9 +53,8 @@ abstract class NativeGlobalLimitBase(limit: Int, offset: Int, override val child
   override def outputOrdering: Seq[SortOrder] = child.outputOrdering
   override def requiredChildDistribution: List[Distribution] = AllTuples :: Nil
 
-  /** Mirrors SizeInBytesOnlyStatsPlanVisitor.visitGlobalLimit: bound the output by the limit. */
   override def runtimeSize: Option[BigInt] =
-    NativeSupports.limitRuntimeSize(limit, output, child)
+    NativeSupports.limitRuntimeSize(rawLimit, offset, output, child)
 
   override def doExecuteNative(): NativeRDD = {
     val inputRDD = NativeHelper.executeNative(child)

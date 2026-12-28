@@ -395,17 +395,13 @@ class ShimsImpl extends Shims with Logging {
     exec.copy(exec.output, exec.scan, runtimeFilters, exec.ordering, exec.table)
 
   @sparkver("3.4 / 3.5 / 4.0 / 4.1 / 4.2")
-  private def effectiveLimit(rawLimit: Int): Int =
-    if (rawLimit == -1) Int.MaxValue else rawLimit
-
-  @sparkver("3.4 / 3.5 / 4.0 / 4.1 / 4.2")
   override def getLimitAndOffset(plan: GlobalLimitExec): (Int, Int) = {
-    (effectiveLimit(plan.limit), plan.offset)
+    (plan.limit, plan.offset)
   }
 
   @sparkver("3.4 / 3.5 / 4.0 / 4.1 / 4.2")
   override def getLimitAndOffset(plan: TakeOrderedAndProjectExec): (Int, Int) = {
-    (effectiveLimit(plan.limit), plan.offset)
+    (plan.limit, plan.offset)
   }
 
   override def createNativeGlobalLimitExec(
@@ -419,7 +415,7 @@ class ShimsImpl extends Shims with Logging {
 
   @sparkver("3.4 / 3.5 / 4.0 / 4.1 / 4.2")
   override def getLimitAndOffset(plan: CollectLimitExec): (Int, Int) = {
-    (effectiveLimit(plan.limit), plan.offset)
+    (plan.limit, plan.offset)
   }
 
   override def createNativeCollectLimitExec(

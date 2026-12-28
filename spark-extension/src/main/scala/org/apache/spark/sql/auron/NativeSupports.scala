@@ -89,11 +89,15 @@ object NativeSupports {
     case stage: QueryStageExec =>
       stage.computeStats().map(_.sizeInBytes).orElse(runtimeSizeOf(stage.plan))
     case native: NativeSupports => native.runtimeSize
-    // visitGlobalLimit bounds the output by the limit.
-    case limit: GlobalLimitExec => limitedRuntimeSize(limit.limit, limit.output, limit.child)
-    case limit: CollectLimitExec => limitedRuntimeSize(limit.limit, limit.output, limit.child)
-    case limit: TakeOrderedAndProjectExec =>
-      limitedRuntimeSize(limit.limit, limit.output, limit.child)
+    case plan: GlobalLimitExec =>
+      val (limit, offset) = Shims.get.getLimitAndOffset(plan)
+      limitRuntimeSize(limit, offset, plan.output, plan.child)
+    case plan: CollectLimitExec =>
+      val (limit, offset) = Shims.get.getLimitAndOffset(plan)
+      limitRuntimeSize(limit, offset, plan.output, plan.child)
+    case plan: TakeOrderedAndProjectExec =>
+      val (limit, offset) = Shims.get.getLimitAndOffset(plan)
+      limitRuntimeSize(limit, offset, plan.output, plan.child)
     // visitExpand: one output row per input row per projection.
     case expand: ExpandExec =>
       visitUnaryNode(expand, runtimeSizeOf(expand.child)).map(_ * expand.projections.length)
@@ -175,22 +179,36 @@ object NativeSupports {
    * Conjunctions multiply and disjunctions combine like PostgreSQL's clauselist_selectivity. A
    * condition PostgreSQL would not estimate keeps the whole input.
    */
-  def filterSelectivity(condition: Expression): Double = condition match {
-    case And(lhs, rhs) => filterSelectivity(lhs) * filterSelectivity(rhs)
-    case Or(lhs, rhs) =>
-      val left = filterSelectivity(lhs)
-      val right = filterSelectivity(rhs)
-      1 - (1 - left) * (1 - right)
-    case Not(child) => 1 - filterSelectivity(child)
-    case _: EqualTo | _: EqualNullSafe => PgDefaultEqSel
-    case _: LessThan | _: LessThanOrEqual | _: GreaterThan | _: GreaterThanOrEqual =>
-      PgDefaultInequalitySel
-    case In(_, list) => orOfEqualities(list.length)
-    case InSet(_, set) => orOfEqualities(set.size)
-    case IsNull(_) => PgNullFreq
-    case IsNotNull(_) => 1 - PgNullFreq
-    case _ => 1.0
-  }
+  def filterSelectivity(condition: Expression): Double =
+    filterSelectivity(condition, negated = false)
+
+  private def filterSelectivity(condition: Expression, negated: Boolean): Double =
+    condition match {
+      case Not(child) => filterSelectivity(child, !negated)
+      case And(lhs, rhs) =>
+        val left = filterSelectivity(lhs, negated)
+        val right = filterSelectivity(rhs, negated)
+        if (negated) orSelectivity(left, right) else left * right
+      case Or(lhs, rhs) =>
+        val left = filterSelectivity(lhs, negated)
+        val right = filterSelectivity(rhs, negated)
+        if (negated) left * right else orSelectivity(left, right)
+      case predicate =>
+        val selectivity = predicate match {
+          case _: EqualTo | _: EqualNullSafe => Some(PgDefaultEqSel)
+          case _: LessThan | _: LessThanOrEqual | _: GreaterThan | _: GreaterThanOrEqual =>
+            Some(PgDefaultInequalitySel)
+          case In(_, list) => Some(orOfEqualities(list.length))
+          case InSet(_, set) => Some(orOfEqualities(set.size))
+          case IsNull(_) => Some(PgNullFreq)
+          case IsNotNull(_) => Some(1 - PgNullFreq)
+          case _ => None
+        }
+        selectivity.map(value => if (negated) 1 - value else value).getOrElse(1.0)
+    }
+
+  private def orSelectivity(left: Double, right: Double): Double =
+    1 - (1 - left) * (1 - right)
 
   /** Selectivity of `count` equality tests OR-ed together, each keeping [[PgDefaultEqSel]]. */
   private def orOfEqualities(count: Int): Double = {
@@ -202,10 +220,19 @@ object NativeSupports {
     if (scaled < 1) BigInt(1) else scaled.toBigInt
   }
 
-  /** Bound a limit's output by the limit, mirroring visitGlobalLimit. */
-  def limitRuntimeSize(limit: Int, output: Seq[Attribute], child: SparkPlan): Option[BigInt] = {
-    val limitSize = EstimationUtils.getOutputSize(output, outputRowCount = limit)
-    runtimeSizeOf(child).map(childSize => childSize.min(limitSize))
+  def limitRuntimeSize(
+      limit: Int,
+      offset: Int,
+      output: Seq[Attribute],
+      child: SparkPlan): Option[BigInt] = {
+    val childSize = runtimeSizeOf(child)
+    if (limit >= 0) {
+      val limitSize =
+        EstimationUtils.getOutputSize(output, outputRowCount = (limit - offset).max(0))
+      childSize.map(_.min(limitSize))
+    } else {
+      visitUnaryNode(output, child.output, childSize)
+    }
   }
 
   /** Size of one output row, i.e. [[EstimationUtils.getOutputSize]] for a single row. */
@@ -231,18 +258,6 @@ object NativeSupports {
       val sizeInBytes = (size * outputRowSize) / childRowSize
       // sizeInBytes can't be zero, or sizeInBytes of a binary node will also be zero.
       if (sizeInBytes == 0) BigInt(1) else sizeInBytes
-    }
-  }
-
-  private def limitedRuntimeSize(
-      limit: Int,
-      output: Seq[Attribute],
-      child: SparkPlan): Option[BigInt] = {
-    if (limit >= 0) {
-      limitRuntimeSize(limit, output, child)
-    } else {
-      // Unbounded limit: keep the child's rows, scaled by the output row width.
-      visitUnaryNode(output, child.output, runtimeSizeOf(child))
     }
   }
 }

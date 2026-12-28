@@ -49,12 +49,14 @@ import org.apache.auron.protobuf.PhysicalSortExprNode
 import org.apache.auron.protobuf.SortExecNode
 
 abstract class NativeTakeOrderedBase(
-    limit: Int,
+    rawLimit: Int,
     offset: Int,
     sortOrder: Seq[SortOrder],
     override val child: SparkPlan)
     extends UnaryExecNode
     with NativeSupports {
+
+  private val limit = if (rawLimit == -1) Int.MaxValue else rawLimit
 
   override lazy val metrics: Map[String, SQLMetric] = SortedMap[String, SQLMetric]() ++ Map(
     NativeHelper
@@ -65,9 +67,8 @@ abstract class NativeTakeOrderedBase(
   override def outputPartitioning: Partitioning = SinglePartition
   override def outputOrdering: Seq[SortOrder] = sortOrder
 
-  /** Mirrors SizeInBytesOnlyStatsPlanVisitor.visitGlobalLimit: bound the output by the limit. */
   override def runtimeSize: Option[BigInt] =
-    NativeSupports.limitRuntimeSize(limit, output, child)
+    NativeSupports.limitRuntimeSize(rawLimit, offset, output, child)
 
   private def nativeSortExprs = sortOrder.map { sortOrder =>
     PhysicalExprNode
