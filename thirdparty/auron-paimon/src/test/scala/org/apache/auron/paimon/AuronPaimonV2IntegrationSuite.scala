@@ -441,12 +441,18 @@ class AuronPaimonV2IntegrationSuite
     }
   }
 
-  for (aqe <- Seq(false, true)) {
-    test(s"paimon v2 native scan applies dynamic partition pruning with AQE=$aqe") {
+  for (aqe <- Seq(false, true); cow <- Seq(false, true)) {
+    test(s"paimon v2 native scan applies dynamic partition pruning with AQE=$aqe, COW=$cow") {
       withTable("paimon.db.dpp_fact", "paimon.db.dpp_dim") {
-        sql("""
+        val cowOptions =
+          if (cow) {
+            ", 'primary-key' = 'id,p', 'bucket' = '2', 'full-compaction.delta-commits' = '1'"
+          } else {
+            ""
+          }
+        sql(s"""
               |create table paimon.db.dpp_fact (id int, v string, p int)
-              |using paimon partitioned by (p) tblproperties ('file.format' = 'parquet')
+              |using paimon partitioned by (p) tblproperties ('file.format' = 'parquet'$cowOptions)
               |""".stripMargin)
         sql("insert into paimon.db.dpp_fact values (1, 'a', 1), (2, 'b', 2), (3, 'c', 3)")
         sql("create table paimon.db.dpp_dim (k int, p int) using paimon")
@@ -462,12 +468,6 @@ class AuronPaimonV2IntegrationSuite
                |from paimon.db.dpp_fact f join paimon.db.dpp_dim d on f.p = d.p
                |where d.k = $key
                |""".stripMargin)
-
-          def nodes(plan: SparkPlan): Seq[SparkPlan] = plan match {
-            case a: AdaptiveSparkPlanExec => nodes(a.executedPlan)
-            case q: QueryStageExec => nodes(q.plan)
-            case n => n +: n.children.flatMap(nodes)
-          }
 
           for ((key, expected, fileCount) <-
               Seq((1, Seq(Row(2, "b", 2)), 1L), (2, Seq.empty[Row], 0L))) {
@@ -492,6 +492,59 @@ class AuronPaimonV2IntegrationSuite
         }
       }
     }
+  }
+
+  for (aqe <- Seq(false, true)) {
+    test(s"paimon v2 bucketed COW joins keep Spark partition alignment with AQE=$aqe") {
+      withTable("paimon.db.dpp_bucketed", "paimon.db.dpp_bucketed_dim") {
+        sql("""
+              |create table paimon.db.dpp_bucketed (id int, v string, p int)
+              |using paimon partitioned by (p)
+              |tblproperties ('file.format' = 'parquet', 'bucket' = '2', 'bucket-key' = 'id',
+              |  'primary-key' = 'id,p', 'full-compaction.delta-commits' = '1')
+              |""".stripMargin)
+        sql("insert into paimon.db.dpp_bucketed values (1, 'longest', 1), (2, 'x', 2)")
+        sql("create table paimon.db.dpp_bucketed_dim (k int, p int) using paimon")
+        sql("insert into paimon.db.dpp_bucketed_dim values (1, 2), (2, 9), (3, 1)")
+
+        withSQLConf(
+          "spark.sql.adaptive.enabled" -> aqe.toString,
+          "spark.sql.sources.v2.bucketing.enabled" -> "true",
+          "spark.sql.sources.v2.bucketing.pushPartValues.enabled" -> "true",
+          "spark.sql.files.minPartitionNum" -> "2",
+          "spark.sql.shuffle.partitions" -> "2",
+          "spark.sql.autoBroadcastJoinThreshold" -> "-1",
+          "spark.sql.optimizer.dynamicPartitionPruning.enabled" -> "true") {
+          for ((left, right) <- Seq("f" -> "c", "c" -> "f"); key <- Seq(1, 2)) {
+            val df = sql(s"""
+                 |select /*+ BROADCAST(d), MERGE(c) */ f.id, c.id
+                 |from paimon.db.dpp_bucketed $left join paimon.db.dpp_bucketed $right
+                 |on f.id = c.id join paimon.db.dpp_bucketed_dim d on f.p = d.p
+                 |where d.k = $key
+                 |""".stripMargin)
+            checkAnswer(df, if (key == 1) Seq(Row(2, 2)) else Seq.empty[Row])
+            val plan = df.queryExecution.executedPlan
+            val bucketedScans = nodes(plan).collect {
+              case scan: BatchScanExec
+                  if scan.output.exists(_.name == "id") &&
+                    scan.outputPartitioning.getClass.getSimpleName == "KeyGroupedPartitioning" =>
+                scan
+            }
+            assert(bucketedScans.size == 2, s"expected both bucketed scans on Spark:\n$plan")
+            val prunedScans = bucketedScans.filter(_.runtimeFilters.nonEmpty)
+            assert(prunedScans.size == 1, s"expected DPP on exactly one bucketed scan:\n$plan")
+            val expectedFiles = if (key == 1) 1L else 0L
+            assert(prunedScans.head.metrics("resultedTableFiles").value == expectedFiles)
+          }
+        }
+      }
+    }
+  }
+
+  private def nodes(plan: SparkPlan): Seq[SparkPlan] = plan match {
+    case a: AdaptiveSparkPlanExec => nodes(a.executedPlan)
+    case q: QueryStageExec => nodes(q.plan)
+    case n => n +: n.children.flatMap(nodes)
   }
 
   private def assertNativePaimonScanApplied(df: DataFrame): Unit = {

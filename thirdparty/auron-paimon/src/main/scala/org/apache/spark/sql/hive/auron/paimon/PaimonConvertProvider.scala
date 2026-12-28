@@ -49,7 +49,8 @@ class PaimonConvertProvider extends AuronConvertProvider with Logging {
             && e.relation.tableMeta.storage.serde.get.contains("Paimon") =>
         true
       case e: BatchScanExec =>
-        PaimonScanSupport.isPaimonScan(e) && PaimonScanSupport.plan(e).nonEmpty
+        PaimonScanSupport.isPaimonScan(e) &&
+        !hasKeyGroupedPartitioning(e) && PaimonScanSupport.plan(e).nonEmpty
       case _ => false
     }
   }
@@ -81,8 +82,15 @@ class PaimonConvertProvider extends AuronConvertProvider with Logging {
     AuronConverters.addRenameColumnsExec(NativePaimonTableScanExec(exec))
   }
 
+  // Native file bin packing cannot preserve the grouped partitions Spark uses for
+  // storage-partitioned joins. KeyGroupedPartitioning is absent on older Spark versions.
+  private def hasKeyGroupedPartitioning(exec: BatchScanExec): Boolean =
+    exec.outputPartitioning.getClass.getName ==
+      "org.apache.spark.sql.catalyst.plans.physical.KeyGroupedPartitioning"
+
   private def convertPaimonV2BatchScanExec(exec: BatchScanExec): SparkPlan = {
-    PaimonScanSupport.plan(exec) match {
+    val scanPlan = if (hasKeyGroupedPartitioning(exec)) None else PaimonScanSupport.plan(exec)
+    scanPlan match {
       case Some(plan) =>
         AuronLogUtils.logDebugPlanConversion(
           exec,
