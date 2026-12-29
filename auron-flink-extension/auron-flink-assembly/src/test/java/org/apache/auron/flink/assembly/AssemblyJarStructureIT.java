@@ -29,6 +29,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Enumeration;
 import java.util.List;
 import java.util.jar.JarEntry;
@@ -60,6 +61,9 @@ import org.junit.jupiter.api.Test;
 class AssemblyJarStructureIT {
 
     private static final String OVERRIDE_REGISTRY_ENTRY = "META-INF/auron/shadowed-flink-execnodes.txt";
+
+    private static final String TABLE_FACTORY_SERVICE_ENTRY =
+            "META-INF/services/org.apache.flink.table.factories.Factory";
 
     private static final String STREAM_EXEC_PREFIX = "org/apache/flink/table/planner/plan/nodes/exec/stream/StreamExec";
 
@@ -129,6 +133,28 @@ class AssemblyJarStructureIT {
         }
     }
 
+    /**
+     * Contract: the table factory service file lists both Auron's connector and the planner factories
+     * Flink discovers through it. Each bundled jar ships its own copy of this file, so keeping only one
+     * copy leaves the others' factories undiscoverable even though their classes are in the jar.
+     */
+    @Test
+    void tableFactoryRegistrationsAreMerged() throws IOException {
+        try (JarFile jar = openAssemblyJar()) {
+            assertEquals(1, countEntries(jar, TABLE_FACTORY_SERVICE_ENTRY));
+            List<String> registered = readNonCommentLines(jar, jar.getJarEntry(TABLE_FACTORY_SERVICE_ENTRY));
+            for (String factory : Arrays.asList(
+                    "org.apache.auron.flink.connector.kafka.AuronKafkaDynamicTableFactory",
+                    "org.apache.flink.table.planner.delegation.DefaultExecutorFactory",
+                    "org.apache.flink.table.planner.delegation.DefaultParserFactory",
+                    "org.apache.flink.table.planner.delegation.DefaultPlannerFactory")) {
+                assertTrue(
+                        registered.contains(factory),
+                        TABLE_FACTORY_SERVICE_ENTRY + " does not register " + factory + ", found " + registered);
+            }
+        }
+    }
+
     private static List<String> readOverrideRegistry(JarFile jar) throws IOException {
         JarEntry entry = jar.getJarEntry(OVERRIDE_REGISTRY_ENTRY);
         assertNotNull(
@@ -136,18 +162,23 @@ class AssemblyJarStructureIT {
                 "Assembly jar is missing the override registry "
                         + OVERRIDE_REGISTRY_ENTRY
                         + " — the auron-flink-planner resource did not survive the shade.");
-        String text = new String(readEntry(jar, entry), StandardCharsets.UTF_8);
-        List<String> overrides = new ArrayList<>();
-        for (String line : text.split("\n")) {
-            String trimmed = line.trim();
-            if (!trimmed.isEmpty() && !trimmed.startsWith("#")) {
-                overrides.add(trimmed);
-            }
-        }
+        List<String> overrides = readNonCommentLines(jar, entry);
         assertTrue(
                 !overrides.isEmpty(),
                 "Override registry " + OVERRIDE_REGISTRY_ENTRY + " lists no override class names.");
         return overrides;
+    }
+
+    private static List<String> readNonCommentLines(JarFile jar, JarEntry entry) throws IOException {
+        String text = new String(readEntry(jar, entry), StandardCharsets.UTF_8);
+        List<String> lines = new ArrayList<>();
+        for (String line : text.split("\n")) {
+            String trimmed = line.trim();
+            if (!trimmed.isEmpty() && !trimmed.startsWith("#")) {
+                lines.add(trimmed);
+            }
+        }
+        return lines;
     }
 
     private static int countEntries(JarFile jar, String entryPath) {
