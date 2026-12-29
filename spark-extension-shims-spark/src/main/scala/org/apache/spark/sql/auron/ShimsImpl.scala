@@ -642,6 +642,14 @@ class ShimsImpl extends Shims with Logging {
     SparkEnv.get.shuffleManager
 
   @sparkver("4.3")
+  override def addTaskPreCompletionListener(
+      context: TaskContext,
+      listener: () => Unit): Boolean = {
+    context.addTaskPreCompletionListener(_ => listener())
+    true
+  }
+
+  @sparkver("4.3")
   override def shuffleManagerFor(dependency: ShuffleDependency[_, _, _]): ShuffleManager =
     SparkEnv.get.shuffleManagerFor(dependency)
 

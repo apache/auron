@@ -287,6 +287,10 @@ abstract class Shims {
       partitionLengthMap: Array[Long],
       mapId: Long): MapStatus
 
+  @nowarn("cat=unused") // Spark versions before 4.3 have no pre-completion listener.
+  def addTaskPreCompletionListener(context: TaskContext, listener: () => Unit): Boolean =
+    false
+
   def shuffleManagerFor(dependency: ShuffleDependency[_, _, _]): ShuffleManager
 
   def shuffleBlockResolver(dependency: ShuffleDependency[_, _, _]): Option[ShuffleBlockResolver]
