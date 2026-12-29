@@ -67,6 +67,14 @@ public abstract class AuronConfiguration {
                             + "if not configured, the default value of 1 is used.")
             .withDefaultValue(1);
 
+    public static final ConfigOption<Integer> SPILL_NUM_BUCKETS = new ConfigOption<>(Integer.class)
+            .withKey("auron.spill.numBuckets")
+            .withCategory("Runtime Configuration")
+            .withDescription("Number of spill buckets used by native hash aggregation and hybrid hash joins. "
+                    + "Set before starting the application. Must be between 1 and 65536.")
+            .withDefaultValue(4096)
+            .checkValue(value -> value >= 1 && value <= 65536, "must be between 1 and 65536");
+
     public static final ConfigOption<Integer> NUM_MAX_SPILLING_CONSUMERS = new ConfigOption<>(Integer.class)
             .withKey("auron.memory.spill.maxSpillingConsumers")
             .withDescription("Maximum number of consumers that can be scheduled to spill "
