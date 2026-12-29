@@ -19,8 +19,9 @@ use std::{
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
-        mpsc::Receiver,
+        mpsc::{Receiver, RecvTimeoutError},
     },
+    time::Duration,
 };
 
 use arrow::{
@@ -260,11 +261,7 @@ impl NativeExecutionRuntime {
 
     pub fn next_batch(&self) -> bool {
         let next_batch = || -> Result<bool> {
-            match self
-                .batch_receiver
-                .recv()
-                .or_else(|err| df_execution_err!("receive batch error: {err}"))??
-            {
+            match receive_batch(&self.batch_receiver, is_task_running)? {
                 Some(batch) => {
                     let struct_array = StructArray::from(batch);
                     let ffi_array = export_ffi_array(&struct_array);
@@ -321,6 +318,29 @@ impl NativeExecutionRuntime {
     }
 }
 
+fn receive_batch(
+    receiver: &Receiver<Result<Option<RecordBatch>>>,
+    mut task_running: impl FnMut() -> bool,
+) -> Result<Option<RecordBatch>> {
+    if task_running() {
+        loop {
+            match receiver.recv_timeout(Duration::from_millis(100)) {
+                Ok(result) => return result,
+                Err(RecvTimeoutError::Timeout) => {
+                    if !task_running() {
+                        log::warn!(
+                            "native batch receive timed out and task is no longer running; exiting nextBatch"
+                        );
+                        break;
+                    }
+                }
+                Err(err) => return df_execution_err!("receive batch error: {err}"),
+            }
+        }
+    }
+    df_execution_err!("task completed/cancelled while waiting for a native batch")
+}
+
 fn set_error(native_wrapper: &GlobalRef, message: &str, cause: Option<JObject>) -> Result<()> {
     let message = jni_new_string!(message.to_owned())?;
     let e = jni_new_object!(JavaRuntimeException(
@@ -330,4 +350,35 @@ fn set_error(native_wrapper: &GlobalRef, message: &str, cause: Option<JObject>) 
     jni_call!(AuronCallNativeWrapper(native_wrapper.as_obj())
         .setError(e.as_obj()) -> ())?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn receive_batch_rechecks_task_status_with_sender_still_connected() {
+        let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+        let mut checks = 0;
+        let result = receive_batch(&receiver, || {
+            checks += 1;
+            checks == 1
+        });
+        assert_eq!(checks, 2);
+        let err = result.expect_err("cancelled receive should fail");
+        assert!(err.to_string().contains("task completed/cancelled"));
+        assert!(sender.send(Ok(None)).is_ok());
+    }
+
+    #[test]
+    fn receive_batch_preserves_eof_and_disconnection() -> Result<()> {
+        let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+        assert!(sender.send(Ok(None)).is_ok());
+        assert!(receive_batch(&receiver, || true)?.is_none());
+        drop(sender);
+        let result = receive_batch(&receiver, || true);
+        let err = result.expect_err("disconnected receive should fail");
+        assert!(err.to_string().contains("receive batch error"));
+        Ok(())
+    }
 }

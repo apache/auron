@@ -23,11 +23,25 @@ use datafusion::common::Result;
 
 use crate::window::{WindowFunctionProcessor, window_context::WindowContext};
 
-pub struct PercentRankProcessor;
+pub struct PercentRankProcessor {
+    cur_partition: Box<[u8]>,
+    cur_order: Vec<u8>,
+    cur_rank: usize,
+    cur_equals: usize,
+    partition_size: usize,
+    has_prev_row: bool,
+}
 
 impl PercentRankProcessor {
     pub fn new() -> Self {
-        Self
+        Self {
+            cur_partition: Box::default(),
+            cur_order: Vec::new(),
+            cur_rank: 1,
+            cur_equals: 1,
+            partition_size: 0,
+            has_prev_row: false,
+        }
     }
 }
 
@@ -38,47 +52,56 @@ impl Default for PercentRankProcessor {
 }
 
 impl WindowFunctionProcessor for PercentRankProcessor {
+    fn begin_partition(&mut self, partition_size: usize) {
+        self.cur_partition = Box::default();
+        self.cur_order.clear();
+        self.cur_rank = 1;
+        self.cur_equals = 1;
+        self.partition_size = partition_size;
+        self.has_prev_row = false;
+    }
+
     fn process_batch(&mut self, context: &WindowContext, batch: &RecordBatch) -> Result<ArrayRef> {
         let partition_rows = context.get_partition_rows(batch)?;
         let order_rows = context.get_order_rows(batch)?;
         let mut builder = Float64Builder::with_capacity(batch.num_rows());
 
-        let mut row_idx = 0usize;
-        while row_idx < batch.num_rows() {
-            let partition_start = row_idx;
-            row_idx += 1;
-            while row_idx < batch.num_rows()
-                && (!context.has_partition()
-                    || partition_rows.row(row_idx).as_ref()
-                        == partition_rows.row(partition_start).as_ref())
-            {
-                row_idx += 1;
-            }
-
-            let partition_end = row_idx;
-            let partition_size = partition_end - partition_start;
-            let denominator = (partition_size.saturating_sub(1)) as f64;
-
-            let mut rank = 1usize;
-            let mut peer_group_size = 1usize;
-            for current_idx in partition_start..partition_end {
-                if current_idx > partition_start {
-                    let prev_idx = current_idx - 1;
-                    if order_rows.row(current_idx).as_ref() == order_rows.row(prev_idx).as_ref() {
-                        peer_group_size += 1;
-                    } else {
-                        rank += peer_group_size;
-                        peer_group_size = 1;
-                    }
-                }
-
-                let percent_rank = if partition_size <= 1 {
-                    0.0
+        let denominator = (self.partition_size.saturating_sub(1)) as f64;
+        for row_idx in 0..batch.num_rows() {
+            let same_partition = !context.has_partition() || {
+                let partition_row = partition_rows.row(row_idx);
+                if partition_row.as_ref() != self.cur_partition.as_ref() {
+                    self.cur_partition = partition_row.as_ref().into();
+                    false
                 } else {
-                    (rank - 1) as f64 / denominator
-                };
-                builder.append_value(percent_rank);
+                    true
+                }
+            };
+
+            let order_row = order_rows.row(row_idx);
+            if !same_partition {
+                self.cur_rank = 1;
+                self.cur_equals = 1;
+                self.cur_order = order_row.as_ref().into();
+            } else if self.has_prev_row {
+                if order_row.as_ref() == self.cur_order.as_slice() {
+                    self.cur_equals += 1;
+                } else {
+                    self.cur_rank += self.cur_equals;
+                    self.cur_equals = 1;
+                    self.cur_order = order_row.as_ref().into();
+                }
+            } else {
+                self.cur_order = order_row.as_ref().into();
             }
+            self.has_prev_row = true;
+
+            let percent_rank = if self.partition_size <= 1 {
+                0.0
+            } else {
+                (self.cur_rank - 1) as f64 / denominator
+            };
+            builder.append_value(percent_rank);
         }
 
         Ok(Arc::new(builder.finish()))
