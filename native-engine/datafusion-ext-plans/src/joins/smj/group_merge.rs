@@ -38,10 +38,8 @@
 //!   can never match, because the other input only grows upward from its head.
 //!   Those rows are all emitted at once, regardless of group boundaries, and
 //!   neither side's group needs to be complete.
-//! * Equal heads — both runs must be confirmed finished before pairing,
-//!   otherwise missing rows would be dropped. The merge keeps reading input
-//!   until then, which is exactly the mechanism that carries a group across
-//!   batch boundaries.
+//! * Equal heads — advance both sides until either run is complete. The
+//!   completed run can then be paired with successive batches of the other run.
 //!
 //! Both "run of equal keys" and "run below the other side's head" are located
 //! with exponential search ([`GroupedSide::count_while`]), so a one-to-one join
@@ -120,9 +118,12 @@ impl GroupedSide {
     /// Uses exponential search rather than binary search, so a length-one run —
     /// the common case — costs a single probe instead of a logarithmic scan
     /// over the whole buffer.
-    fn count_while(&self, mut pred: impl FnMut(Idx) -> bool) -> usize {
-        debug_assert!(!self.is_empty());
-        let num_rows = self.num_rows;
+    fn count_while(&self, pred: impl FnMut(Idx) -> bool) -> usize {
+        self.count_prefix_while(self.num_rows, pred)
+    }
+
+    fn count_prefix_while(&self, num_rows: usize, mut pred: impl FnMut(Idx) -> bool) -> usize {
+        debug_assert!(num_rows > 0 && num_rows <= self.num_rows);
         let mut lo = 0; // `pred` holds here
         let mut step = 1;
         while lo + step < num_rows && pred(self.idx_at(lo + step)) {
@@ -216,10 +217,18 @@ impl GroupedSide {
 pub enum GroupAction {
     /// Two runs of equal, non-null keys.
     Both,
+    Stream(Side),
+    EndStream(Side),
     /// Left rows that no right row can match; not necessarily a single group.
     LeftOnly,
     /// Right rows that no left row can match; not necessarily a single group.
     RightOnly,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Side {
+    Left,
+    Right,
 }
 
 #[derive(Default)]
@@ -228,11 +237,18 @@ pub struct GroupMerger {
     r: GroupedSide,
     lgroup: Vec<IdxRange>,
     rgroup: Vec<IdxRange>,
+    fixed: Option<Side>,
+    keep_left: bool,
+    keep_right: bool,
 }
 
 impl GroupMerger {
-    pub fn new() -> Self {
-        Self::default()
+    pub fn with_unmatched(keep_left: bool, keep_right: bool) -> Self {
+        Self {
+            keep_left,
+            keep_right,
+            ..Self::default()
+        }
     }
 
     /// Rows covered by the last [`GroupAction::LeftOnly`] or
@@ -249,14 +265,55 @@ impl GroupMerger {
         &self.rgroup
     }
 
-    /// Reads enough input to decide the next action, or reports both inputs
-    /// exhausted.
+    async fn next_stream(
+        &mut self,
+        fixed: Side,
+        lcur: &mut StreamCursor,
+        rcur: &mut StreamCursor,
+    ) -> Result<GroupAction> {
+        let (stream, group, cur, key) = match fixed {
+            Side::Left => (
+                &mut self.r,
+                &mut self.rgroup,
+                rcur,
+                lcur.key((self.lgroup[0].batch_idx, self.lgroup[0].start)),
+            ),
+            Side::Right => (
+                &mut self.l,
+                &mut self.lgroup,
+                lcur,
+                rcur.key((self.rgroup[0].batch_idx, self.rgroup[0].start)),
+            ),
+        };
+        if stream.is_empty() && !cur.finished() && cur.cur_key() == key {
+            stream.fill_one_batch(cur).await?;
+        }
+        if let Some(front) = stream.segs.front()
+            && cur.key(stream.head()) == key
+        {
+            let n = stream.count_prefix_while(front.len(), |idx| cur.key(idx) == key);
+            stream.take(n, group);
+            return Ok(GroupAction::Stream(fixed));
+        }
+        group.clear();
+        self.fixed = None;
+        Ok(GroupAction::EndStream(fixed))
+    }
+
     pub async fn next(
         &mut self,
         lcur: &mut StreamCursor,
         rcur: &mut StreamCursor,
     ) -> Result<Option<GroupAction>> {
+        if let Some(fixed) = self.fixed {
+            return self.next_stream(fixed, lcur, rcur).await.map(Some);
+        }
         loop {
+            if (self.l.is_empty() && lcur.finished() && !self.keep_right)
+                || (self.r.is_empty() && rcur.finished() && !self.keep_left)
+            {
+                return Ok(None);
+            }
             // Null keys match nothing, so their run needn't be complete or
             // compared to the other side.
             if !self.l.is_empty() && lcur.is_null_key(self.l.head()) {
@@ -308,21 +365,42 @@ impl GroupMerger {
                             return Ok(Some(GroupAction::RightOnly));
                         }
                         Ordering::Equal => {
-                            // A run that reached the end of the buffer may
-                            // still continue in a not-yet-read batch.
                             let ln = self.l.count_while(|idx| lcur.key(idx) == lkey);
-                            if ln == self.l.num_rows && !lcur.finished() {
-                                self.l.fill_one_batch(lcur).await?;
-                                continue;
-                            }
                             let rn = self.r.count_while(|idx| rcur.key(idx) == rkey);
-                            if rn == self.r.num_rows && !rcur.finished() {
-                                self.r.fill_one_batch(rcur).await?;
-                                continue;
+                            let lopen =
+                                ln == self.l.num_rows && !lcur.finished() && lcur.cur_key() == lkey;
+                            let ropen =
+                                rn == self.r.num_rows && !rcur.finished() && rcur.cur_key() == rkey;
+                            match (lopen, ropen) {
+                                (true, true) => {
+                                    if ln <= rn {
+                                        self.l.fill_one_batch(lcur).await?;
+                                    } else {
+                                        self.r.fill_one_batch(rcur).await?;
+                                    }
+                                }
+                                (false, false) => {
+                                    self.l.take(ln, &mut self.lgroup);
+                                    self.r.take(rn, &mut self.rgroup);
+                                    return Ok(Some(GroupAction::Both));
+                                }
+                                (false, true) => {
+                                    self.l.take(ln, &mut self.lgroup);
+                                    self.fixed = Some(Side::Left);
+                                    return self
+                                        .next_stream(Side::Left, lcur, rcur)
+                                        .await
+                                        .map(Some);
+                                }
+                                (true, false) => {
+                                    self.r.take(rn, &mut self.rgroup);
+                                    self.fixed = Some(Side::Right);
+                                    return self
+                                        .next_stream(Side::Right, lcur, rcur)
+                                        .await
+                                        .map(Some);
+                                }
                             }
-                            self.l.take(ln, &mut self.lgroup);
-                            self.r.take(rn, &mut self.rgroup);
-                            return Ok(Some(GroupAction::Both));
                         }
                     }
                 }
@@ -337,12 +415,16 @@ impl GroupMerger {
     /// by any other). This method invalidates [`Self::lgroup`] and
     /// [`Self::rgroup`].
     pub fn release_batches(&mut self, lcur: &mut StreamCursor, rcur: &mut StreamCursor) {
-        self.lgroup.clear();
-        self.rgroup.clear();
-        let shift = lcur.clean_batches_before(self.l.min_referenced_batch(lcur));
-        self.l.rebase(shift);
-        let shift = rcur.clean_batches_before(self.r.min_referenced_batch(rcur));
-        self.r.rebase(shift);
+        if self.fixed != Some(Side::Left) {
+            self.lgroup.clear();
+            let shift = lcur.clean_batches_before(self.l.min_referenced_batch(lcur));
+            self.l.rebase(shift);
+        }
+        if self.fixed != Some(Side::Right) {
+            self.rgroup.clear();
+            let shift = rcur.clean_batches_before(self.r.min_referenced_batch(rcur));
+            self.r.rebase(shift);
+        }
     }
 }
 
@@ -382,26 +464,24 @@ mod tests {
         .expect("valid test sort fields");
 
         let converter = Arc::new(converter);
-        let batches = batches
-            .into_iter()
-            .map(|values| {
-                let col = Arc::new(Int32Array::from(values)) as ArrayRef;
-                let key_rows = Arc::new(
-                    converter
-                        .convert_columns(std::slice::from_ref(&col))
-                        .expect("valid test key columns"),
-                );
-                let batch =
-                    RecordBatch::try_new(schema.clone(), vec![col]).expect("valid test batch");
-                Ok(OptimizedBatch::new(
-                    Arc::new(batch),
-                    Some(KeyRows {
-                        rows: key_rows,
-                        rows_converter: converter.clone(),
-                    }),
-                ))
-            })
-            .collect::<Vec<_>>();
+        let batch_schema = schema.clone();
+        let batches = batches.into_iter().map(move |values| {
+            let col = Arc::new(Int32Array::from(values)) as ArrayRef;
+            let key_rows = Arc::new(
+                converter
+                    .convert_columns(std::slice::from_ref(&col))
+                    .expect("valid test key columns"),
+            );
+            let batch =
+                RecordBatch::try_new(batch_schema.clone(), vec![col]).expect("valid test batch");
+            Ok(OptimizedBatch::new(
+                Arc::new(batch),
+                Some(KeyRows {
+                    rows: key_rows,
+                    rows_converter: converter.clone(),
+                }),
+            ))
+        });
 
         let stream = OptimizedBatchStreamAdapter::new(
             futures::stream::iter(batches),
@@ -451,17 +531,21 @@ mod tests {
                 .join(",")
         };
 
-        let mut merger = GroupMerger::new();
+        let mut merger = GroupMerger::with_unmatched(true, true);
         let mut out = vec![];
         while let Some(action) = merger.next(&mut lcur, &mut rcur).await? {
             out.push(match action {
                 GroupAction::LeftOnly => format!("L[{}]", describe(&lcur, merger.lgroup())),
                 GroupAction::RightOnly => format!("R[{}]", describe(&rcur, merger.rgroup())),
-                GroupAction::Both => format!(
+                GroupAction::Both | GroupAction::Stream(_) => format!(
                     "B[{}|{}]",
                     describe(&lcur, merger.lgroup()),
                     describe(&rcur, merger.rgroup()),
                 ),
+                GroupAction::EndStream(_) => {
+                    merger.release_batches(&mut lcur, &mut rcur);
+                    continue;
+                }
             });
             merger.release_batches(&mut lcur, &mut rcur);
         }
@@ -482,14 +566,15 @@ mod tests {
 
     #[tokio::test]
     async fn test_group_spanning_batches() {
-        // The group for key 2 is split across 3 left batches and 2 right batches.
+        // The group for key 2 is split across 3 left batches and 2 right
+        // batches.
         assert_eq!(
             actions(
                 vec![v(&[1, 2]), v(&[2, 2]), v(&[2, 5])],
                 vec![v(&[2]), v(&[2, 6])],
             )
             .await,
-            vec!["L[1]", "B[2,2,2,2|2,2]", "L[5]", "R[6]"]
+            vec!["L[1]", "B[2|2,2]", "B[2,2|2,2]", "B[2|2,2]", "L[5]", "R[6]"]
         );
     }
 
@@ -497,7 +582,7 @@ mod tests {
     async fn test_group_ends_exactly_at_batch_boundary() {
         assert_eq!(
             actions(vec![v(&[1, 1]), v(&[2, 2])], vec![v(&[1]), v(&[1, 2])]).await,
-            vec!["B[1,1|1,1]", "B[2,2|2]"]
+            vec!["B[1,1|1]", "B[1,1|1]", "B[2,2|2]"]
         );
     }
 
@@ -513,11 +598,11 @@ mod tests {
 
     #[tokio::test]
     async fn test_one_side_finished_with_equal_keys_remaining() {
-        // The left stream ends on key 3 while the right group for key 3 is still
-        // open across three batches.
+        // The left stream ends on key 3 while the right group for key 3 is
+        // still open across three batches.
         assert_eq!(
             actions(vec![v(&[1, 2, 3])], vec![v(&[3]), v(&[3]), v(&[3, 4])]).await,
-            vec!["L[1,2]", "B[3|3,3,3]", "R[4]"]
+            vec!["L[1,2]", "B[3|3]", "B[3|3]", "B[3|3]", "R[4]"]
         );
     }
 
@@ -574,8 +659,9 @@ mod tests {
             .expect("valid test cursor")
         }
 
-        // Nullness is true, true, false, true despite lexicographically sorted keys.
-        // Exponential search previously skipped the valid (3, 3) key.
+        // Nullness is true, true, false, true despite lexicographically sorted
+        // keys. Exponential search previously skipped the valid (3, 3)
+        // key.
         for swap in [false, true] {
             let many = vec![
                 (Some(1), None),
@@ -590,7 +676,7 @@ mod tests {
             };
             cur_forward!(lcur);
             cur_forward!(rcur);
-            let mut merger = GroupMerger::new();
+            let mut merger = GroupMerger::with_unmatched(true, true);
             let mut matched = 0;
             while let Some(action) = merger
                 .next(&mut lcur, &mut rcur)
@@ -604,6 +690,63 @@ mod tests {
                 merger.release_batches(&mut lcur, &mut rcur);
             }
             assert_eq!(matched, 1, "swap={swap}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_hot_key_streams_before_group_end() -> Result<()> {
+        for fixed in [Side::Left, Side::Right] {
+            for count in [8, 1024] {
+                let mut short = cursor(vec![v(&[1])]);
+                let mut long = cursor((0..count).map(|_| v(&[1, 1])).collect());
+                cur_forward!(short);
+                cur_forward!(long);
+                let (left, right) = match fixed {
+                    Side::Left => (&mut short, &mut long),
+                    Side::Right => (&mut long, &mut short),
+                };
+                let mut merger = GroupMerger::with_unmatched(false, false);
+                for i in 0..count {
+                    assert_eq!(
+                        merger.next(left, right).await?,
+                        Some(GroupAction::Stream(fixed))
+                    );
+                    let (stream, ranges) = match fixed {
+                        Side::Left => (&*right, merger.rgroup()),
+                        Side::Right => (&*left, merger.lgroup()),
+                    };
+                    assert_eq!(ranges_iter(ranges).count(), 2);
+                    assert!(stream.num_buffered_batches() <= 2);
+                    assert_eq!(stream.finished(), i + 1 == count);
+                    merger.release_batches(left, right);
+                }
+                assert_eq!(
+                    merger.next(left, right).await?,
+                    Some(GroupAction::EndStream(fixed))
+                );
+                merger.release_batches(left, right);
+                assert_eq!(merger.next(left, right).await?, None);
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_eof_does_not_read_unneeded_tail() -> Result<()> {
+        for empty in [Side::Left, Side::Right] {
+            let mut no_rows = cursor(vec![vec![]]);
+            let mut tail = cursor(vec![v(&[1]), v(&[2]), v(&[3])]);
+            cur_forward!(no_rows);
+            cur_forward!(tail);
+            let (left, right) = match empty {
+                Side::Left => (&mut no_rows, &mut tail),
+                Side::Right => (&mut tail, &mut no_rows),
+            };
+            let mut merger = GroupMerger::with_unmatched(false, false);
+            assert_eq!(merger.next(left, right).await?, None);
+            assert_eq!(tail.num_buffered_batches(), 1);
+            assert!(!tail.finished());
         }
         Ok(())
     }

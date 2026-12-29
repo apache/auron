@@ -134,6 +134,13 @@ Native Iceberg snapshot scans return `false` for `_deleted` when none of the
 selected tasks have delete files. If any task has delete files, Auron uses
 Iceberg's reader for the entire scan so deleted rows can be marked correctly.
 
+The Auron tab and driver logs explain when a selected data file has associated
+delete files that prevent a native Iceberg snapshot scan. Auron checks for
+delete files before checking for mixed data file formats. When mixed formats
+cause a snapshot or changelog scan to fall back, the reason lists those
+formats. A partition filter that selects only one format can still allow a
+native snapshot scan.
+
 ## Native conversion diagnostics in the Spark UI
 
 After configuring Auron as described above, enable the Spark UI and Auron tab
