@@ -27,10 +27,6 @@ import org.apache.spark.sql.execution.datasources.v2.BatchScanExec
 
 private[auron] object RuntimeFilteredPartitions extends Logging {
   def read(exec: BatchScanExec): Option[Seq[InputPartition]] = {
-    if (exec.runtimeFilters.isEmpty) {
-      return None
-    }
-
     exec.prepare()
     val partitions =
       try {
