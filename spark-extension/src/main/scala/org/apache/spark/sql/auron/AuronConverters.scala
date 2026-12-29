@@ -21,6 +21,7 @@ import java.util.ServiceLoader
 import scala.annotation.tailrec
 import scala.collection.mutable
 import scala.jdk.CollectionConverters._
+import scala.util.control.NonFatal
 
 import org.apache.commons.lang3.reflect.MethodUtils
 import org.apache.hadoop.hive.ql.io.orc.OrcOutputFormat
@@ -28,8 +29,9 @@ import org.apache.hadoop.hive.ql.io.parquet.MapredParquetOutputFormat
 import org.apache.spark.Partition
 import org.apache.spark.broadcast.Broadcast
 import org.apache.spark.internal.{config, Logging}
-import org.apache.spark.sql.auron.AuronConvertStrategy.{childOrderingRequiredTag, convertibleTag, convertStrategyTag, convertToNonNativeTag, isNeverConvert, joinSmallerSideTag, neverConvertReasonTag}
+import org.apache.spark.sql.auron.AuronConvertStrategy.{childOrderingRequiredTag, convertibleTag, convertStrategyTag, convertToNonNativeReasonTag, convertToNonNativeTag, isNeverConvert, neverConvertReasonTag, requiredReservedOrderTag}
 import org.apache.spark.sql.auron.NativeConverters.{existTimestampType, isTypeSupported, roundRobinTypeSupported, StubExpr}
+import org.apache.spark.sql.auron.join.JoinBuildSides
 import org.apache.spark.sql.auron.join.JoinBuildSides.{JoinBuildLeft, JoinBuildRight, JoinBuildSide}
 import org.apache.spark.sql.auron.util.AuronLogUtils.logDebugPlanConversion
 import org.apache.spark.sql.catalyst.expressions.AggregateWindowFunction
@@ -47,8 +49,8 @@ import org.apache.spark.sql.catalyst.expressions.aggregate.AggregateExpression
 import org.apache.spark.sql.catalyst.expressions.aggregate.AggregateFunction
 import org.apache.spark.sql.catalyst.expressions.aggregate.Final
 import org.apache.spark.sql.catalyst.expressions.aggregate.Partial
-import org.apache.spark.sql.catalyst.plans.InnerLike
-import org.apache.spark.sql.catalyst.plans.JoinType
+import org.apache.spark.sql.catalyst.plans.{Inner, JoinType}
+import org.apache.spark.sql.catalyst.plans.logical.Join
 import org.apache.spark.sql.catalyst.plans.physical.HashPartitioning
 import org.apache.spark.sql.catalyst.plans.physical.Partitioning
 import org.apache.spark.sql.catalyst.plans.physical.RangePartitioning
@@ -63,6 +65,7 @@ import org.apache.spark.sql.execution.auron.plan.NativeBroadcastExchangeBase
 import org.apache.spark.sql.execution.auron.plan.NativeOrcInsertIntoHiveTableBase
 import org.apache.spark.sql.execution.auron.plan.NativeOrcScanBase
 import org.apache.spark.sql.execution.auron.plan.NativeParquetScanBase
+import org.apache.spark.sql.execution.auron.plan.NativeShuffledHashJoinBase
 import org.apache.spark.sql.execution.auron.plan.NativeSortBase
 import org.apache.spark.sql.execution.auron.plan.NativeUnionBase
 import org.apache.spark.sql.execution.auron.plan.Util
@@ -93,6 +96,7 @@ import org.apache.auron.metric.SparkMetricNode
 import org.apache.auron.protobuf.EmptyPartitionsExecNode
 import org.apache.auron.protobuf.PhysicalPlanNode
 import org.apache.auron.spark.configuration.SparkAuronConfiguration
+import org.apache.auron.spark.ui.AuronFallbackReason
 
 object AuronConverters extends Logging {
   def enableScan: Boolean = SparkAuronConfiguration.ENABLE_SCAN.get()
@@ -197,9 +201,14 @@ object AuronConverters extends Logging {
       exec.getTagValue(convertibleTag).foreach(newExec.setTagValue(convertibleTag, _))
       exec.getTagValue(convertStrategyTag).foreach(newExec.setTagValue(convertStrategyTag, _))
       exec
+        .getTagValue(convertToNonNativeReasonTag)
+        .foreach(newExec.setTagValue(convertToNonNativeReasonTag, _))
+      exec
         .getTagValue(childOrderingRequiredTag)
         .foreach(newExec.setTagValue(childOrderingRequiredTag, _))
-      exec.getTagValue(joinSmallerSideTag).foreach(newExec.setTagValue(joinSmallerSideTag, _))
+      exec
+        .getTagValue(requiredReservedOrderTag)
+        .foreach(newExec.setTagValue(requiredReservedOrderTag, _))
 
       if (!isNeverConvert(newExec)) {
         val convertedExec = convertSparkPlan(newExec)
@@ -210,6 +219,39 @@ object AuronConverters extends Logging {
           // with it. AQE searches a query stage's subtree for a link and asserts it finds one.
           Shims.get.setLogicalLink(convertedExec, exec)
         }
+      }
+      if (exec.isInstanceOf[SortMergeJoinExec] &&
+        newExec.isInstanceOf[NativeShuffledHashJoinBase]) {
+        def resetOrdering(plan: SparkPlan, required: Boolean): Boolean = {
+          var changed = plan.getTagValue(childOrderingRequiredTag).contains(true) != required
+          plan.setTagValue(childOrderingRequiredTag, required)
+          plan match {
+            case _: BroadcastHashJoinExec | _: BroadcastNestedLoopJoinExec |
+                _: ShuffledHashJoinExec =>
+              changed ||= plan.getTagValue(requiredReservedOrderTag).contains(true) != required
+              plan.setTagValue(requiredReservedOrderTag, required)
+            case _ =>
+          }
+          val inherited = required && !plan.isInstanceOf[SortExec] &&
+            !plan.isInstanceOf[NativeSortBase]
+          plan.children.zip(plan.requiredChildOrdering).foreach { case (child, ordering) =>
+            val childChanged = resetOrdering(child, inherited || ordering.nonEmpty)
+            changed ||= childChanged
+          }
+          changed
+        }
+        val children = exec.children.zip(newExec.children).map { case (child, converted) =>
+          val input = child match {
+            case sort: SortExec => sort.child
+            case other => other
+          }
+          if (resetOrdering(input, required = false)) {
+            addRenameColumnsExec(convertToNative(convertSparkPlanRecursively(input)))
+          } else {
+            converted
+          }
+        }
+        newExec = newExec.withNewChildren(children)
       }
       danglingConverted = newDanglingConverted :+ newExec
     }
@@ -234,6 +276,9 @@ object AuronConverters extends Logging {
                 .getOrElse(err.toString)
                 .replaceFirst("^assertion failed: ?", "")
             exec.setTagValue(convertToNonNativeTag, true)
+            exec.setTagValue(
+              convertToNonNativeReasonTag,
+              AuronFallbackReason.conversionFailure(exec.getClass.getSimpleName, msg))
             exec.setTagValue(convertibleTag, false)
             exec.setTagValue(convertStrategyTag, NeverConvert)
             exec.setTagValue(neverConvertReasonTag, msg)
@@ -335,6 +380,9 @@ object AuronConverters extends Logging {
         } catch {
           case e @ (_: NotImplementedError | _: AssertionError | _: Exception) =>
             exec.setTagValue(convertToNonNativeTag, true)
+            exec.setTagValue(
+              convertToNonNativeReasonTag,
+              AuronFallbackReason.conversionFailure(exec.getClass.getSimpleName, e.getMessage))
             exec.setTagValue(convertibleTag, false)
             exec.setTagValue(convertStrategyTag, NeverConvert)
             exec.setTagValue(
@@ -573,13 +621,183 @@ object AuronConverters extends Logging {
       exec.output)
   }
 
+  /**
+   * Size statistics of one side of a join.
+   *
+   * `maxPartitionBytes` is the largest single *shuffle* partition, when known. That is a lower
+   * bound of the largest partition a task actually reads, because AQE may coalesce several
+   * shuffle partitions into one read partition. The gap is bounded by
+   * `spark.sql.adaptive.advisoryPartitionSizeInBytes`, which is negligible compared to the
+   * partition sizes this heuristic compares.
+   */
+  private case class SideStats(totalBytes: BigInt, maxPartitionBytes: Option[BigInt] = None)
+
+  private def validSize(size: BigInt): Boolean = size >= 0 && size < BigInt(Long.MaxValue)
+
+  /**
+   * Total size of `plan`: the runtime statistics of a materialized query stage when available,
+   * otherwise the native operators' own output-size estimates (see
+   * [[NativeSupports.runtimeSizeOf]]), which see through converted subplans. Carries no
+   * per-partition size: those only exist for a materialized shuffle stage.
+   */
+  private def runtimeSideStats(plan: SparkPlan): Option[SideStats] =
+    NativeSupports.runtimeSizeOf(plan).filter(validSize).map(size => SideStats(size))
+
+  /**
+   * Size statistics of one side of a join, walking through the wrappers Spark may have put around
+   * a query stage. The per-partition size is only known for a materialized shuffle stage, which
+   * is the only place where Spark records how many bytes each shuffle partition produced.
+   */
+  private def joinSideStats(plan: SparkPlan): Option[SideStats] = {
+    import org.apache.spark.sql.execution.adaptive.QueryStageExec
+    import org.apache.spark.sql.execution.auron.plan.NativeRenameColumnsBase
+
+    plan match {
+      // A materialized shuffle stage is the only place where Spark records the size of every
+      // shuffle partition, which is what the skew-aware build side needs. Any other stage, or a
+      // stage that is not materialized yet, only contributes its total size.
+      case stage: QueryStageExec =>
+        Shims.get
+          .getShuffleStagePartitionBytes(stage)
+          .filter(_.nonEmpty)
+          .map { bytes =>
+            SideStats(totalBytes = BigInt(bytes.sum), maxPartitionBytes = Some(BigInt(bytes.max)))
+          }
+          .filter(stats => validSize(stats.totalBytes))
+          .orElse(runtimeSideStats(stage))
+      case _: NativeSortBase | _: SortExec | _: NativeRenameColumnsBase | _: ConvertToNativeBase |
+          _: InputAdapter | _: ForceNativeExecutionWrapperBase =>
+        plan.children.headOption.flatMap(joinSideStats)
+      case reader if Seq("AQEShuffleRead", "CustomShuffleReader").contains(reader.nodeName) =>
+        reader.children.headOption.flatMap(joinSideStats)
+      // Anything else may still expose an output size through the native operators' estimates.
+      case _ => runtimeSideStats(plan)
+    }
+  }
+
+  private case class JoinSizes(left: SideStats, right: SideStats, source: String)
+
+  /**
+   * Sizes of both sides of a join: the runtime ones when both sides expose one (measured shuffle
+   * statistics or native operator estimates), otherwise the logical statistics carried by the
+   * plan.
+   */
+  private def joinSizes(exec: SparkPlan, left: SparkPlan, right: SparkPlan): Option[JoinSizes] = {
+    try {
+      val runtimeSizes = for {
+        leftStats <- joinSideStats(left)
+        rightStats <- joinSideStats(right)
+      } yield JoinSizes(leftStats, rightStats, "runtime")
+      runtimeSizes.orElse {
+        exec.logicalLink
+          .collect { case join: Join =>
+            JoinSizes(
+              SideStats(join.left.stats.sizeInBytes),
+              SideStats(join.right.stats.sizeInBytes),
+              "logical")
+          }
+          .filter { sizes =>
+            Seq(sizes.left.totalBytes, sizes.right.totalBytes)
+              .forall(size => validSize(size) && size != SQLConf.get.defaultSizeInBytes)
+          }
+      }
+    } catch {
+      case NonFatal(err) =>
+        logWarning("Unable to read join statistics, defaults to BuildRight", err)
+        None
+    }
+  }
+
+  /**
+   * Picks the build side of a native shuffled hash join.
+   *
+   * `candidate` is the build side Spark itself picked, or `None` when the caller forces the join
+   * to be a shuffled hash join and the side has to be derived from the sizes only. When both
+   * sides have been materialized as shuffle query stages, a side whose largest shuffle partition
+   * is more than twice as large as the other side's is not built, which bounds the hash table
+   * every task has to build.
+   *
+   * The adjustment is only applied to inner joins, where the two sides are interchangeable, and
+   * only when nothing downstream depends on this join's output ordering and the join is not
+   * already handled as a skewed join: for inner joins with the hybrid join enabled the native
+   * operator reports no output ordering, so swapping build and probe side is not observable.
+   */
+  private def decideShuffledHashJoinBuildSide(
+      exec: SparkPlan,
+      left: SparkPlan,
+      right: SparkPlan,
+      leftKeys: Seq[Expression],
+      rightKeys: Seq[Expression],
+      joinType: JoinType,
+      candidate: Option[JoinBuildSide],
+      requiredReservedOrder: Boolean,
+      isSkewJoin: Boolean): JoinBuildSide = {
+    val sizes = joinSizes(exec, left, right)
+    val bySize = candidate.getOrElse {
+      sizes match {
+        case Some(s) =>
+          if (s.left.totalBytes < s.right.totalBytes) JoinBuildLeft else JoinBuildRight
+        case None =>
+          logWarning("Join statistics are missing or invalid, defaults to BuildRight")
+          JoinBuildRight
+      }
+    }
+    val skewAware = joinType == Inner &&
+      !requiredReservedOrder &&
+      !isSkewJoin &&
+      SparkAuronConfiguration.HYBRID_JOIN_ENABLE.get() &&
+      SparkAuronConfiguration.HYBRID_JOIN_SKEW_AWARE_BUILD_SIDE.get()
+    // Prefer the side whose largest shuffle partition is smaller: the native hybrid join builds a
+    // whole bucket group per task and can never split one, so a single hot partition is what makes
+    // a build side run out of memory. Only switch when the candidate side's largest partition is
+    // more than twice the other side's, so a marginal difference keeps Spark's own choice.
+    val skewAdjusted = sizes.flatMap { s =>
+      (s.left.maxPartitionBytes, s.right.maxPartitionBytes) match {
+        case (Some(leftMax), Some(rightMax)) =>
+          val (buildMax, otherMax) =
+            if (bySize == JoinBuildLeft) (leftMax, rightMax) else (rightMax, leftMax)
+          if (buildMax > otherMax * 2) {
+            Some(if (bySize == JoinBuildLeft) JoinBuildRight else JoinBuildLeft)
+          } else {
+            None
+          }
+        case _ => None
+      }
+    }
+    val decided = if (skewAware) skewAdjusted.getOrElse(bySize) else bySize
+
+    val sizesDesc = sizes
+      .map { s =>
+        val partitions = (s.left.maxPartitionBytes, s.right.maxPartitionBytes) match {
+          case (Some(leftMax), Some(rightMax)) =>
+            s", largestPartition: left=$leftMax right=$rightMax"
+          case _ => ""
+        }
+        s"statistics=${s.source}, leftSize=${s.left.totalBytes}, " +
+          s"rightSize=${s.right.totalBytes}$partitions"
+      }
+      .getOrElse("statistics=none")
+    val detail =
+      s"leftKeys=${leftKeys.mkString("[", ", ", "]")}, " +
+        s"rightKeys=${rightKeys.mkString("[", ", ", "]")}, $sizesDesc, " +
+        s"candidate=$bySize, decided=$decided"
+    val message =
+      if (candidate.isEmpty) s"Forced shuffled hash join: $detail"
+      else s"Shuffled hash join build side: $detail"
+    if (candidate.isEmpty || decided != bySize) {
+      logInfo(message)
+    } else {
+      logDebug(message)
+    }
+    decided
+  }
+
   def convertSortMergeJoinExec(exec: SortMergeJoinExec): SparkPlan = {
     val requireOrdering = exec.getTagValue(childOrderingRequiredTag).contains(true)
 
     // force shuffled-hash join
     if (!requireOrdering
-      && sparkAuronConfig.getBoolean(SparkAuronConfiguration.FORCE_SHUFFLED_HASH_JOIN)
-      && exec.children.forall(_.isInstanceOf[NativeSortBase])) {
+      && sparkAuronConfig.getBoolean(SparkAuronConfiguration.FORCE_SHUFFLED_HASH_JOIN)) {
       val (leftKeys, rightKeys, joinType, condition, left, right, isSkewJoin) =
         (
           exec.leftKeys,
@@ -597,24 +815,37 @@ object AuronConverters extends Logging {
           "joinType" -> joinType,
           "condition" -> condition))
 
-      val buildSide = exec
-        .getTagValue(joinSmallerSideTag)
-        .map(_.asInstanceOf[JoinBuildSide])
-        .getOrElse {
-          logWarning("JoinSmallerSideTag is missing, defaults to BuildRight")
-          JoinBuildRight
-        }
+      val buildSide = decideShuffledHashJoinBuildSide(
+        exec,
+        left,
+        right,
+        leftKeys,
+        rightKeys,
+        joinType,
+        None,
+        // this branch only converts when !requireOrdering, so no downstream operator
+        // depends on this join's output order.
+        requiredReservedOrder = false,
+        isSkewJoin = isSkewJoin)
+      def withoutSort(plan: SparkPlan): SparkPlan = plan match {
+        case sort: NativeSortBase => sort.child
+        case sort: SortExec => sort.child
+        case other => other
+      }
 
-      validateNativeInnerJoinCondition(joinType, condition)
+      validateNativeJoinCondition(condition)
       return Shims.get.createNativeShuffledHashJoinExec(
-        addRenameColumnsExec(convertToNative(left.children(0))),
-        addRenameColumnsExec(convertToNative(right.children(0))),
+        addRenameColumnsExec(convertToNative(withoutSort(left))),
+        addRenameColumnsExec(convertToNative(withoutSort(right))),
         leftKeys,
         rightKeys,
         joinType,
         condition,
         buildSide,
-        isSkewJoin)
+        isSkewJoin,
+        // this branch only converts when !requireOrdering, so no downstream operator
+        // depends on this join's output order.
+        requiredReservedOrder = false)
     }
 
     val (leftKeys, rightKeys, joinType, condition, left, right, isSkewJoin) =
@@ -634,7 +865,7 @@ object AuronConverters extends Logging {
         "joinType" -> joinType,
         "condition" -> condition))
 
-    validateNativeInnerJoinCondition(joinType, condition)
+    validateNativeJoinCondition(condition)
     Shims.get.createNativeSortMergeJoinExec(
       addRenameColumnsExec(convertToNative(left)),
       addRenameColumnsExec(convertToNative(right)),
@@ -646,9 +877,20 @@ object AuronConverters extends Logging {
   }
 
   def convertShuffledHashJoinExec(exec: ShuffledHashJoinExec): SparkPlan = {
-    val buildSide = Shims.get.getJoinBuildSide(exec)
     val (leftKeys, rightKeys, joinType, condition, left, right) =
       (exec.leftKeys, exec.rightKeys, exec.joinType, exec.condition, exec.left, exec.right)
+    val requiredReservedOrder = exec.getTagValue(requiredReservedOrderTag).contains(true)
+    val isSkewJoin = Shims.get.getIsSkewJoinFromSHJ(exec)
+    val buildSide = decideShuffledHashJoinBuildSide(
+      exec,
+      left,
+      right,
+      leftKeys,
+      rightKeys,
+      joinType,
+      Some(Shims.get.getJoinBuildSide(exec)),
+      requiredReservedOrder,
+      isSkewJoin)
     logDebugPlanConversion(
       exec,
       Seq(
@@ -656,9 +898,10 @@ object AuronConverters extends Logging {
         "rightKeys" -> rightKeys,
         "joinType" -> joinType,
         "condition" -> condition,
-        "buildSide" -> buildSide))
+        "buildSide" -> buildSide,
+        "requiredReservedOrder" -> requiredReservedOrder))
     try {
-      validateNativeInnerJoinCondition(joinType, condition)
+      validateNativeJoinCondition(condition)
       Shims.get.createNativeShuffledHashJoinExec(
         addRenameColumnsExec(convertToNative(left)),
         addRenameColumnsExec(convertToNative(right)),
@@ -667,9 +910,11 @@ object AuronConverters extends Logging {
         joinType,
         condition,
         buildSide,
-        Shims.get.getIsSkewJoinFromSHJ(exec))
+        isSkewJoin,
+        requiredReservedOrder)
     } catch {
-      case _ if sparkAuronConfig.getBoolean(SparkAuronConfiguration.FORCE_SHUFFLED_HASH_JOIN) =>
+      case error
+          if sparkAuronConfig.getBoolean(SparkAuronConfiguration.FORCE_SHUFFLED_HASH_JOIN) =>
         logWarning(
           "in forceShuffledHashJoin mode, hash joins are likely too run OOM because of " +
             "small on-heap memory configuration. to avoid this, we will fall back this " +
@@ -702,23 +947,23 @@ object AuronConverters extends Logging {
         val smj =
           SortMergeJoinExec(leftKeys, rightKeys, joinType, condition, leftSorted, rightSorted)
         smj.setTagValue(convertToNonNativeTag, true)
+        smj.setTagValue(
+          convertToNonNativeReasonTag,
+          s"Auron used SortMergeJoin instead. ${AuronFallbackReason.conversionFailure(exec.getClass.getSimpleName, error.getMessage)}")
         smj
     }
   }
 
-  private def validateNativeInnerJoinCondition(
-      joinType: JoinType,
-      condition: Option[Expression]): Unit = {
+  private def validateNativeJoinCondition(condition: Option[Expression]): Unit = {
     condition.foreach { expr =>
       assert(
         SparkAuronConfiguration.ENABLE_NATIVE_JOIN_CONDITION.get(),
         "native join condition is disabled")
-      assert(joinType.isInstanceOf[InnerLike], "join condition is not supported")
-      validateNativeInnerJoinConditionExpr(expr)
+      validateNativeJoinConditionExpr(expr)
     }
   }
 
-  private def validateNativeInnerJoinConditionExpr(condition: Expression): Unit = {
+  private def validateNativeJoinConditionExpr(condition: Expression): Unit = {
     Shims.get.shimVersion match {
       case "spark-3.0" | "spark-3.1" =>
         NativeConverters.convertExprWithFallback(
@@ -741,6 +986,7 @@ object AuronConverters extends Logging {
           exec.left,
           exec.right,
           Shims.get.isNullAwareAntiJoin(exec))
+      val requiredReservedOrder = exec.getTagValue(requiredReservedOrderTag).contains(true)
       logDebugPlanConversion(
         exec,
         Seq(
@@ -748,8 +994,9 @@ object AuronConverters extends Logging {
           "rightKeys" -> rightKeys,
           "joinType" -> joinType,
           "condition" -> condition,
-          "buildSide" -> buildSide))
-      validateNativeInnerJoinCondition(joinType, condition)
+          "buildSide" -> buildSide,
+          "requiredReservedOrder" -> requiredReservedOrder))
+      validateNativeJoinCondition(condition)
 
       // verify build side is native
       buildSide match {
@@ -768,7 +1015,8 @@ object AuronConverters extends Logging {
         joinType,
         condition,
         buildSide,
-        naaj)
+        naaj,
+        requiredReservedOrder)
 
     } catch {
       case e @ (_: NotImplementedError | _: Exception) =>
@@ -786,11 +1034,20 @@ object AuronConverters extends Logging {
     try {
       val (joinType, condition, left, right) =
         (exec.joinType, exec.condition, exec.left, exec.right)
+      val requiredReservedOrder = exec.getTagValue(requiredReservedOrderTag).contains(true)
       logDebugPlanConversion(
         exec,
-        Seq("joinType" -> joinType, "condition" -> condition, "buildSide" -> buildSide))
+        Seq(
+          "joinType" -> joinType,
+          "condition" -> condition,
+          "buildSide" -> buildSide,
+          "requiredReservedOrder" -> requiredReservedOrder))
 
-      assert(condition.isEmpty, "join condition is not supported")
+      // Preserving broadcast-side rows requires global match tracking across probe partitions.
+      require(
+        JoinBuildSides.supportsBroadcastJoin(joinType, buildSide),
+        s"native broadcast join does not support $joinType with $buildSide")
+      validateNativeJoinCondition(condition)
 
       // verify build side is native
       buildSide match {
@@ -808,9 +1065,10 @@ object AuronConverters extends Logging {
         Nil,
         Nil,
         joinType,
-        None,
+        condition,
         buildSide,
-        isNullAwareAntiJoin = false)
+        isNullAwareAntiJoin = false,
+        requiredReservedOrder)
     } catch {
       case e @ (_: NotImplementedError | _: Exception) =>
         val underlyingBroadcast = buildSide match {
@@ -943,6 +1201,9 @@ object AuronConverters extends Logging {
               s"${e.getMessage}")
           val proj = ProjectExec(exec.resultExpressions, nativeAggr)
           proj.setTagValue(convertToNonNativeTag, true)
+          proj.setTagValue(
+            convertToNonNativeReasonTag,
+            AuronFallbackReason.conversionFailure(proj.getClass.getSimpleName, e.getMessage))
           return proj
       }
     }
@@ -1004,6 +1265,9 @@ object AuronConverters extends Logging {
               s"${e.getMessage}")
           val proj = ProjectExec(exec.resultExpressions, nativeAggr)
           proj.setTagValue(convertToNonNativeTag, true)
+          proj.setTagValue(
+            convertToNonNativeReasonTag,
+            AuronFallbackReason.conversionFailure(proj.getClass.getSimpleName, e.getMessage))
           return proj
       }
     }
@@ -1058,6 +1322,9 @@ object AuronConverters extends Logging {
               s"${e.getMessage}")
           val proj = ProjectExec(exec.resultExpressions, nativeAggr)
           proj.setTagValue(convertToNonNativeTag, true)
+          proj.setTagValue(
+            convertToNonNativeReasonTag,
+            AuronFallbackReason.conversionFailure(proj.getClass.getSimpleName, e.getMessage))
           return proj
       }
     }
@@ -1281,24 +1548,25 @@ object AuronConverters extends Logging {
     exec
   }
 
-  /**
-   * Bind filter expressions in AggregateExpression to the actual child output attributes. This is
-   * needed because Spark 3.0's AggregateExpression does not have withNewChildrenInternal, so
-   * filter expressions may retain stale exprIds after optimizer transformations. We match by
-   * (name, dataType) and replace with the child's AttributeReference.
-   */
+  /** Bind aggregate filter references to the current input by exprId. */
+  private def aggregateFilterAttributeResolver(
+      childOutput: Seq[Attribute]): AttributeReference => Attribute = {
+    lazy val attrsByExprId = childOutput.map(a => a.exprId -> a).toMap
+    ar =>
+      attrsByExprId.getOrElse(
+        ar.exprId,
+        throw new IllegalArgumentException(s"Aggregate filter attribute $ar not found in input"))
+  }
+
   private def bindAggregateFilters(
       aggregateExprs: Seq[AggregateExpression],
       childOutput: Seq[Attribute]): Seq[AggregateExpression] = {
-    val attrMap = childOutput.map(a => (a.name, a.dataType) -> a).toMap
+    val resolveAttribute = aggregateFilterAttributeResolver(childOutput)
     aggregateExprs.map { expr =>
       expr.filter match {
         case Some(filterExpr) =>
           val newFilter = filterExpr.transform { case ar: AttributeReference =>
-            attrMap.get((ar.name, ar.dataType)) match {
-              case Some(newAttr) => newAttr
-              case None => ar
-            }
+            resolveAttribute(ar)
           }
           if (newFilter.eq(filterExpr)) {
             expr
@@ -1329,7 +1597,7 @@ object AuronConverters extends Logging {
       return None
     }
 
-    val projections = mutable.LinkedHashMap[Expression, AttributeReference]()
+    val projections = mutable.LinkedHashMap[Expression, Attribute]()
     val transformedGroupingExprs = groupingExprs.map {
       case e @ Alias(_: Literal, _) => e
       case e =>
@@ -1348,35 +1616,20 @@ object AuronConverters extends Logging {
         .asInstanceOf[AggregateFunction])
     }
 
-    // Ensure that AttributeReferences used in FILTER predicates are also included in the
-    // projection. Without this, the projection child would not output the filter column, causing
-    // bindAggregateFilters to fail (the column would be absent from child.output) and the native
-    // side to raise a SchemaError when resolving the filter expression against input_schema.
-    //
-    // We resolve each filter AttributeReference against childOutput by (name, dataType) to obtain
-    // the canonical Attribute (with the correct exprId), then add it to projections unchanged so
-    // that the downstream ProjectExec can actually evaluate it from exec.child.
-    val childAttrMap = childOutput.map(a => (a.name, a.dataType) -> a).toMap
-    aggregateExprs.foreach { expr =>
-      Shims.get.getAggregateExpressionFilter(expr).foreach {
-        _.foreach {
-          case ar: AttributeReference =>
-            val resolved = childAttrMap.getOrElse((ar.name, ar.dataType), ar)
-            projections.getOrElseUpdate(
-              resolved,
-              AttributeReference(
-                resolved.name,
-                resolved.dataType,
-                resolved.nullable,
-                resolved.metadata)(resolved.exprId, resolved.qualifier))
-          case _ =>
+    val resolveAttribute = aggregateFilterAttributeResolver(childOutput)
+    val projectedAggExprs = transformedAggExprs.map { expr =>
+      expr.filter.fold(expr) { predicate =>
+        val filter = predicate.transform { case ar: AttributeReference =>
+          val attr = resolveAttribute(ar)
+          projections.getOrElseUpdate(attr, attr)
         }
+        expr.copy(filter = Some(filter))
       }
     }
 
     Some(
       (
-        transformedAggExprs.toList,
+        projectedAggExprs.toList,
         transformedGroupingExprs.toList,
         projections.map(kv => Alias(kv._1, kv._2.name)(kv._2.exprId)).toList))
   }

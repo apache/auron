@@ -16,6 +16,7 @@
  */
 package org.apache.auron.spark.configuration;
 
+import java.util.Arrays;
 import java.util.List;
 import java.util.Optional;
 import java.util.function.Supplier;
@@ -113,7 +114,7 @@ public class SparkAuronConfiguration extends AuronConfiguration {
             .withDescription(
                     "Enable automatic trimming of whitespace from string inputs before casting to numeric or boolean types. "
                             + "This helps prevent casting errors due to leading/trailing whitespace.")
-            .withDefaultValue(true);
+            .withDefaultValue(false);
 
     public static final ConfigOption<Boolean> IGNORE_CORRUPTED_FILES = new ConfigOption<>(Boolean.class)
             .withKey("auron.files.ignoreCorruptFiles")
@@ -186,6 +187,13 @@ public class SparkAuronConfiguration extends AuronConfiguration {
                     + "to avoid repeated metadata reads and improve query performance for frequently accessed files.")
             .withDefaultValue(5);
 
+    public static final ConfigOption<Integer> NUM_PARALLEL_SCAN_FILES = new ConfigOption<>(Integer.class)
+            .withKey("auron.numParallelScanFiles")
+            .withCategory("Data Sources")
+            .withDescription("Number of files to scan in parallel within a single task. Increasing this value can "
+                    + "improve throughput for tables with many small files by overlapping I/O across files.")
+            .withDefaultValue(1);
+
     public static final ConfigOption<String> SPARK_IO_COMPRESSION_CODEC = new ConfigOption<>(String.class)
             .withKey("io.compression.codec")
             .withCategory("Runtime Configuration")
@@ -249,29 +257,52 @@ public class SparkAuronConfiguration extends AuronConfiguration {
             .withDefaultValue(0L)
             .checkValue(v -> v != null && v >= 0L, "must be >= 0");
 
-    public static final ConfigOption<Boolean> SMJ_FALLBACK_ENABLE = new ConfigOption<>(Boolean.class)
-            .withKey("auron.smjfallback.enable")
+    public static final ConfigOption<Boolean> HYBRID_JOIN_ENABLE = new ConfigOption<>(Boolean.class)
+            .withKey("auron.hybrid.join.enable")
             .withCategory("Operator Supports")
             .withDescription(
-                    "Enable fallback from hash join to sort-merge join when the hash table becomes too large to fit in memory. "
-                            + "This prevents out-of-memory errors by switching to a more memory-efficient join strategy when necessary.")
-            .withDefaultValue(false);
+                    "Enable falling back from a single in-memory hash join to hybrid (bucketed hash) join when the hash "
+                            + "table becomes too large to fit in memory. Both build and probe side rows are partitioned by "
+                            + "hash(key) % auron.spill.numBuckets and processed group by group, bounding memory usage "
+                            + "while still reusing the vectorized hash join implementation for each group. This prevents "
+                            + "out-of-memory errors without paying the cost of a full sort-merge join.")
+            .withDefaultValue(true);
 
-    public static final ConfigOption<Integer> SMJ_FALLBACK_ROWS_THRESHOLD = new ConfigOption<>(Integer.class)
-            .withKey("auron.smjfallback.rows.threshold")
+    public static final ConfigOption<Integer> HYBRID_JOIN_ROWS_THRESHOLD = new ConfigOption<>(Integer.class)
+            .withKey("auron.hybrid.join.rows.threshold")
             .withCategory("Operator Supports")
             .withDescription(
-                    "Row count threshold that triggers fallback from hash join to sort-merge join. When the number of rows "
-                            + "in the hash table exceeds this threshold, the system will switch to sort-merge join to avoid memory issues.")
-            .withDefaultValue(10000000);
+                    "Row count threshold that triggers falling back from a single in-memory hash join to hybrid "
+                            + "(bucketed hash) join. When the number of rows in the hash table exceeds this threshold, the "
+                            + "system switches to hybrid join to avoid memory issues.")
+            .withDefaultValue(100000000);
 
-    public static final ConfigOption<Integer> SMJ_FALLBACK_MEM_SIZE_THRESHOLD = new ConfigOption<>(Integer.class)
-            .withKey("auron.smjfallback.mem.threshold")
+    public static final ConfigOption<Integer> HYBRID_JOIN_MEM_SIZE_THRESHOLD = new ConfigOption<>(Integer.class)
+            .withKey("auron.hybrid.join.mem.threshold")
             .withCategory("Operator Supports")
-            .withDescription("Memory size threshold in bytes that triggers fallback from hash join to sort-merge join. "
-                    + "When the hash table memory usage exceeds this threshold (128MB by default), the system switches "
-                    + "to sort-merge join to prevent memory overflow.")
+            .withDescription("Memory size threshold in bytes that triggers falling back from a single in-memory hash "
+                    + "join to hybrid (bucketed hash) join. When the hash table memory usage exceeds this threshold "
+                    + "(128MB by default), the system switches to hybrid join to prevent memory overflow.")
             .withDefaultValue(134217728);
+
+    public static final ConfigOption<Integer> HYBRID_JOIN_GROUP_MEM_SIZE_THRESHOLD = new ConfigOption<>(Integer.class)
+            .withKey("auron.hybrid.join.group.mem.threshold")
+            .withCategory("Operator Supports")
+            .withDescription("Target memory size (bytes) of each bucket group when a hash join build "
+                    + "side is too large and falls back to hybrid (bucketed hash) join: both build and "
+                    + "probe side rows are partitioned by hash(key) % auron.spill.numBuckets and processed "
+                    + "group by group to bound memory usage. Default 16MB.")
+            .withDefaultValue(16 * 1024 * 1024);
+
+    public static final ConfigOption<Boolean> HYBRID_JOIN_SKEW_AWARE_BUILD_SIDE = new ConfigOption<>(Boolean.class)
+            .withKey("auron.hybrid.join.skewAwareBuildSide")
+            .withCategory("Operator Supports")
+            .withDescription(
+                    "Pick the build side of an inner shuffled hash join by the largest single shuffle partition "
+                            + "instead of the total size of the two sides. Spark only compares total sizes, so it can "
+                            + "build a side whose data is tiny in total but concentrated in one hot partition, which a "
+                            + "bucketed (hybrid) hash join can not split and therefore can not group.")
+            .withDefaultValue(true);
 
     public static final ConfigOption<Double> ON_HEAP_SPILL_MEM_FRACTION = new ConfigOption<>(Double.class)
             .withKey("auron.onHeapSpill.memoryFraction")
@@ -297,6 +328,16 @@ public class SparkAuronConfiguration extends AuronConfiguration {
                             + "compared to regular operations since multiple batches are kept in memory simultaneously during k-way merging. "
                             + "Default is 1MB (1,048,576 bytes).")
             .withDefaultValue(1048576);
+
+    public static final ConfigOption<Integer> ORC_BATCH_SIZE = new ConfigOption<>(Integer.class)
+            .withKey("auron.orc.batchSize")
+            .withCategory("Data Sources")
+            .withDescription("Number of rows per native ORC reader batch. Must be positive. "
+                    + "Defaults to spark.auron.batchSize. Reduce this for large String/Binary values "
+                    + "to avoid offset overflow during decoding. Downstream operators may coalesce batches. "
+                    + "Set this in SparkConf before starting the application.")
+            .withDynamicDefaultValue(config -> config.getInteger(AuronConfiguration.BATCH_SIZE))
+            .checkValue(v -> v > 0, "must be > 0");
 
     public static final ConfigOption<Boolean> ORC_FORCE_POSITIONAL_EVOLUTION = new ConfigOption<>(Boolean.class)
             .withKey("auron.orc.force.positional.evolution")
@@ -395,7 +436,7 @@ public class SparkAuronConfiguration extends AuronConfiguration {
             .withKey("auron.enable.native.join.condition")
             .withCategory("Operator Supports")
             .withDescription(
-                    "Enable native SMJ/SHJ/BHJ residual join condition evaluation. Disable this to fall back to Spark "
+                    "Enable native SMJ/SHJ/BHJ/BNLJ residual join condition evaluation. Disable this to fall back to Spark "
                             + "for joins with residual conditions when native evaluation is not desirable.")
             .withDefaultValue(true);
 
@@ -547,6 +588,13 @@ public class SparkAuronConfiguration extends AuronConfiguration {
             .withDescription("Enable decimal arithmetic operations conversion to native Auron implementations.")
             .withDefaultValue(false);
 
+    public static final ConfigOption<Boolean> ENABLE_NATIVE_DATETIME_FUNCTIONS = new SQLConfOption<>(Boolean.class)
+            .withKey("auron.enableNativeDateTimeFunctions")
+            .withCategory("Expression/Function Supports")
+            .withDescription("Enable datetime function conversion to native Auron implementations. "
+                    + "Defaults to falling back to Spark.")
+            .withDefaultValue(false);
+
     public static final ConfigOption<Boolean> DATETIME_EXTRACT_ENABLED = new SQLConfOption<>(Boolean.class)
             .withKey("auron.datetime.extract.enabled")
             .withCategory("Expression/Function Supports")
@@ -558,6 +606,16 @@ public class SparkAuronConfiguration extends AuronConfiguration {
             .withCategory("Expression/Function Supports")
             .withDescription("Enable falling-back UDF/expression with single child.")
             .withDefaultValue(true);
+
+    public static final ConfigOption<String> UDF_FALLBACK_EVALUATION_MODE = new SQLConfOption<>(String.class)
+            .withKey("auron.udf.fallback.evalMode")
+            .withCategory("Expression/Function Supports")
+            .withDescription(
+                    "Use interpreted for row-by-row expression evaluation or grouped_fused for direct Arrow codegen. "
+                            + "Adjacent eligible fallback outputs share one JVM callback and row loop in grouped_fused.")
+            .withDefaultValue("interpreted")
+            .checkValue(
+                    Arrays.asList("interpreted", "grouped_fused")::contains, "Expected interpreted or grouped_fused");
 
     @Override
     public <T> Optional<T> getOptional(ConfigOption<T> option) {

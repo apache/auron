@@ -21,14 +21,20 @@ import org.apache.spark.sql.auron.NativeRDD
 import org.apache.spark.sql.auron.NativeSupports
 import org.apache.spark.sql.auron.join.JoinBuildSides.{JoinBuildLeft, JoinBuildRight}
 import org.apache.spark.sql.catalyst.plans.logical.{Join, LogicalPlan}
+import org.apache.spark.sql.execution.auron.plan.NativeAggBase
 import org.apache.spark.sql.execution.auron.plan.NativeBroadcastJoinBase
 import org.apache.spark.sql.execution.auron.plan.NativeFilterBase
+import org.apache.spark.sql.execution.auron.plan.NativeOrcScanBase
+import org.apache.spark.sql.execution.auron.plan.NativeParquetScanBase
+import org.apache.spark.sql.execution.auron.plan.NativeProjectBase
 import org.apache.spark.sql.execution.auron.plan.NativeShuffledHashJoinBase
 import org.apache.spark.sql.execution.auron.plan.NativeShuffleExchangeBase
 import org.apache.spark.sql.execution.auron.plan.NativeShuffleExchangeExec
 import org.apache.spark.sql.execution.auron.plan.NativeSortMergeJoinBase
 import org.apache.spark.sql.execution.joins.auron.plan.NativeBroadcastJoinExec
+import org.apache.spark.sql.types.{IntegerType, NullType, StructType}
 
+import org.apache.auron.jni.JniBridge
 import org.apache.auron.spark.configuration.SparkAuronConfiguration
 import org.apache.auron.util.AuronTestUtils
 
@@ -53,6 +59,81 @@ class AuronQuerySuite extends AuronQueryTest with BaseAuronSQLSuite with AuronSQ
     // Primary key wins when both are set to conflicting values.
     withSQLConf("spark.auron.enabled" -> "true", "spark.auron.enable" -> "false") {
       assert(SparkAuronConfiguration.AURON_ENABLED.get())
+    }
+  }
+
+  test("ORC reader batch size configuration") {
+    assert(JniBridge.intConf("ORC_BATCH_SIZE") == 10000)
+    Seq(128, 256).foreach { globalBatchSize =>
+      withSparkConf("spark.auron.batchSize" -> globalBatchSize.toString) {
+        assert(JniBridge.intConf("ORC_BATCH_SIZE") == globalBatchSize)
+        withSparkConf("spark.auron.orc.batchSize" -> "2") {
+          assert(JniBridge.intConf("ORC_BATCH_SIZE") == 2)
+          assert(JniBridge.intConf("BATCH_SIZE") == globalBatchSize)
+        }
+        assert(JniBridge.intConf("ORC_BATCH_SIZE") == globalBatchSize)
+      }
+    }
+    Seq("0", "-1", "invalid", "2147483648").foreach { value =>
+      withSparkConf("spark.auron.orc.batchSize" -> value) {
+        intercept[IllegalArgumentException] {
+          JniBridge.intConf("ORC_BATCH_SIZE")
+        }
+      }
+    }
+  }
+
+  Seq("orc", "parquet").foreach { format =>
+    test(s"ORC reader batch size only changes ORC batches: $format") {
+      withTempPath { path =>
+        // Keep each decoded row above the coalescer's memory threshold so that
+        // the project's input batch count exposes the reader's batch boundaries.
+        val valueSize = 3 * 1024 * 1024
+        withSQLConf("spark.auron.enabled" -> "false") {
+          spark
+            .range(7)
+            .selectExpr(
+              "id",
+              s"CASE WHEN id = 0 THEN NULL WHEN id = 1 THEN '' ELSE repeat('x', $valueSize) END AS s",
+              s"CAST(CASE WHEN id = 2 THEN NULL WHEN id = 3 THEN '' ELSE repeat('y', $valueSize) END AS BINARY) AS b")
+            .coalesce(1)
+            .write
+            .format(format)
+            .save(path.getCanonicalPath)
+        }
+        val expected = (0L until 7L).map { id =>
+          Row(
+            id,
+            if (id == 0) null else if (id == 1) 0 else valueSize,
+            if (id == 2) null else if (id == 3) 0 else valueSize)
+        }
+        val batchCounts = Seq(1, 2, 3, 16).map { batchSize =>
+          var batchCount = 0L
+          withSparkConf("spark.auron.orc.batchSize" -> batchSize.toString) {
+            val df = spark.read
+              .format(format)
+              .load(path.getCanonicalPath)
+              .selectExpr("id", "length(s)", "octet_length(b)")
+            assert(df.collect().toSeq.sortBy(_.getLong(0)) == expected)
+            assertPlanIsNative(df)
+            val plan = df.queryExecution.executedPlan
+            assert(collectFirst(plan) {
+              case _: NativeOrcScanBase if format == "orc" => true
+              case _: NativeParquetScanBase if format == "parquet" => true
+            }.contains(true))
+            val project = collectFirst(plan) { case p: NativeProjectBase => p }.get
+            batchCount = project.metrics("input_batch_count").value
+            if (format == "orc") {
+              assert(batchCount == (7 + batchSize - 1) / batchSize)
+            }
+          }
+          batchCount
+        }
+        if (format == "parquet") {
+          // Parquet chooses an adaptive batch size independently of the ORC setting.
+          assert(batchCounts.head > 0 && batchCounts.distinct.size == 1)
+        }
+      }
     }
   }
 
@@ -87,7 +168,9 @@ class AuronQuerySuite extends AuronQueryTest with BaseAuronSQLSuite with AuronSQ
   }
 
   test("test select multiple spark ext functions with the same signature") {
-    withSQLConf("spark.auron.udf.singleChildFallback.enabled" -> "true") {
+    withSQLConf(
+      "spark.auron.udf.singleChildFallback.enabled" -> "true",
+      "spark.auron.enableNativeDateTimeFunctions" -> "true") {
       withTable("t1") {
         sql("create table t1 using parquet as select '2024-12-18' as event_time")
         checkSparkAnswerAndOperator("select year(event_time), month(event_time) from t1")
@@ -128,6 +211,29 @@ class AuronQuerySuite extends AuronQueryTest with BaseAuronSQLSuite with AuronSQ
       assert(!nativeShuffleRDD.nativePlanWrapper.p.getClass.getDeclaredFields.exists { field =>
         classOf[NativeShuffleExchangeBase].isAssignableFrom(field.getType)
       })
+    }
+  }
+
+  test("hash repartition uses Spark partition id expression") {
+    withSQLConf("spark.sql.adaptive.enabled" -> "false") {
+      withTable("t_hash_partition") {
+        sql("""
+            |create table t_hash_partition using parquet as
+            |select cast(id - 100 as int) as k, cast(id as string) as s
+            |from range(200)
+            |union all select cast(null as int), cast(null as string)
+            |""".stripMargin)
+        Seq(1, 7, 16).foreach { partitions =>
+          val df = checkSparkAnswerAndOperator(() =>
+            spark
+              .table("t_hash_partition")
+              .repartition(partitions, $"k", $"s")
+              .selectExpr("k", "s", "spark_partition_id() as partition_id"))
+          assert(collectFirst(df.queryExecution.executedPlan) {
+            case e: NativeShuffleExchangeExec => e
+          }.isDefined)
+        }
+      }
     }
   }
 
@@ -269,12 +375,20 @@ class AuronQuerySuite extends AuronQueryTest with BaseAuronSQLSuite with AuronSQ
           SparkAuronConfiguration.ORC_FORCE_POSITIONAL_EVOLUTION.key -> forcePositionalEvolution.toString) {
           withTempPath { f =>
             val path = f.getCanonicalPath
-            Seq[(Integer, Integer, Integer)]((1, 2, 1), (3, 4, 2), (5, 6, 3), (null, null, 4))
+            Seq[(Integer, Integer, Integer)](
+              (1, 2, 1),
+              (3, 4, 2),
+              (5, 6, 3),
+              (null, null, 4),
+              (7, 8, null))
               .toDF("c1", "c2", "p")
               .write
               .partitionBy("p")
               .orc(path)
             checkSparkAnswerAndOperator(() => spark.read.orc(path))
+            checkSparkAnswerAndOperator(() => spark.read.orc(path).select("p", "c2", "c1"))
+            checkSparkAnswerAndOperator(() => spark.read.orc(path).select("p"))
+            checkSparkAnswerAndOperator(() => spark.read.orc(path).selectExpr("count(*)"))
 
             withTable("t") {
               sql(s"""
@@ -285,6 +399,7 @@ class AuronQuerySuite extends AuronQueryTest with BaseAuronSQLSuite with AuronSQ
                      |""".stripMargin)
               sql("MSCK REPAIR TABLE t")
               checkSparkAnswerAndOperator(() => spark.table("t"))
+              checkSparkAnswerAndOperator(() => spark.table("t").select("p", "c2", "c3"))
             }
           }
         }
@@ -399,7 +514,9 @@ class AuronQuerySuite extends AuronQueryTest with BaseAuronSQLSuite with AuronSQ
   }
 
   test("test filter with hour function") {
-    withEnvConf("spark.auron.datetime.extract.enabled" -> "true") {
+    withEnvConf(
+      "spark.auron.datetime.extract.enabled" -> "true",
+      "spark.auron.enableNativeDateTimeFunctions" -> "true") {
       withTable("t_hour") {
         sql("""
               |create table t_hour using parquet as
@@ -421,7 +538,9 @@ class AuronQuerySuite extends AuronQueryTest with BaseAuronSQLSuite with AuronSQ
   }
 
   test("test filter with minute function") {
-    withEnvConf("spark.auron.datetime.extract.enabled" -> "true") {
+    withEnvConf(
+      "spark.auron.datetime.extract.enabled" -> "true",
+      "spark.auron.enableNativeDateTimeFunctions" -> "true") {
       withTable("t_minute") {
         sql("""
               |create table t_minute using parquet as
@@ -442,7 +561,9 @@ class AuronQuerySuite extends AuronQueryTest with BaseAuronSQLSuite with AuronSQ
   }
 
   test("test filter with second function") {
-    withEnvConf("spark.auron.datetime.extract.enabled" -> "true") {
+    withEnvConf(
+      "spark.auron.datetime.extract.enabled" -> "true",
+      "spark.auron.enableNativeDateTimeFunctions" -> "true") {
       withTable("t_second") {
         sql("""
               |create table t_second using parquet as
@@ -464,7 +585,9 @@ class AuronQuerySuite extends AuronQueryTest with BaseAuronSQLSuite with AuronSQ
 
   // For Date input: hour/minute/second should all be 0
   test("timeparts on Date input return zeros") {
-    withEnvConf("spark.auron.datetime.extract.enabled" -> "true") {
+    withEnvConf(
+      "spark.auron.datetime.extract.enabled" -> "true",
+      "spark.auron.enableNativeDateTimeFunctions" -> "true") {
       withTable("t_date_parts") {
         sql(
           "create table t_date_parts using parquet as select date'2024-12-18' as d union all select date'2024-12-19'")
@@ -481,7 +604,9 @@ class AuronQuerySuite extends AuronQueryTest with BaseAuronSQLSuite with AuronSQ
   }
 
   test("hour/minute/second respect timezone via from_utc_timestamp") {
-    withEnvConf("spark.auron.datetime.extract.enabled" -> "true") {
+    withEnvConf(
+      "spark.auron.datetime.extract.enabled" -> "true",
+      "spark.auron.enableNativeDateTimeFunctions" -> "true") {
       withTable("t_tz") {
         // Construct: UTC 1970-01-01 00:00:00 → Asia/Shanghai => local 08:00:00
         sql("""
@@ -498,7 +623,9 @@ class AuronQuerySuite extends AuronQueryTest with BaseAuronSQLSuite with AuronSQ
   }
 
   test("minute/second with non-whole-hour offsets") {
-    withEnvConf("spark.auron.datetime.extract.enabled" -> "true") {
+    withEnvConf(
+      "spark.auron.datetime.extract.enabled" -> "true",
+      "spark.auron.enableNativeDateTimeFunctions" -> "true") {
       withTable("t_tz2") {
         sql("""
               |create table t_tz2 using parquet as
@@ -956,7 +1083,7 @@ class AuronQuerySuite extends AuronQueryTest with BaseAuronSQLSuite with AuronSQ
     }
   }
 
-  test("native broadcast hash join rejects non-inner residual condition") {
+  test("native broadcast hash join supports left outer residual condition") {
     withSQLConf("spark.sql.adaptive.enabled" -> "false") {
       withTable("bhj_left", "bhj_right") {
         sql("""
@@ -979,7 +1106,7 @@ class AuronQuerySuite extends AuronQueryTest with BaseAuronSQLSuite with AuronSQ
               |AS t(id, rv)
               |""".stripMargin)
 
-        val df = checkSparkAnswer("""
+        val df = checkSparkAnswerAndOperator("""
               |SELECT /*+ BROADCAST(r) */ l.id
               |FROM bhj_left l
               |LEFT JOIN bhj_right r
@@ -988,9 +1115,12 @@ class AuronQuerySuite extends AuronQueryTest with BaseAuronSQLSuite with AuronSQ
               |""".stripMargin)
 
         val plan = stripAQEPlan(df.queryExecution.executedPlan)
-        assert(
-          plan.collectFirst { case _: NativeBroadcastJoinExec => true }.isEmpty,
-          s"expected non-inner residual broadcast hash join to fall back, but got:\n$plan")
+        val nativeBhj = plan
+          .collectFirst { case join: NativeBroadcastJoinExec => join }
+          .getOrElse(fail(s"expected NativeBroadcastJoinExec in executed plan, but got:\n$plan"))
+        assert(nativeBhj.condition.nonEmpty)
+        assert(nativeBhj.leftKeys.nonEmpty)
+        assert(nativeBhj.broadcastSide == JoinBuildRight)
       }
     }
   }
@@ -1039,18 +1169,94 @@ class AuronQuerySuite extends AuronQueryTest with BaseAuronSQLSuite with AuronSQ
   }
 
   test("NOT IN subquery with NULL values") {
-    val row = identity[(java.lang.Integer, java.lang.Integer)] _
-    Seq(row((1, 1)), row((2, 2)), row((3, null)))
-      .toDF("a", "b")
-      .createOrReplaceTempView("tbl")
-    val df = checkSparkAnswer("select * from tbl where a not in (select b from tbl)")
+    withSparkConf(
+      "spark.auron.hybrid.join.enable" -> "true",
+      "spark.auron.hybrid.join.rows.threshold" -> "0",
+      "spark.auron.hybrid.join.group.mem.threshold" -> "1") {
+      val row = identity[(java.lang.Integer, java.lang.Integer)] _
+      Seq(row((1, 1)), row((2, 2)), row((3, null)))
+        .toDF("a", "b")
+        .createOrReplaceTempView("tbl")
+      val df = checkSparkAnswer("select * from tbl where a not in (select b from tbl)")
 
-    // Spark 3.0: NOT IN subquery is converted to BroadcastNestedLoopJoinExec, and falls back due to unsupported join condition
-    if (AuronTestUtils.isSparkV31OrGreater) {
-      assert(collectFirst(df.queryExecution.executedPlan) { case bhj: NativeBroadcastJoinExec =>
-        assert(bhj.isNullAwareAntiJoin)
-        bhj
-      }.isDefined)
+      // Spark 3.0: NOT IN uses BroadcastNestedLoopJoinExec and falls back.
+      if (AuronTestUtils.isSparkV31OrGreater) {
+        assert(collectFirst(df.queryExecution.executedPlan) { case bhj: NativeBroadcastJoinExec =>
+          assert(bhj.isNullAwareAntiJoin)
+          assert(bhj.metrics("hybrid_join_time").value > 0)
+          bhj
+        }.isDefined)
+      }
+    }
+  }
+
+  test("NOT IN subquery with VOID join keys") {
+    withSQLConf("spark.sql.adaptive.enabled" -> "false") {
+      withTempView("not_in_void_keys") {
+        spark
+          .createDataFrame(
+            java.util.Arrays.asList(Row(null)),
+            new StructType().add("k", NullType))
+          .createOrReplaceTempView("not_in_void_keys")
+        val df = sql("""
+            |SELECT k FROM not_in_void_keys
+            |WHERE k NOT IN (SELECT k FROM not_in_void_keys)
+            |""".stripMargin)
+        checkAnswer(df, Seq.empty)
+        if (AuronTestUtils.isSparkV31OrGreater) {
+          assert(collectFirst(df.queryExecution.executedPlan) {
+            case bhj: NativeBroadcastJoinExec if bhj.isNullAwareAntiJoin => bhj
+          }.isDefined)
+        }
+      }
+    }
+  }
+
+  test("NOT IN subquery with VOID keys and runtime empty build") {
+    withSQLConf("spark.sql.adaptive.enabled" -> "false") {
+      withTempView("not_in_empty_void_build") {
+        spark
+          .createDataFrame(
+            java.util.Arrays.asList(Row(null, 1), Row(null, 2)),
+            new StructType().add("k", NullType).add("id", IntegerType))
+          .createOrReplaceTempView("not_in_empty_void_build")
+        val df = sql("""
+            |SELECT id, k FROM not_in_empty_void_build
+            |WHERE k NOT IN (SELECT k FROM not_in_empty_void_build WHERE id < 0)
+            |""".stripMargin)
+        checkAnswer(df, Seq(Row(1, null), Row(2, null)))
+        if (AuronTestUtils.isSparkV31OrGreater) {
+          assert(collectFirst(df.queryExecution.executedPlan) {
+            case bhj: NativeBroadcastJoinExec if bhj.isNullAwareAntiJoin => bhj
+          }.isDefined)
+        }
+      }
+    }
+  }
+
+  test("NOT IN subquery with runtime empty build retains NULL probe rows") {
+    withSQLConf("spark.sql.adaptive.enabled" -> "false") {
+      withTempPath { path =>
+        withTempView("not_in_empty_build") {
+          Seq[java.lang.Integer](null, 1, 2).toDF("k").write.parquet(path.getCanonicalPath)
+          spark.read
+            .parquet(path.getCanonicalPath)
+            .createOrReplaceTempView("not_in_empty_build")
+
+          val df = checkSparkAnswer("""
+              |SELECT k FROM not_in_empty_build
+              |WHERE k NOT IN (SELECT k FROM not_in_empty_build WHERE k < 0)
+              |""".stripMargin)
+          checkAnswer(df, Seq(Row(null), Row(1), Row(2)))
+
+          // Spark 3.0 uses BroadcastNestedLoopJoinExec and falls back.
+          if (AuronTestUtils.isSparkV31OrGreater) {
+            assert(collectFirst(df.queryExecution.executedPlan) {
+              case bhj: NativeBroadcastJoinExec if bhj.isNullAwareAntiJoin => bhj
+            }.isDefined)
+          }
+        }
+      }
     }
   }
 
@@ -1132,6 +1338,86 @@ class AuronQuerySuite extends AuronQueryTest with BaseAuronSQLSuite with AuronSQ
         |  COUNT(*) FILTER (WHERE is_vip = true)          AS cnt_vip_star,
         |  COUNT(quantity) FILTER (WHERE amount > 150)    AS cnt_qty
         |FROM t_filter_agg_2289""".stripMargin)
+    }
+  }
+
+  Seq("l.amount", "l.amount + 1").foreach { amount =>
+    test(s"aggregate filters resolve same-named join columns with SUM($amount)") {
+      withSQLConf("spark.sql.adaptive.enabled" -> "false") {
+        val df = checkSparkAnswer(s"""
+          |SELECT /*+ BROADCAST(r) */
+          |  SUM($amount) FILTER (WHERE l.flag AND l.amount > 0),
+          |  SUM(l.amount) FILTER (WHERE r.flag)
+          |FROM VALUES (1, 10, true), (2, 20, false), (3, -5, true) AS l(k, amount, flag)
+          |JOIN VALUES (1, false), (2, true), (3, false) AS r(k, flag) ON l.k = r.k
+          |""".stripMargin)
+        val plan = df.queryExecution.executedPlan
+        assert(plan.find(_.isInstanceOf[NativeBroadcastJoinExec]).isDefined)
+        assert(plan.find(_.isInstanceOf[NativeAggBase]).isDefined)
+      }
+    }
+  }
+
+  test("aggregate filters reuse projected join columns") {
+    withSQLConf("spark.sql.adaptive.enabled" -> "false") {
+      val df = sql("""
+        |SELECT /*+ BROADCAST(r) */
+        |  SUM(id + 1) FILTER (WHERE l.flag AND id > 0),
+        |  SUM(id) FILTER (WHERE r.flag)
+        |FROM VALUES (1L, true), (3L, false) AS l(id, flag)
+        |JOIN VALUES (1L, false), (3L, true) AS r(id, flag) USING (id)
+        |""".stripMargin)
+      val plan = df.queryExecution.executedPlan
+      assert(plan.find(_.isInstanceOf[NativeBroadcastJoinExec]).isDefined)
+      assert(plan.find(_.isInstanceOf[NativeAggBase]).isDefined)
+      checkAnswer(df, Seq(Row(2L, 3L)))
+    }
+  }
+
+  test("UDAF fallback with different aggregate filters") {
+    withTable("udaf_filter_indices") {
+      // Keep both filtered groups in the same input partition.
+      sql("""CREATE TABLE udaf_filter_indices USING parquet AS
+        |SELECT /*+ COALESCE(1) */ * FROM VALUES
+        |('a', 1D, true), ('a', 3D, true), ('a', 10D, false), ('a', 30D, false)
+        |AS t(category, value, flag)""".stripMargin)
+
+      Seq("global", "hash", "sort").foreach { mode =>
+        withSparkConf(
+          "spark.auron.udafFallback.num.udafs.trigger.sortAgg" ->
+            (if (mode == "hash") "4" else "1")) {
+          val groupBy = if (mode == "global") "" else "GROUP BY category"
+          checkAnswer(
+            checkSparkAnswerAndOperator(s"""SELECT
+              |var_pop(value) FILTER (WHERE flag),
+              |var_pop(value) FILTER (WHERE NOT flag),
+              |var_pop(value)
+              |FROM udaf_filter_indices $groupBy""".stripMargin),
+            Seq(Row(1d, 100d, 131.5d)))
+        }
+      }
+    }
+  }
+
+  test("aggregate filter excludes null predicates") {
+    withTable("t_filter_agg_null") {
+      sql("""CREATE TABLE t_filter_agg_null(category STRING, amount INT, flag BOOLEAN)
+        |USING parquet""".stripMargin)
+      sql("""INSERT INTO t_filter_agg_null VALUES
+        |('a', 10, true), ('a', 100, NULL), ('a', 1, false), ('b', 200, NULL)
+        |""".stripMargin)
+
+      checkAnswer(
+        checkSparkAnswerAndOperator("""SELECT
+          |SUM(amount) FILTER (WHERE NOT flag), COUNT(*) FILTER (WHERE NOT flag)
+          |FROM t_filter_agg_null""".stripMargin),
+        Seq(Row(1L, 1L)))
+
+      checkAnswer(
+        checkSparkAnswerAndOperator("""SELECT category,
+          |SUM(amount) FILTER (WHERE NOT flag), COUNT(*) FILTER (WHERE NOT flag)
+          |FROM t_filter_agg_null GROUP BY category""".stripMargin),
+        Seq(Row("a", 1L, 1L), Row("b", null, 0L)))
     }
   }
 

@@ -33,6 +33,12 @@ pub trait TimerHelper {
         f: impl Future<Output = T> + Send + 'a,
     ) -> BoxFuture<'a, T>;
 
+    /// Times `f` into `self`, excluding the time that was accumulated into
+    /// `excluded` while `f` ran - e.g. sink writes timed into an output io
+    /// timer by [`TimerHelper::wrap_writer`]. Makes serialization and output
+    /// io disjoint instead of double-counting the same wall time.
+    fn with_timer_excluding<T>(&self, excluded: &Time, f: impl FnOnce() -> T) -> T;
+
     fn exclude_timer<T>(&self, f: impl FnOnce() -> T) -> T;
     fn exclude_timer_async<'a, T>(
         &'a self,
@@ -59,6 +65,19 @@ impl TimerHelper for Time {
         let start_time = Instant::now();
         f.inspect(move |_| time.add_duration(start_time.elapsed()))
             .boxed()
+    }
+
+    fn with_timer_excluding<T>(&self, excluded: &Time, f: impl FnOnce() -> T) -> T {
+        let start_time = Instant::now();
+        let excluded_start = excluded.value();
+        let t = f();
+        let excluded_during = excluded.value().wrapping_sub(excluded_start);
+        self.add_duration(
+            start_time
+                .elapsed()
+                .saturating_sub(Duration::from_nanos(excluded_during as u64)),
+        );
+        t
     }
 
     fn exclude_timer<T>(&self, f: impl FnOnce() -> T) -> T {

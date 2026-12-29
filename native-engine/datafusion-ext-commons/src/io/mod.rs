@@ -20,7 +20,7 @@ use arrow::{
     datatypes::SchemaRef,
     record_batch::RecordBatch,
 };
-pub use batch_serde::{read_array, write_array};
+pub use batch_serde::{WriteBatchRequest, read_array, write_array, write_batches_coalesced};
 use datafusion::common::Result;
 pub use scalar_serde::{read_scalar, write_scalar};
 
@@ -29,6 +29,7 @@ use crate::{UninitializedInit, arrow::cast::cast};
 mod batch_serde;
 pub mod ipc_compression;
 mod scalar_serde;
+mod transpose;
 
 pub fn write_one_batch(num_rows: usize, cols: &[ArrayRef], mut output: impl Write) -> Result<()> {
     batch_serde::write_batch(num_rows, cols, &mut output)

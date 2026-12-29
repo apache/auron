@@ -26,6 +26,7 @@ use arrow::{
 };
 use arrow_schema::DataType;
 use datafusion::common::Result;
+use num::{PrimInt, ToPrimitive};
 
 use crate::{downcast_any, prefetch_read_data, unchecked};
 
@@ -58,14 +59,39 @@ fn take_cols_internal<T: ArrowPrimitiveType>(
         .collect::<Result<_>>()
 }
 
-pub type ArrayInterleaver = Box<dyn Fn(&[(usize, usize)]) -> Result<ArrayRef> + Send>;
-pub type BatchInterleaver = Box<dyn Fn(&[(usize, usize)]) -> Result<RecordBatch> + Send>;
+pub type ArrayInterleaver<I = (usize, usize)> = Box<dyn Fn(&[I]) -> Result<ArrayRef> + Send>;
+pub type BatchInterleaver<I = (usize, usize)> = Box<dyn Fn(&[I]) -> Result<RecordBatch> + Send>;
+
+/// A `(batch_idx, row_idx)` index of one row in a set of source batches.
+/// Implemented for any pair of integer types - indices are converted to
+/// `usize` at use time - so callers can keep their own narrowest integer
+/// widths (e.g. `(u32, u32)`) instead of widening to `usize` tuples.
+pub trait InterleaveIndex: Copy + 'static {
+    fn batch_idx(self) -> usize;
+    fn row_idx(self) -> usize;
+}
+
+impl<A: PrimInt + 'static, B: PrimInt + 'static> InterleaveIndex for (A, B) {
+    #[inline]
+    fn batch_idx(self) -> usize {
+        self.0
+            .to_usize()
+            .expect("interleave batch index out of usize range")
+    }
+
+    #[inline]
+    fn row_idx(self) -> usize {
+        self.1
+            .to_usize()
+            .expect("interleave row index out of usize range")
+    }
+}
 
 #[inline]
-pub fn create_batch_interleaver(
+pub fn create_batch_interleaver<I: InterleaveIndex>(
     batches: &[RecordBatch],
     with_prefetching: bool,
-) -> Result<BatchInterleaver> {
+) -> Result<BatchInterleaver<I>> {
     let batch_schema = batches[0].schema();
     let mut col_arrays = vec![vec![]; batches[0].num_columns()];
     for batch in batches {
@@ -75,9 +101,9 @@ pub fn create_batch_interleaver(
     }
     let col_interleavers = col_arrays
         .iter()
-        .map(|arrays| create_array_interleaver(arrays, with_prefetching))
+        .map(|arrays| create_array_interleaver::<I>(arrays, with_prefetching))
         .collect::<Result<Vec<_>>>()?;
-    Ok(Box::new(move |indices| {
+    Ok(Box::new(move |indices: &[I]| {
         let cols = col_interleavers
             .iter()
             .map(|col_interleaver| col_interleaver(indices))
@@ -92,10 +118,10 @@ pub fn create_batch_interleaver(
 }
 
 #[inline]
-pub fn create_array_interleaver(
+pub fn create_array_interleaver<I: InterleaveIndex>(
     values: &[ArrayRef],
     with_prefetching: bool,
-) -> Result<ArrayInterleaver> {
+) -> Result<ArrayInterleaver<I>> {
     struct Interleave<T> {
         arrays: Vec<T>,
         has_nulls: bool,
@@ -107,12 +133,12 @@ pub fn create_array_interleaver(
             Self { arrays, has_nulls }
         }
 
-        fn nulls(&self, indices: &[(usize, usize)]) -> Option<NullBuffer> {
+        fn nulls<I: InterleaveIndex>(&self, indices: &[I]) -> Option<NullBuffer> {
             match self.has_nulls {
                 true => {
                     let mut builder = BooleanBufferBuilder::new(indices.len());
-                    for (a, b) in indices {
-                        let v = self.arrays[*a].is_valid(*b);
+                    for &idx in indices {
+                        let v = self.arrays[idx.batch_idx()].is_valid(idx.row_idx());
                         builder.append(v)
                     }
                     Some(NullBuffer::new(builder.finish()))
@@ -123,31 +149,41 @@ pub fn create_array_interleaver(
     }
 
     #[inline]
-    fn interleave_primitive<T: ArrowPrimitiveType, const WITH_PREFETCHING: bool>(
+    fn interleave_primitive<
+        T: ArrowPrimitiveType,
+        I: InterleaveIndex,
+        const WITH_PREFETCHING: bool,
+        const HAS_NULLS: bool,
+    >(
         interleaver: &Interleave<PrimitiveArray<T>>,
-        indices: &[(usize, usize)],
+        indices: &[I],
         dt: &DataType,
     ) -> Result<ArrayRef> {
-        let nulls = interleaver.nulls(indices);
+        let nulls = if HAS_NULLS {
+            interleaver.nulls(indices)
+        } else {
+            None
+        };
         let mut values = Vec::with_capacity(indices.len());
 
-        for (i, &(array_idx, value_idx)) in indices.iter().enumerate() {
+        for (i, &idx) in indices.iter().enumerate() {
             if WITH_PREFETCHING {
                 const PREFETCH_AHEAD: usize = 4;
                 if i + PREFETCH_AHEAD < indices.len() {
-                    let (prefetch_array_idx, prefetch_value_idx) = indices[i + PREFETCH_AHEAD];
+                    let prefetch_idx = indices[i + PREFETCH_AHEAD];
                     prefetch_read_data!({
-                        let array = interleaver.arrays.get_unchecked(prefetch_array_idx);
+                        let array = interleaver.arrays.get_unchecked(prefetch_idx.batch_idx());
 
                         (array
                             .values()
-                            .get_unchecked(array.offset() + prefetch_value_idx))
+                            .get_unchecked(array.offset() + prefetch_idx.row_idx()))
                             as _
                     });
                 }
             }
+            let (array_idx, value_idx) = (idx.batch_idx(), idx.row_idx());
             let array = &interleaver.arrays[array_idx];
-            if array.is_valid(value_idx) {
+            if !HAS_NULLS || array.is_valid(value_idx) {
                 values.push(array.value(value_idx));
             } else {
                 values.push(Default::default());
@@ -159,9 +195,9 @@ pub fn create_array_interleaver(
     }
 
     #[inline]
-    fn interleave_bytes<T: ByteArrayType, const WITH_PREFETCHING: bool>(
+    fn interleave_bytes<T: ByteArrayType, I: InterleaveIndex, const WITH_PREFETCHING: bool>(
         interleaver: &Interleave<GenericByteArray<T>>,
-        indices: &[(usize, usize)],
+        indices: &[I],
     ) -> Result<ArrayRef> {
         let nulls = interleaver.nulls(indices);
         let mut offsets = Vec::with_capacity(indices.len() + 1);
@@ -170,7 +206,8 @@ pub fn create_array_interleaver(
         let zero = T::Offset::default();
 
         offsets.push(zero);
-        for &(array_idx, value_idx) in indices {
+        for &idx in indices {
+            let (array_idx, value_idx) = (idx.batch_idx(), idx.row_idx());
             let array = &interleaver.arrays[array_idx];
             if array.is_valid(value_idx) {
                 let value_offsets = unchecked!(array.value_offsets());
@@ -256,13 +293,20 @@ pub fn create_array_interleaver(
                         .collect::<Vec<_>>(),
                 );
                 let dt = $dt.clone();
-                return Ok(Box::new(move |indices| {
-                    if with_prefetching {
-                        interleave_primitive::<_, true>(&interleaver, indices, &dt)
-                    } else {
-                        interleave_primitive::<_, false>(&interleaver, indices, &dt)
-                    }
-                }));
+                return Ok(match (with_prefetching, interleaver.has_nulls) {
+                    (true, true) => Box::new(move |indices| {
+                        interleave_primitive::<_, _, true, true>(&interleaver, indices, &dt)
+                    }),
+                    (true, false) => Box::new(move |indices| {
+                        interleave_primitive::<_, _, true, false>(&interleaver, indices, &dt)
+                    }),
+                    (false, true) => Box::new(move |indices| {
+                        interleave_primitive::<_, _, false, true>(&interleaver, indices, &dt)
+                    }),
+                    (false, false) => Box::new(move |indices| {
+                        interleave_primitive::<_, _, false, false>(&interleaver, indices, &dt)
+                    }),
+                });
             }};
         }
         downcast_primitive! {
@@ -274,9 +318,9 @@ pub fn create_array_interleaver(
                     .collect::<Vec<_>>(),
                 );
                 return Ok(Box::new(move |indices| if with_prefetching {
-                    interleave_bytes::<_, true>(&interleaver, indices)
+                    interleave_bytes::<_, _, true>(&interleaver, indices)
                 } else {
-                    interleave_bytes::<_, false>(&interleaver, indices)
+                    interleave_bytes::<_, _, false>(&interleaver, indices)
                 }));
             }
             DataType::Binary => {
@@ -286,9 +330,9 @@ pub fn create_array_interleaver(
                     .collect::<Vec<_>>(),
                 );
                 return Ok(Box::new(move |indices| if with_prefetching {
-                    interleave_bytes::<_, true>(&interleaver, indices)
+                    interleave_bytes::<_, _, true>(&interleaver, indices)
                 } else {
-                    interleave_bytes::<_, false>(&interleaver, indices)
+                    interleave_bytes::<_, _, false>(&interleaver, indices)
                 }));
             }
             _ => {},
@@ -297,8 +341,112 @@ pub fn create_array_interleaver(
 
     // fallback to arrow's implementation
     let values_cloned = values.to_vec();
-    Ok(Box::new(move |indices| {
+    Ok(Box::new(move |indices: &[I]| {
         let value_refs = values_cloned.iter().map(|v| v.as_ref()).collect::<Vec<_>>();
-        Ok(arrow::compute::interleave(&value_refs, indices)?)
+        let indices = indices
+            .iter()
+            .map(|&idx| (idx.batch_idx(), idx.row_idx()))
+            .collect::<Vec<_>>();
+        Ok(arrow::compute::interleave(&value_refs, &indices)?)
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use arrow::array::{Decimal128Array, Float64Array, Int32Array, TimestampMicrosecondArray};
+
+    use super::*;
+
+    fn check_primitive_interleave(arrays: &[ArrayRef]) -> Result<()> {
+        let value_refs = arrays
+            .iter()
+            .map(|array| array.as_ref())
+            .collect::<Vec<_>>();
+        for indices in [
+            vec![],
+            vec![(1usize, 2usize)],
+            vec![(1, 2), (0, 0), (1, 0), (0, 2), (1, 2), (0, 1), (1, 1)],
+        ] {
+            let expected = arrow::compute::interleave(&value_refs, &indices)?;
+            let narrow_indices = indices
+                .iter()
+                .map(|&(batch, row)| (batch as u32, row as u32))
+                .collect::<Vec<_>>();
+            for with_prefetching in [false, true] {
+                let interleaver = create_array_interleaver(arrays, with_prefetching)?;
+                let actual = interleaver(&indices)?;
+                assert_eq!(actual.as_ref(), expected.as_ref());
+                assert_eq!(actual.data_type(), arrays[0].data_type());
+                let interleaver = create_array_interleaver(arrays, with_prefetching)?;
+                let actual = interleaver(&narrow_indices)?;
+                assert_eq!(actual.as_ref(), expected.as_ref());
+                if arrays.iter().all(|array| array.null_count() == 0) {
+                    assert!(actual.nulls().is_none());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_primitive_interleave_without_nulls() -> Result<()> {
+        let first = Int32Array::new(
+            vec![99, 10, 11, 12, 99].into(),
+            Some(NullBuffer::new_valid(5)),
+        );
+        let second = Int32Array::from(vec![99, 20, 21, 22, 99]);
+        check_primitive_interleave(&[Arc::new(first.slice(1, 3)), Arc::new(second.slice(1, 3))])
+    }
+
+    #[test]
+    fn test_primitive_interleave_with_nulls() -> Result<()> {
+        for first in [
+            Int32Array::from(vec![Some(99), Some(10), None, Some(12), None]),
+            Int32Array::from(vec![None; 5]),
+        ] {
+            for second in [
+                Int32Array::from(vec![99, 20, 21, 22, 99]),
+                Int32Array::from(vec![None, Some(20), Some(21), None, Some(99)]),
+            ] {
+                check_primitive_interleave(&[
+                    Arc::new(first.slice(1, 3)),
+                    Arc::new(second.slice(1, 3)),
+                ])?;
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_primitive_interleave_preserves_data_types() -> Result<()> {
+        for has_nulls in [false, true] {
+            let ints = if has_nulls {
+                vec![Some(99), Some(10), None, Some(12), Some(99)]
+            } else {
+                vec![Some(99), Some(10), Some(11), Some(12), Some(99)]
+            };
+            let decimal = Decimal128Array::from(ints.clone()).with_precision_and_scale(20, 4)?;
+            let timestamp = TimestampMicrosecondArray::from(
+                ints.iter()
+                    .map(|value| value.map(|value| value as i64))
+                    .collect::<Vec<_>>(),
+            )
+            .with_timezone("Asia/Shanghai");
+            let float = Float64Array::from(vec![
+                Some(99.0),
+                Some(-0.0),
+                if has_nulls { None } else { Some(f64::INFINITY) },
+                Some(f64::NEG_INFINITY),
+                Some(99.0),
+            ]);
+            for array in [
+                Arc::new(decimal) as ArrayRef,
+                Arc::new(timestamp) as ArrayRef,
+                Arc::new(float) as ArrayRef,
+            ] {
+                check_primitive_interleave(&[array.slice(1, 3), array.slice(1, 3)])?;
+            }
+        }
+        Ok(())
+    }
 }

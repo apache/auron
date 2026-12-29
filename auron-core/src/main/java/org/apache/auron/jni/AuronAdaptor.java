@@ -126,6 +126,11 @@ public abstract class AuronAdaptor {
      */
     public abstract AuronUDFWrapperContext getAuronUDFWrapperContext(ByteBuffer udfSerialized);
 
+    public AuronUDFWrapperContext getGroupedAuronUDFWrapperContext(
+            ByteBuffer[] expressions, int[][] inputOrdinals, boolean useSubexpressionElimination) {
+        throw new UnsupportedOperationException("Grouped UDF evaluation is unavailable for " + getEngineName());
+    }
+
     /**
      * Returns the name of the current engine, such as Spark or Flink.
      */

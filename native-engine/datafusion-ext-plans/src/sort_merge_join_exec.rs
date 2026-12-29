@@ -28,21 +28,23 @@ use datafusion::{
         execution_plan::{Boundedness, EmissionType},
         joins::utils::JoinOn,
         metrics::{ExecutionPlanMetricsSet, MetricsSet, Time},
+        stream::RecordBatchStreamAdapter,
     },
 };
 use datafusion_ext_commons::{batch_size, df_execution_err};
-use futures::FutureExt;
+use futures::{FutureExt, StreamExt};
 use once_cell::sync::OnceCell;
 
 use crate::{
     common::{
-        column_pruning::ExecuteWithColumnPruning,
         execution_context::{ExecutionContext, WrappedRecordBatchSender},
+        optimized_batch::ExecuteOptimizedProps,
         timer_helper::TimerHelper,
     },
     cur_forward,
     joins::{
         JoinFilter, JoinParams, JoinProjection,
+        join_filter::JoinFilter as PreparedJoinFilter,
         join_utils::{JoinType, JoinType::*},
         smj::{
             existence_join::ExistenceJoiner,
@@ -61,10 +63,9 @@ pub struct SortMergeJoinExec {
     join_type: JoinType,
     sort_options: Vec<SortOptions>,
     join_filter: Option<JoinFilter>,
-    join_params: OnceCell<JoinParams>,
     schema: SchemaRef,
     metrics: ExecutionPlanMetricsSet,
-    props: OnceCell<PlanProperties>,
+    props: OnceCell<Arc<PlanProperties>>,
 }
 
 impl SortMergeJoinExec {
@@ -77,9 +78,6 @@ impl SortMergeJoinExec {
         join_filter: Option<JoinFilter>,
         sort_options: Vec<SortOptions>,
     ) -> Result<Self> {
-        if join_filter.is_some() && join_type != JoinType::Inner {
-            df_execution_err!("join filter is only supported for inner sort-merge join")?;
-        }
         Ok(Self {
             schema,
             left,
@@ -88,7 +86,6 @@ impl SortMergeJoinExec {
             join_type,
             sort_options,
             join_filter,
-            join_params: OnceCell::new(),
             metrics: ExecutionPlanMetricsSet::new(),
             props: OnceCell::new(),
         })
@@ -116,12 +113,18 @@ impl SortMergeJoinExec {
             })
             .collect::<Result<_>>()?;
 
-        let projection = JoinProjection::try_new(
+        let filter_expr = self
+            .join_filter
+            .as_ref()
+            .map(|filter| filter.physical_expr(left_schema.fields().len()))
+            .transpose()?;
+        let projection = JoinProjection::try_new_with_filter(
             self.join_type,
             &self.schema,
             &self.left.schema(),
             &self.right.schema(),
             projection,
+            filter_expr.as_ref(),
         )?;
         Ok(JoinParams {
             join_type: self.join_type,
@@ -134,21 +137,36 @@ impl SortMergeJoinExec {
             sort_options: self.sort_options.clone(),
             projection,
             join_filter: self.join_filter.clone(),
+            residual_filter: None,
             batch_size: batch_size(),
             is_null_aware_anti_join: false,
+            output_time: Time::new(),
         })
     }
 
-    fn execute_with_projection(
+    pub fn execute_optimized(
         &self,
         partition: usize,
         context: Arc<TaskContext>,
-        projection: Vec<usize>,
+        projection: Option<Vec<usize>>,
     ) -> Result<SendableRecordBatchStream> {
-        let join_params = self
-            .join_params
-            .get_or_try_init(|| self.create_join_params(&projection))?
-            .clone();
+        let projection = projection.unwrap_or_else(|| (0..self.schema.fields().len()).collect());
+        let output_schema = Arc::new(self.schema.project(&projection)?);
+        let left_columns = self.left.schema().fields().len();
+        let mut join_projection = projection.clone();
+        if matches!(self.join_type, Inner | Left | Right | Full | Existence) {
+            join_projection.sort_by_key(|&index| index >= left_columns);
+        }
+        let output_projection = projection
+            .iter()
+            .map(|index| {
+                join_projection
+                    .iter()
+                    .position(|candidate| candidate == index)
+                    .expect("requested column missing from join projection")
+            })
+            .collect::<Vec<_>>();
+        let mut join_params = self.create_join_params(&join_projection)?;
         let exec_ctx = ExecutionContext::new(
             context,
             partition,
@@ -156,44 +174,52 @@ impl SortMergeJoinExec {
             &self.metrics,
         );
 
+        if let Some(filter) = &self.join_filter {
+            join_params.residual_filter = Some(Arc::new(PreparedJoinFilter::try_new_remapped(
+                filter.physical_expr(join_params.left_schema.fields().len())?,
+                &join_params.left_schema,
+                &join_params.right_schema,
+                &join_params.projection.left_read,
+                &join_params.projection.right_read,
+                exec_ctx.register_timer_metric("post_filter_time"),
+            )?));
+        }
+        join_params.output_time = exec_ctx.register_timer_metric("output_time");
         let poll_time = Time::new();
-        let left_projection;
-        let right_projection;
-        // The residual join condition may reference columns that are not part
-        // of the final projection. Keep full child rows while matching, then
-        // apply the output projection after the filter has selected rows.
-        let (left_output_projection, right_output_projection) = if join_params.join_filter.is_some()
-        {
-            left_projection = (0..join_params.left_schema.fields().len()).collect::<Vec<_>>();
-            right_projection = (0..join_params.right_schema.fields().len()).collect::<Vec<_>>();
-            (&left_projection, &right_projection)
-        } else {
-            (&join_params.projection.left, &join_params.projection.right)
-        };
-        let left = exec_ctx.execute_projected_with_key_rows_output(
+        let left = exec_ctx.execute_optimized(
             &self.left,
-            &join_params
-                .left_keys
-                .iter()
-                .zip(&join_params.sort_options)
-                .map(|(k, s)| PhysicalSortExpr::new(k.clone(), s.clone()))
-                .collect::<Vec<_>>(),
-            left_output_projection,
+            &ExecuteOptimizedProps::default()
+                .with_projection(join_params.projection.left_read.clone())
+                .with_key_rows(
+                    join_params
+                        .left_keys
+                        .iter()
+                        .zip(&join_params.sort_options)
+                        .map(|(k, s)| PhysicalSortExpr::new(k.clone(), *s))
+                        .collect(),
+                ),
         )?;
-        let right = exec_ctx.execute_projected_with_key_rows_output(
+        let right = exec_ctx.execute_optimized(
             &self.right,
-            &join_params
-                .right_keys
-                .iter()
-                .zip(&join_params.sort_options)
-                .map(|(k, s)| PhysicalSortExpr::new(k.clone(), s.clone()))
-                .collect::<Vec<_>>(),
-            right_output_projection,
+            &ExecuteOptimizedProps::default()
+                .with_projection(join_params.projection.right_read.clone())
+                .with_key_rows(
+                    join_params
+                        .right_keys
+                        .iter()
+                        .zip(&join_params.sort_options)
+                        .map(|(k, s)| PhysicalSortExpr::new(k.clone(), *s))
+                        .collect(),
+                ),
         )?;
 
         let left = StreamCursor::try_new(left, poll_time.clone(), &join_params.key_data_types)?;
         let right = StreamCursor::try_new(right, poll_time.clone(), &join_params.key_data_types)?;
-        self.output_with_streams(exec_ctx, join_params, left, right, poll_time)
+        let stream = self.output_with_streams(exec_ctx, join_params, left, right, poll_time)?;
+        Ok(Box::pin(RecordBatchStreamAdapter::new(
+            output_schema,
+            stream.map(move |batch| batch.and_then(|batch| Ok(batch.project(&output_projection)?))),
+        )))
     }
 
     fn output_with_streams(
@@ -240,39 +266,33 @@ impl DisplayAs for SortMergeJoinExec {
     }
 }
 
-impl ExecuteWithColumnPruning for SortMergeJoinExec {
-    fn execute_projected(
-        &self,
-        partition: usize,
-        context: Arc<TaskContext>,
-        projection: &[usize],
-    ) -> Result<SendableRecordBatchStream> {
-        self.execute_with_projection(partition, context, projection.to_vec())
-    }
-}
-
 impl ExecutionPlan for SortMergeJoinExec {
     fn name(&self) -> &str {
         "SortMergeJoinExec"
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
     }
 
     fn schema(&self) -> SchemaRef {
         self.schema.clone()
     }
 
-    fn properties(&self) -> &PlanProperties {
+    fn properties(&self) -> &Arc<PlanProperties> {
         self.props.get_or_init(|| {
-            PlanProperties::new(
+            Arc::new(PlanProperties::new(
                 EquivalenceProperties::new(self.schema()),
                 self.right.output_partitioning().clone(),
                 EmissionType::Both,
                 Boundedness::Bounded,
-            )
+            ))
         })
+    }
+
+    fn apply_expressions(
+        &self,
+        _f: &mut dyn FnMut(
+            &Arc<dyn datafusion::physical_expr::PhysicalExpr>,
+        ) -> Result<datafusion::common::tree_node::TreeNodeRecursion>,
+    ) -> Result<datafusion::common::tree_node::TreeNodeRecursion> {
+        Ok(datafusion::common::tree_node::TreeNodeRecursion::Continue)
     }
 
     fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
@@ -299,16 +319,11 @@ impl ExecutionPlan for SortMergeJoinExec {
         partition: usize,
         context: Arc<TaskContext>,
     ) -> Result<SendableRecordBatchStream> {
-        let projection = (0..self.schema.fields().len()).collect();
-        self.execute_with_projection(partition, context, projection)
+        self.execute_optimized(partition, context, None)
     }
 
     fn metrics(&self) -> Option<MetricsSet> {
         Some(self.metrics.clone_inner())
-    }
-
-    fn statistics(&self) -> Result<Statistics> {
-        todo!()
     }
 }
 
@@ -326,8 +341,14 @@ async fn execute_join(
     let concurrent_poll_time = Time::new();
     let concurrent_poll_timer = concurrent_poll_time.timer();
     tokio::try_join!(
-        async { Ok::<_, DataFusionError>(cur_forward!(left)) },
-        async { Ok::<_, DataFusionError>(cur_forward!(right)) },
+        async {
+            cur_forward!(left);
+            Ok::<_, DataFusionError>(())
+        },
+        async {
+            cur_forward!(right);
+            Ok::<_, DataFusionError>(())
+        },
     )?;
     drop(concurrent_poll_timer);
     poll_time.sub_duration(poll_time.duration());
@@ -387,6 +408,10 @@ macro_rules! compare_cursor {
 }
 
 #[async_trait]
+#[allow(
+    clippy::double_must_use,
+    reason = "async_trait adds #[must_use] to methods returning futures"
+)]
 pub trait Joiner {
     async fn join(
         self: Pin<&mut Self>,

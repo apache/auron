@@ -22,13 +22,16 @@ use arrow::{
     row::{Row, RowConverter, Rows},
 };
 use arrow_schema::DataType;
-use datafusion::{common::Result, physical_plan::metrics::Time};
+use datafusion::{
+    common::{DataFusionError, Result},
+    physical_plan::metrics::Time,
+};
 use datafusion_ext_commons::arrow::selection::take_batch;
 use futures::StreamExt;
 
 use crate::{
     common::{
-        key_rows_output::SendableRecordBatchWithKeyRowsStream, row_null_checker::RowNullChecker,
+        optimized_batch::SendableOptimizedBatchStream, row_null_checker::RowNullChecker,
         timer_helper::TimerHelper,
     },
     joins::Idx,
@@ -37,7 +40,7 @@ use crate::{
 /// Optimized StreamCursor that uses pre-computed key rows to avoid redundant
 /// key conversion
 pub struct StreamCursor {
-    stream: SendableRecordBatchWithKeyRowsStream,
+    stream: SendableOptimizedBatchStream,
     key_null_checker: RowNullChecker,
     poll_time: Time,
 
@@ -53,7 +56,7 @@ pub struct StreamCursor {
 
 impl StreamCursor {
     pub fn try_new(
-        stream: SendableRecordBatchWithKeyRowsStream,
+        stream: SendableOptimizedBatchStream,
         poll_time: Time,
         key_data_types: &[DataType],
     ) -> Result<Self> {
@@ -69,6 +72,9 @@ impl StreamCursor {
         let key_null_checker = RowNullChecker::new(
             &stream
                 .keys()
+                .ok_or_else(|| {
+                    DataFusionError::Execution("sort-merge join input has no keys".into())
+                })?
                 .iter()
                 .zip(key_data_types)
                 .map(|(k, dt)| (dt.clone(), k.options))
@@ -104,22 +110,36 @@ impl StreamCursor {
         let should_load_next_batch = self.cur_idx.0 >= self.batches.len();
         if should_load_next_batch {
             Some(Box::pin(async move {
-                while let Some(batch_with_keys) = self
+                while let Some((batch_with_keys, batch)) = self
                     .poll_time
-                    .with_timer_async(async { self.stream.next().await.transpose() })
+                    .with_timer_async(async {
+                        self.stream
+                            .next()
+                            .await
+                            .transpose()?
+                            .map(|batch| {
+                                let materialized = batch.as_lazy_batch().materialize()?;
+                                Ok::<_, DataFusionError>((batch, materialized))
+                            })
+                            .transpose()
+                    })
                     .await?
                 {
-                    if batch_with_keys.batch.num_rows() == 0 {
+                    let key_rows = batch_with_keys.key_rows().ok_or_else(|| {
+                        DataFusionError::Execution(
+                            "sort-merge join input batch has no key rows".into(),
+                        )
+                    })?;
+                    if batch.num_rows() == 0 {
                         continue;
                     }
 
-                    let keys = batch_with_keys.key_rows.clone();
+                    let keys = key_rows.rows.clone();
                     let key_has_nulls = Some(
                         self.key_null_checker
-                            .has_nulls(&keys, &batch_with_keys.key_row_converter.lock()),
+                            .has_nulls(&keys, &key_rows.rows_converter),
                     )
                     .filter(|nb| nb.null_count() > 0);
-                    let batch = batch_with_keys.batch;
 
                     self.batches.push(batch);
                     self.key_has_nulls.push(key_has_nulls);
@@ -168,14 +188,47 @@ impl StreamCursor {
         self.batches.len() - 1
     }
 
-    pub fn clean_out_dated_batches(&mut self) {
-        if self.cur_idx.0 > 1 {
-            self.batches.splice(1..self.cur_idx.0, std::iter::empty());
-            self.keys.splice(1..self.cur_idx.0, std::iter::empty());
+    #[inline]
+    pub fn cur_batch_num_rows(&self) -> usize {
+        self.batches[self.cur_idx.0].num_rows()
+    }
+
+    /// Whether the keys of the given batch contain nulls. If the whole batch
+    /// has no null keys, the per-row [`Self::is_null_key`] check can be
+    /// skipped during scanning.
+    #[inline]
+    pub fn key_batch_has_nulls(&self, batch_idx: usize) -> bool {
+        self.key_has_nulls[batch_idx].is_some()
+    }
+
+    /// Position the cursor at the last row of the current batch, so that the
+    /// next `cur_forward!` advances to (and fetches) the next batch.
+    #[inline]
+    pub fn seek_to_current_batch_end(&mut self) {
+        self.cur_idx.1 = self.cur_batch_num_rows() - 1;
+    }
+
+    /// Discard buffered batches before `first_needed`, keeping the leading
+    /// null batch. Returns the amount by which each externally held [`Idx`]
+    /// (satisfying `idx.0 > 0`) must be shifted down.
+    ///
+    /// The caller is responsible for determining which batches are still
+    /// referenced: rows already collected into output index buffers must be
+    /// fully materialized, and rows still held elsewhere must be covered by
+    /// `first_needed`.
+    pub fn clean_batches_before(&mut self, first_needed: usize) -> usize {
+        // When the stream ends `cur_idx.0 == batches.len()`, so all data
+        // batches can be discarded
+        let first_needed = first_needed.min(self.cur_idx.0).max(1);
+        let shift = first_needed - 1;
+        if shift > 0 {
+            self.batches.splice(1..first_needed, std::iter::empty());
+            self.keys.splice(1..first_needed, std::iter::empty());
             self.key_has_nulls
-                .splice(1..self.cur_idx.0, std::iter::empty());
-            self.cur_idx.0 = 1;
+                .splice(1..first_needed, std::iter::empty());
+            self.cur_idx.0 -= shift;
         }
+        shift
     }
 
     pub fn batches(&self) -> &[RecordBatch] {

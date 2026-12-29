@@ -35,6 +35,8 @@ import org.apache.spark.sql.execution.auron.arrowio.util.ArrowUtils
 import org.apache.spark.sql.execution.auron.arrowio.util.ArrowUtils.CHILD_ALLOCATOR
 import org.apache.spark.sql.execution.auron.arrowio.util.ArrowUtils.ROOT_ALLOCATOR
 import org.apache.spark.sql.execution.auron.arrowio.util.ArrowWriter
+import org.apache.spark.sql.execution.auron.arrowio.util.GeneratedRowToArrowWriter
+import org.apache.spark.sql.execution.metric.SQLMetric
 import org.apache.spark.sql.types.StructType
 import org.apache.spark.sql.vectorized.ColumnarBatch
 
@@ -42,9 +44,17 @@ import org.apache.auron.arrowio.AuronArrowFFIExporter
 import org.apache.auron.configuration.AuronConfiguration
 import org.apache.auron.jni.AuronAdaptor
 
-class ArrowFFIExporter(inputIter: Iterator[Any], schema: StructType)
+class ArrowFFIExporter(
+    inputIter: Iterator[Any],
+    schema: StructType,
+    codegenRows: Option[SQLMetric])
     extends AuronArrowFFIExporter
     with Logging {
+  def this(inputIter: Iterator[Any], schema: StructType) = this(inputIter, schema, None)
+
+  private lazy val generatedWriter =
+    codegenRows.flatMap(_ => GeneratedRowToArrowWriter.factory(schema))
+
   private val sparkAuronConfig: AuronConfiguration =
     AuronAdaptor.getInstance.getAuronConfiguration
   private val maxBatchNumRows = sparkAuronConfig.getInteger(AuronConfiguration.BATCH_SIZE)
@@ -127,13 +137,19 @@ class ArrowFFIExporter(inputIter: Iterator[Any], schema: StructType)
 
                 Using.resource(CHILD_ALLOCATOR("ArrowFFIExporter")) { allocator =>
                   Using.resource(VectorSchemaRoot.create(arrowSchema, allocator)) { root =>
-                    val arrowWriter = ArrowWriter.create(root)
+                    val arrowWriter = generatedWriter match {
+                      case Some(bind) => bind(root)
+                      case None => ArrowWriter.create(root)
+                    }
                     while (rowIter.hasNext
                       && allocator.getAllocatedMemory < maxBatchMemorySize
                       && arrowWriter.currentCount < maxBatchNumRows) {
                       arrowWriter.write(rowIter.next())
                     }
                     arrowWriter.finish()
+                    if (generatedWriter.isDefined) {
+                      codegenRows.foreach(_ += arrowWriter.currentCount.toLong)
+                    }
 
                     // export root
                     currentRoot = root

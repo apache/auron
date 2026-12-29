@@ -54,10 +54,8 @@ object NativeHelper extends Logging {
     if (TaskContext.get() != null) {
       // executor side
       val executorMemoryMiB = conf.get(config.EXECUTOR_MEMORY)
-      val executorMemoryOverheadMiB = conf
-        .get(config.EXECUTOR_MEMORY_OVERHEAD)
-        .getOrElse(
-          math.max((MEMORY_OVERHEAD_FACTOR * executorMemoryMiB).toLong, MEMORY_OVERHEAD_MIN))
+      val executorMemoryOverheadMiB =
+        Shims.get.executorMemoryOverheadMiB(conf, executorMemoryMiB)
       (executorMemoryMiB + executorMemoryOverheadMiB) * 1024L * 1024L
     } else {
       // driver side
@@ -182,8 +180,10 @@ object NativeHelper extends Logging {
       SQLMetrics.createNanoTimingMetric(sc, "Native.probed_side_compare_time")),
     "build_output_time" -> (sc =>
       SQLMetrics.createNanoTimingMetric(sc, "Native.build_output_time")),
-    "fallback_sort_merge_join_time" -> (sc =>
-      SQLMetrics.createNanoTimingMetric(sc, "Native.fallback_sort_merge_join_time")),
+    "hybrid_join_time" -> (sc =>
+      SQLMetrics.createNanoTimingMetric(sc, "Native.hybrid_join_time")),
+    "reserve_order_sort_time" -> (sc =>
+      SQLMetrics.createNanoTimingMetric(sc, "Native.reserve_order_sort_time")),
     "mem_spill_count" -> (sc => SQLMetrics.createMetric(sc, "Native.mem_spill_count")),
     "mem_spill_size" -> (sc => SQLMetrics.createSizeMetric(sc, "Native.mem_spill_size")),
     "mem_spill_iotime" -> (sc =>
@@ -195,6 +195,10 @@ object NativeHelper extends Logging {
       SQLMetrics.createNanoTimingMetric(sc, "Native.shuffle_write_total_time")),
     "shuffle_read_total_time" -> (sc =>
       SQLMetrics.createNanoTimingMetric(sc, "Native.shuffle_read_total_time")),
+    "sort_time" -> (sc => SQLMetrics.createNanoTimingMetric(sc, "Native.sort_time")),
+    "serialize_time" -> (sc => SQLMetrics.createNanoTimingMetric(sc, "Native.serialize_time")),
+    "compress_time" -> (sc => SQLMetrics.createNanoTimingMetric(sc, "Native.compress_time")),
+    "output_io_time" -> (sc => SQLMetrics.createNanoTimingMetric(sc, "Native.output_io_time")),
     "input_batch_count" -> (sc => SQLMetrics.createMetric(sc, "Native.input_batches")),
     "input_row_count" -> (sc => SQLMetrics.createMetric(sc, "Native.input_rows")),
     "input_batch_mem_size" -> (sc => SQLMetrics.createSizeMetric(sc, "Native.input_mem_bytes")))

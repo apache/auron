@@ -21,8 +21,10 @@ import scala.collection.mutable.ArrayBuffer
 import scala.jdk.CollectionConverters._
 
 import org.apache.spark.OneToOneDependency
+import org.apache.spark.Partition
 import org.apache.spark.sql.auron.NativeConverters
 import org.apache.spark.sql.auron.NativeHelper
+import org.apache.spark.sql.auron.NativePartition
 import org.apache.spark.sql.auron.NativeRDD
 import org.apache.spark.sql.auron.NativeSupports
 import org.apache.spark.sql.auron.Shims
@@ -118,30 +120,33 @@ abstract class NativeTakeOrderedBase(
   nativeSortExprs
 
   override def doExecuteNative(): NativeRDD = {
-    val partial = Shims.get.createNativePartialTakeOrderedExec(limit, sortOrder, child, metrics)
-    if (!partial.outputPartitioning.isInstanceOf[UnknownPartitioning]
-      && partial.outputPartitioning.numPartitions <= 1) {
-      return NativeHelper.executeNative(partial)
+    val singlePartitionInput =
+      if (!child.outputPartitioning.isInstanceOf[UnknownPartitioning]
+        && child.outputPartitioning.numPartitions <= 1) {
+        child
+      } else {
+        val partial =
+          Shims.get.createNativePartialTakeOrderedExec(limit, sortOrder, child, metrics)
+        Shims.get.createNativeShuffleExchangeExec(SinglePartition, partial)
+      }
+    val singlePartitionRDD = NativeHelper.executeNative(singlePartitionInput)
+    val nativeSortExprs = this.nativeSortExprs
+    val nativePartitions = singlePartitionRDD.partitions.map { p =>
+      NativePartition[Partition](p.index, p)
     }
 
-    // merge top-K from every children partitions into a single partition
-    val shuffled = Shims.get.createNativeShuffleExchangeExec(SinglePartition, partial)
-    val shuffledRDD = NativeHelper.executeNative(shuffled)
-    val nativeSortExprs = this.nativeSortExprs
-
-    // take top-K from the final partition
     new NativeRDD(
       sparkContext,
-      metrics = SparkMetricNode(metrics, shuffledRDD.metrics :: Nil),
-      shuffledRDD.partitions,
-      shuffledRDD.partitioner,
-      new OneToOneDependency(shuffledRDD) :: Nil,
+      metrics = SparkMetricNode(metrics, singlePartitionRDD.metrics :: Nil),
+      nativePartitions.toArray,
+      singlePartitionRDD.partitioner,
+      new OneToOneDependency(singlePartitionRDD) :: Nil,
       rddShuffleReadFull = false,
-      (_, taskContext) => {
-        val inputPartition = shuffledRDD.partitions(0)
+      (partition, taskContext) => {
+        val inputPartition = NativePartition.unwrap(partition)
         val nativeTakeOrderedExec = SortExecNode
           .newBuilder()
-          .setInput(shuffledRDD.nativePlan(inputPartition, taskContext))
+          .setInput(singlePartitionRDD.nativePlan(inputPartition, taskContext))
           .addAllExpr(nativeSortExprs.asJava)
           .setFetchLimit(FetchLimit.newBuilder().setLimit(limit).setOffset(offset))
           .build()
@@ -181,16 +186,19 @@ abstract class NativePartialTakeOrderedBase(
   override def doExecuteNative(): NativeRDD = {
     val inputRDD = NativeHelper.executeNative(child)
     val nativeSortExprs = this.nativeSortExprs
+    val nativePartitions = inputRDD.partitions.map { inputPartition =>
+      NativePartition[Partition](inputPartition.index, inputPartition)
+    }
 
     new NativeRDD(
       sparkContext,
       metrics = SparkMetricNode(metrics, inputRDD.metrics :: Nil),
-      inputRDD.partitions,
+      nativePartitions.toArray,
       inputRDD.partitioner,
       new OneToOneDependency(inputRDD) :: Nil,
       rddShuffleReadFull = false,
       (partition, taskContext) => {
-        val inputPartition = inputRDD.partitions(partition.index)
+        val inputPartition = NativePartition.unwrap(partition)
         val nativeTakeOrderedExec = SortExecNode
           .newBuilder()
           .setInput(inputRDD.nativePlan(inputPartition, taskContext))
