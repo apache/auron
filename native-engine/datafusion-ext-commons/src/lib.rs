@@ -13,8 +13,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use auron_jni_bridge::conf::{
-    BATCH_SIZE, IntConf, SUGGESTED_BATCH_MEM_SIZE, SUGGESTED_BATCH_MEM_SIZE_KWAY_MERGE,
+use auron_jni_bridge::{
+    conf::{
+        BATCH_SIZE, IntConf, SPILL_NUM_BUCKETS, SUGGESTED_BATCH_MEM_SIZE,
+        SUGGESTED_BATCH_MEM_SIZE_KWAY_MERGE,
+    },
+    is_jni_bridge_inited,
 };
 use once_cell::sync::OnceCell;
 use smallvec::SmallVec;
@@ -84,6 +88,23 @@ macro_rules! downcast_any_dyn {
 pub fn batch_size() -> usize {
     static CACHED_BATCH_SIZE: OnceCell<usize> = OnceCell::new();
     *CACHED_BATCH_SIZE.get_or_init(|| BATCH_SIZE.value().unwrap_or(10000) as usize)
+}
+
+pub fn spill_num_buckets() -> usize {
+    static NUM_BUCKETS: OnceCell<usize> = OnceCell::new();
+    if !is_jni_bridge_inited() {
+        return 4096;
+    }
+    *NUM_BUCKETS.get_or_init(|| {
+        let num_buckets = SPILL_NUM_BUCKETS
+            .value()
+            .expect("error reading auron.spill.numBuckets");
+        assert!(
+            (1..=i32::from(u16::MAX) + 1).contains(&num_buckets),
+            "auron.spill.numBuckets must be between 1 and 65536"
+        );
+        num_buckets as usize
+    })
 }
 
 pub fn suggested_batch_mem_size() -> usize {
