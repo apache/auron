@@ -69,7 +69,8 @@ case class NativePaimonV2TableScanExec(basedScan: BatchScanExec, plan: PaimonSca
   private lazy val fileSizes: Map[String, Long] =
     files.map(f => f.filePath -> f.fileSize).toMap
 
-  private lazy val nativeFileSchema: pb.Schema = NativeConverters.convertSchema(fileSchema)
+  private lazy val nativeFileSchema: pb.Schema =
+    NativeConverters.convertSchema(fileSchema, plan.fieldIdsByName)
   private lazy val nativePartitionSchema: pb.Schema =
     NativeConverters.convertSchema(partitionSchema)
 

@@ -845,8 +845,8 @@ message Field {
   bool nullable = 3;
   // for complex data types like structs, unions
   repeated Field children = 4;
-  // Iceberg/Parquet field id. Zero means unset.
-  int32 field_id = 5;
+  // Parquet field ID. An absent ID allows name-based matching.
+  optional int32 field_id = 5;
 }
 
 message FixedSizeBinary {
