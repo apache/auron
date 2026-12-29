@@ -21,17 +21,17 @@ import java.text.SimpleDateFormat
 import scala.util.Try
 
 import org.apache.spark.SparkConf
-import org.apache.spark.sql.{AuronQueryTest, DataFrame, Row}
+import org.apache.spark.sql.{AuronQueryTest, DataFrame, Encoders, Row}
 import org.apache.spark.sql.auron.NativeConverters
-import org.apache.spark.sql.catalyst.expressions.{Alias, FromUnixTime, GetJsonObject, Literal}
+import org.apache.spark.sql.catalyst.expressions.{Alias, Explode, FromUnixTime, GetArrayStructFields, GetJsonObject, Literal}
 import org.apache.spark.sql.execution.ProjectExec
-import org.apache.spark.sql.execution.auron.plan.NativeProjectBase
+import org.apache.spark.sql.execution.auron.plan.{NativeFilterBase, NativeGenerateBase, NativeProjectBase}
 import org.apache.spark.sql.functions.{col, split}
 import org.apache.spark.sql.internal.SQLConf
 
 import org.apache.auron.util.{AuronTestUtils, SparkVersionUtil}
 
-class AuronFunctionSuite extends AuronQueryTest with BaseAuronSQLSuite {
+class AuronFunctionSuite extends AuronQueryTest with BaseAuronSQLSuite with AuronSQLTestHelper {
 
   test("get_json_object with scalar subquery inputs") {
     withSQLConf(
@@ -526,6 +526,98 @@ class AuronFunctionSuite extends AuronQueryTest with BaseAuronSQLSuite {
           val df = checkSparkAnswerAndOperator(query)
           assertNativeSizes(df, Seq(true, false))
           checkAnswer(sql(query), Seq(Row(1, 3, 3), Row(2, 0, 0), Row(3, -1, null), Row(4, 2, 2)))
+        }
+      }
+    }
+  }
+
+  private def assertNativeArrayStructFields(df: DataFrame, expected: Int): Unit = {
+    val exprs = collect(df.queryExecution.executedPlan) {
+      case p @ (_: NativeProjectBase | _: NativeFilterBase | _: NativeGenerateBase) =>
+        p.expressions
+    }.flatten
+      .map {
+        case Alias(child, _) => child
+        case Explode(child) => child
+        case expr => expr
+      }
+      .filter(_.find(_.isInstanceOf[GetArrayStructFields]).isDefined)
+    assert(exprs.size == expected)
+    exprs.foreach { expr =>
+      val converted = NativeConverters.convertExpr(expr).toString
+      assert(converted.contains("get_indexed_field_expr"))
+      assert(!converted.contains("spark_udf_wrapper_expr"))
+    }
+  }
+
+  test("field access on array of structs") {
+    withTable("t1") {
+      val schema =
+        """id int,
+          |events array<struct<
+          |  user_id: bigint, amount: double, name: string, bin: binary,
+          |  user: struct<id: int>, tags: array<string>, attrs: map<string, int>>>,
+          |s struct<events: array<struct<user_id: bigint, amount: double>>>
+          |""".stripMargin
+      val rows = Seq(
+        """{"id": 1, "events": [
+          |  {"user_id": 1, "amount": 1.5, "name": "a", "bin": "AQ==", "user": {"id": 10},
+          |   "tags": ["x", null], "attrs": {"k": 1}},
+          |  null,
+          |  {"user_id": null, "amount": 2.5, "name": null, "user": {"id": null}, "tags": []},
+          |  {"user_id": 2}],
+          | "s": {"events": [{"user_id": 3, "amount": 3.5}, null]}}""".stripMargin
+          .replace("\n", ""),
+        """{"id": 2, "events": [], "s": {"events": []}}""",
+        """{"id": 3, "events": null, "s": null}""",
+        """{"id": 4, "events": [null], "s": {"events": null}}""")
+      spark.read
+        .schema(schema)
+        .json(spark.createDataset(rows)(Encoders.STRING))
+        .write
+        .format("parquet")
+        .saveAsTable("t1")
+
+      for (pruning <- Seq("true", "false")) {
+        withSQLConf("spark.sql.optimizer.nestedSchemaPruning.enabled" -> pruning) {
+          Seq(
+            "select id, events.user_id, events.amount from t1" -> 2,
+            "select id, events.attrs from t1" -> 1,
+            "select id, events.name, events.bin, events.user, events.tags from t1" -> 4,
+            "select id, events.user.id, s.events.user_id from t1" -> 2,
+            "select id, size(events.user_id) from t1" -> 1,
+            "select id from t1 where array_contains(events.user_id, 2L)" -> 1).foreach {
+            case (query, expected) =>
+              assertNativeArrayStructFields(checkSparkAnswerAndOperator(query), expected)
+          }
+        }
+      }
+
+      val df = checkSparkAnswerAndOperator(
+        "select 1 as one from t1 lateral view explode(events) e as event")
+      // Spark 3.3+ explodes only the smallest field when the exploded values are unused,
+      // and also filters on it.
+      if (SparkVersionUtil.SPARK_RUNTIME_VERSION >= "3.3") {
+        assertNativeArrayStructFields(df, 2)
+      }
+    }
+  }
+
+  test("parquet row filter on field of pruned array of structs") {
+    withTable("t1") {
+      sql("create table t1(id int, events array<struct<a: bigint, b: bigint>>) using parquet")
+      sql("""insert into t1 values
+          |  (1, array(named_struct('a', 1L, 'b', 2L))),
+          |  (2, array(named_struct('a', 2L, 'b', 1L))),
+          |  (3, array(named_struct('a', 3L, 'b', 3L))),
+          |  (null, array(named_struct('a', 4L, 'b', 4L)))
+          |""".stripMargin)
+
+      // Native code reads this option from SparkEnv, so withSQLConf has no effect on it.
+      withSparkConf("spark.auron.parquet.enable.pageFiltering" -> "true") {
+        withSQLConf("spark.sql.optimizer.nestedSchemaPruning.enabled" -> "true") {
+          checkSparkAnswerAndOperator(
+            "select id from t1 where id is null or array_contains(events.b, 2L)")
         }
       }
     }

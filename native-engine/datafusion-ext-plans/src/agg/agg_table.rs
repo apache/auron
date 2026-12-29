@@ -39,6 +39,7 @@ use datafusion_ext_commons::{
     batch_size, compute_suggested_batch_size_for_kway_merge,
     compute_suggested_batch_size_for_output, df_execution_err, downcast_any,
     io::{read_bytes_slice, read_len, write_len},
+    spill_num_buckets,
 };
 use futures::lock::Mutex;
 use once_cell::sync::OnceCell;
@@ -243,7 +244,7 @@ impl AggTable {
 
         // create a radix tournament tree to do the merging
         // the mem-table and at least one spill should be in the tree
-        let num_spill_buckets = self.agg_ctx.num_spill_buckets(0);
+        let num_spill_buckets = spill_num_buckets();
         let mut cursors: RadixQueue<RecordsSpillCursor> =
             RadixQueue::new(cursors, num_spill_buckets);
         assert!(cursors.len() > 0);
@@ -557,7 +558,7 @@ impl HashingData {
             compute_suggested_batch_size_for_kway_merge(self.mem_used(), self.num_records());
 
         // sort all records using radix sort on hashcodes of keys
-        let num_spill_buckets = self.agg_ctx.num_spill_buckets(self.mem_used());
+        let num_spill_buckets = spill_num_buckets();
         let key_rows = self.agg_ctx.key_set_into_owned_rows(self.map.take_keys())?;
         let mut acc_table = self.acc_table;
         let mut entries = key_rows
@@ -651,7 +652,7 @@ impl MergingData {
         let num_rows = batch.num_rows();
         let num_entries_old = self.entries.len();
         let batch_idx = self.key_rows.len();
-        let num_spill_buckets = self.agg_ctx.num_spill_buckets(0);
+        let num_spill_buckets = spill_num_buckets();
 
         // update acc table
         // self.acc_table.resize(num_entries_old + num_rows);
@@ -684,7 +685,7 @@ impl MergingData {
     fn try_into_spill(self, spill: &mut Box<dyn Spill>, spill_idx: usize) -> Result<()> {
         let bucket_batch_size =
             compute_suggested_batch_size_for_kway_merge(self.mem_used(), self.num_records());
-        let num_spill_buckets = self.agg_ctx.num_spill_buckets(self.mem_used());
+        let num_spill_buckets = spill_num_buckets();
         let mut entries = self.entries;
         entries.shrink_to_fit();
 
@@ -820,7 +821,7 @@ impl<'a> RecordsSpillCursor<'a> {
     }
 
     fn has_next_bucket(&self) -> bool {
-        self.cur_bucket_idx < self.agg_ctx.num_spill_buckets(0)
+        self.cur_bucket_idx < spill_num_buckets()
     }
 
     fn read_bucket(&mut self) -> Result<(AccTable, Vec<OwnedKey>)> {
