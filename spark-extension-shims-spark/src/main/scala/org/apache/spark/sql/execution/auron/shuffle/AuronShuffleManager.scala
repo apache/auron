@@ -70,13 +70,34 @@ class AuronShuffleManager(conf: SparkConf) extends ShuffleManager with Logging {
     if (isArrowShuffle(handle)) {
       val baseShuffleHandle = handle.asInstanceOf[BaseShuffleHandle[K, _, C]]
 
+      // NOTE: Auron's native shuffle read path (NativeShuffleExchangeBase.doExecuteNative())
+      // bypasses Spark's standard ShuffledRowRDD.compute() and instead builds the reader from a
+      // `shuffleHandle` reference captured inside a long-lived native-plan closure. By the time
+      // that closure is actually (re-)serialized/executed on the reduce side, the mutable
+      // `_shuffleMergeFinalized` flag on the captured ShuffleDependency object can still reflect
+      // a pre-finalize snapshot even though the driver already finished finalizing the merge
+      // (DAGScheduler.finalizeShuffleMerge/markShuffleMergeFinalized runs asynchronously and
+      // well after the stage-100-style "finalizing the shuffle merge" log line). Relying on
+      // `isShuffleMergeFinalizedMarked`/`shuffleMergeFinalized` here as the gatekeeper therefore
+      // silently and permanently falls back to plain fetch for the whole task, even when the
+      // merge has long completed (observed: shuffleMergedFetchFallbackCount stays 0 along with
+      // all other merged-* metrics, i.e. the merge-aware path is never even attempted).
+      //
+      // `shuffleMergeAllowed` is decided once when the ShuffleDependency is constructed (purely
+      // from static config via canShuffleMergeBeEnabled()) and does not suffer from this
+      // staleness. Gate on it instead, and let MapOutputTracker.getPushBasedShuffleMapSizesByExecutorId
+      // do the real, live (RPC-backed) check of whatever merge state currently exists on the
+      // driver: MapOutputTracker.convertMapStatuses() already gracefully falls back to unmerged
+      // blocks per-partition whenever merge results are absent or incomplete, so always
+      // attempting the merge-aware path whenever push-based shuffle was allowed is safe.
       @sparkver("3.2")
-      def shuffleMergeFinalized = baseShuffleHandle.dependency.shuffleMergeFinalized
+      def shuffleMergeAllowed: Boolean = baseShuffleHandle.dependency.shuffleMergeEnabled
+
       @sparkver("3.3 / 3.4 / 3.5 / 4.0 / 4.1 / 4.2")
-      def shuffleMergeFinalized = baseShuffleHandle.dependency.isShuffleMergeFinalizedMarked
+      def shuffleMergeAllowed: Boolean = baseShuffleHandle.dependency.shuffleMergeAllowed
 
       val (blocksByAddress, canEnableBatchFetch) =
-        if (shuffleMergeFinalized) {
+        if (shuffleMergeAllowed) {
           val res = SparkEnv.get.mapOutputTracker.getPushBasedShuffleMapSizesByExecutorId(
             handle.shuffleId,
             startMapIndex,

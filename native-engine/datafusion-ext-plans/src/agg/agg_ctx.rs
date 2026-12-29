@@ -29,7 +29,7 @@ use auron_jni_bridge::{
     conf::{BooleanConf, DoubleConf, IntConf},
 };
 use datafusion::{common::Result, physical_expr::PhysicalExprRef};
-use datafusion_ext_commons::{SliceAsRawBytes, downcast_any, suggested_batch_mem_size};
+use datafusion_ext_commons::{SliceAsRawBytes, downcast_any};
 use once_cell::sync::OnceCell;
 use parking_lot::Mutex;
 
@@ -74,7 +74,6 @@ pub struct AggContext {
     pub partial_skipping_skip_spill: bool,
     pub is_expand_agg: bool,
     pub agg_expr_evaluator: CachedExprsEvaluator,
-    pub num_spill_buckets: OnceCell<usize>,
     pub udaf_mem_tracker: OnceCell<SparkUDAFMemTracker>,
 }
 
@@ -249,7 +248,6 @@ impl AggContext {
             partial_skipping_min_rows,
             partial_skipping_skip_spill,
             is_expand_agg,
-            num_spill_buckets: Default::default(),
             udaf_mem_tracker: Default::default(),
         })
     }
@@ -745,12 +743,6 @@ impl AggContext {
             .record_output(output_batch.num_rows());
         sender.send(output_batch).await;
         return Ok(());
-    }
-
-    pub fn num_spill_buckets(&self, mem_size: usize) -> usize {
-        *self
-            .num_spill_buckets
-            .get_or_init(|| (mem_size / suggested_batch_mem_size() / 2).max(16))
     }
 
     pub fn get_udaf_mem_tracker(&self) -> Option<&SparkUDAFMemTracker> {

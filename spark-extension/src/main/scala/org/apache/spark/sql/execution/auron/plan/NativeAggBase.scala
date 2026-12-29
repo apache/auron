@@ -93,6 +93,9 @@ abstract class NativeAggBase(
     Map(
       "hashing_time" -> SQLMetrics.createNanoTimingMetric(sparkContext, "Native.hashing_time")) ++
     Map(
+      "aggregating_time" -> SQLMetrics
+        .createNanoTimingMetric(sparkContext, "Native.aggregating_time")) ++
+    Map(
       "merging_time" -> SQLMetrics.createNanoTimingMetric(sparkContext, "Native.merging_time")) ++
     Map("output_time" -> SQLMetrics.createNanoTimingMetric(sparkContext, "Native.output_time"))
 

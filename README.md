@@ -135,6 +135,13 @@ scalar `initial-default` values when a field ID is absent from a file. For files
 neither field IDs nor a name mapping, the reader uses Iceberg's positional field IDs.
 A NULL stored in the file is preserved.
 
+The Auron tab and driver logs explain when a selected data file has associated
+delete files that prevent a native Iceberg snapshot scan. Auron checks for
+delete files before checking for mixed data file formats. When mixed formats
+cause a snapshot or changelog scan to fall back, the reason lists those
+formats. A partition filter that selects only one format can still allow a
+native snapshot scan.
+
 ## Native conversion diagnostics in the Spark UI
 
 After configuring Auron as described above, enable the Spark UI and Auron tab

@@ -30,6 +30,12 @@ thread_local! {
     pub static THREAD_JNIENV: once_cell::unsync::Lazy<JNIEnv<'static>> =
         once_cell::unsync::Lazy::new(|| {
             let jvm = &JavaClasses::get().jvm;
+            // If the thread is already attached, return its env without changing it. This keeps the
+            // thread's context class loader instead of overwriting it with the one captured by
+            // JavaClasses::init during JNI initialization.
+            if let Ok(env) = jvm.get_env() {
+                return env;
+            }
             let env = jvm
                 .attach_current_thread_permanently()
                 .expect("JVM cannot attach current thread");

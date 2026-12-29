@@ -42,3 +42,10 @@ serde_json = { workspace = true }
 sonic-rs = { workspace = true }
 chrono = "0.4.45"
 chrono-tz = "0.10.4"
+
+[dev-dependencies]
+criterion = { workspace = true }
+
+[[bench]]
+name = "get_json_object"
+harness = false

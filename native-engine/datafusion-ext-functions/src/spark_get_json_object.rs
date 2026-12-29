@@ -13,6 +13,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+mod projection;
+
 use std::{any::Any, borrow::Cow, fmt::Debug, sync::Arc};
 
 use arrow::{
@@ -30,6 +32,7 @@ use datafusion::{
     physical_plan::ColumnarValue,
 };
 use datafusion_ext_commons::{arrow::ffi::export_ffi_array, downcast_any, uda::UserDefinedArray};
+use projection::{BatchProjection, JsonProjection, ProjectedJson};
 use sonic_rs::{JsonContainerTrait, JsonValueTrait};
 
 /// implement hive/spark's UDFGetJson
@@ -79,12 +82,23 @@ pub fn spark_get_json_object(args: &[ColumnarValue]) -> Result<ColumnarValue> {
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub struct SparkParseJson {
     signature: Signature,
+    projection: Option<JsonProjection>,
 }
 
 impl Default for SparkParseJson {
     fn default() -> Self {
         Self {
             signature: Signature::exact(vec![DataType::Utf8], Volatility::Volatile),
+            projection: None,
+        }
+    }
+}
+
+impl SparkParseJson {
+    pub fn with_paths(paths: &[&str]) -> Self {
+        Self {
+            projection: JsonProjection::from_paths(paths),
+            ..Self::default()
         }
     }
 }
@@ -103,7 +117,7 @@ impl ScalarUDFImpl for SparkParseJson {
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        let parsed = spark_parse_json(&args.args)?;
+        let parsed = parse_json(&args.args, self.projection.as_ref())?;
         if matches!(&args.args[0], ColumnarValue::Scalar(_)) && args.number_rows != 1 {
             // Opaque JSON objects cannot become Binary scalars. Share the single
             // parsed value across the batch so DataFusion need not scalarize it.
@@ -119,41 +133,60 @@ impl ScalarUDFImpl for SparkParseJson {
 }
 
 pub fn spark_parse_json(args: &[ColumnarValue]) -> Result<ColumnarValue> {
+    parse_json(args, None)
+}
+
+fn parse_json(
+    args: &[ColumnarValue],
+    projection: Option<&JsonProjection>,
+) -> Result<ColumnarValue> {
     let json_string_array = args[0].clone().into_array(1)?;
 
-    let json_strings = json_string_array
-        .as_any()
-        .downcast_ref::<StringArray>()
-        .expect("Expected a StringArray");
+    // StringArray clones share the Arrow buffers. Projected rows keep this
+    // single array alive while their ranges are used across filters and
+    // projections.
+    let json_strings = Arc::new(json_string_array.as_string::<i32>().clone());
     let fallback_enabled = conf::PARSE_JSON_ERROR_FALLBACK.value().unwrap_or(false);
 
-    let json_values: Vec<Option<Arc<dyn Any + Send + Sync + 'static>>> = json_strings
-        .iter()
-        .map(|s| {
-            s.and_then(|s| {
-                // first try parsing with sonic-rs and fail-backing to serde-json
-                if s.is_empty() {
-                    None
-                } else if let Ok(v) = sonic_rs::from_str::<sonic_rs::Value>(s) {
-                    let v: Arc<dyn Any + Send + Sync> = Arc::new(ParsedJsonValue::Sonic(v));
-                    Some(v)
-                } else if let Ok(v) = serde_json::from_str::<serde_json::Value>(s) {
-                    let v: Arc<dyn Any + Send + Sync> = Arc::new(ParsedJsonValue::SerdeJson(v));
-                    Some(v)
-                } else if fallback_enabled {
-                    let v: Arc<dyn Any + Send + Sync> =
-                        Arc::new(ParsedJsonValue::Fallback(s.to_owned()));
-                    Some(v)
-                } else {
-                    None
-                }
-            })
+    let mut batch_projection = BatchProjection::new(projection);
+    let json_values: Vec<Option<Arc<dyn Any + Send + Sync + 'static>>> = (0..json_strings.len())
+        .map(|row| {
+            let parsed =
+                parse_json_row(&json_strings, row, &mut batch_projection, fallback_enabled)?;
+            Some(Arc::new(parsed) as Arc<dyn Any + Send + Sync>)
         })
         .collect();
 
     Ok(ColumnarValue::Array(Arc::new(
         UserDefinedArray::from_items(DataType::Binary, json_values),
     )))
+}
+
+fn parse_json_row(
+    source: &Arc<StringArray>,
+    row: usize,
+    projection: &mut BatchProjection,
+    fallback_enabled: bool,
+) -> Option<ParsedJsonValue> {
+    if source.is_null(row) {
+        return None;
+    }
+    let s = source.value(row);
+    if s.is_empty() {
+        return None;
+    }
+    if let Some(value) = projection.parse(source, row) {
+        return Some(ParsedJsonValue::Projected(value));
+    }
+    if let Ok(value) = sonic_rs::from_str(s) {
+        Some(ParsedJsonValue::Sonic(value))
+    } else if let Ok(value) = serde_json::from_str(s) {
+        Some(ParsedJsonValue::SerdeJson(value))
+    } else if fallback_enabled {
+        Some(ParsedJsonValue::Fallback(s.to_owned()))
+    } else {
+        None
+    }
 }
 
 pub fn spark_get_parsed_json_object(args: &[ColumnarValue]) -> Result<ColumnarValue> {
@@ -198,6 +231,14 @@ pub fn spark_get_parsed_json_object(args: &[ColumnarValue]) -> Result<ColumnarVa
                 .downcast_ref::<ParsedJsonValue>()
                 .expect("Expected a ParsedJsonValue");
             match json_value {
+                ParsedJsonValue::Projected(value) => match value.get(path_string) {
+                    Ok(result) => result,
+                    Err(_) => evaluator
+                        .evaluate(value.source())
+                        .ok()
+                        .flatten()
+                        .map(Cow::Owned),
+                },
                 ParsedJsonValue::SerdeJson(v) => evaluator
                     .evaluate_with_value_serde_json(v)
                     .ok()
@@ -234,6 +275,12 @@ pub fn spark_get_parsed_json_simple_field(
                 .downcast_ref::<ParsedJsonValue>()
                 .expect("Expected a ParsedJsonValue");
             match json_value {
+                ParsedJsonValue::Projected(value) => {
+                    let object = sonic_rs::from_str::<sonic_rs::Value>(value.source()).ok()?;
+                    sonic_value_to_string(object.as_object()?.get(field)?)
+                        .ok()?
+                        .map(Cow::Owned)
+                }
                 ParsedJsonValue::SerdeJson(v) => v
                     .as_object()
                     .and_then(|object| object.get(field))
@@ -306,6 +353,7 @@ fn parse_fallback(json_path: &str, json_array: &UserDefinedArray) -> Result<Stri
 enum ParsedJsonValue {
     SerdeJson(serde_json::Value),
     Sonic(sonic_rs::Value),
+    Projected(ProjectedJson),
     Fallback(String),
 }
 

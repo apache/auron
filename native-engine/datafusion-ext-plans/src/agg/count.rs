@@ -102,7 +102,7 @@ impl Agg for AggCount {
                     if acc_idx >= accs.values.len() {
                         accs.values.push(1);
                     } else {
-                        accs.values[acc_idx] += 1;
+                        *accs.raw_value_mut(acc_idx) += 1;
                     }
                 }
             }
@@ -116,7 +116,7 @@ impl Agg for AggCount {
                     if acc_idx >= accs.values.len() {
                         accs.values.push(add);
                     } else {
-                        accs.values[acc_idx] += add;
+                        *accs.raw_value_mut(acc_idx) += add;
                     }
                 }
             }
@@ -137,10 +137,11 @@ impl Agg for AggCount {
 
         idx_for_zipped! {
             ((acc_idx, merging_acc_idx) in (acc_idx, merging_acc_idx)) => {
+                let merging_value = merging_accs.raw_value(merging_acc_idx);
                 if acc_idx < accs.values.len() {
-                    accs.values[acc_idx] += merging_accs.values[merging_acc_idx];
+                    *accs.raw_value_mut(acc_idx) += merging_value;
                 } else {
-                    accs.values.push(merging_accs.values[merging_acc_idx]);
+                    accs.values.push(merging_value);
                 }
             }
         }
@@ -158,6 +159,16 @@ impl Agg for AggCount {
 
 pub struct AccCountColumn {
     pub values: Vec<i64>,
+}
+
+impl AccCountColumn {
+    pub fn raw_value(&self, idx: usize) -> i64 {
+        unsafe { *self.values.get_unchecked(idx) }
+    }
+
+    pub fn raw_value_mut(&mut self, idx: usize) -> &mut i64 {
+        unsafe { self.values.get_unchecked_mut(idx) }
+    }
 }
 
 impl AccColumn for AccCountColumn {

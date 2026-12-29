@@ -51,7 +51,7 @@ use datafusion_ext_commons::{
 use jni::objects::{GlobalRef, JObject};
 use once_cell::sync::OnceCell;
 
-use crate::common::execution_context::ExecutionContext;
+use crate::common::{execution_context::ExecutionContext, timer_helper::TimerHelper};
 
 #[derive(Debug, Clone)]
 pub struct IpcReaderExec {
@@ -134,21 +134,7 @@ impl ExecutionPlan for IpcReaderExec {
         context: Arc<TaskContext>,
     ) -> Result<SendableRecordBatchStream> {
         let exec_ctx = ExecutionContext::new(context, partition, self.schema(), &self.metrics);
-        let elapsed_compute = exec_ctx.baseline_metrics().elapsed_compute().clone();
-        let _timer = elapsed_compute.timer();
-
-        let blocks_provider = jni_call_static!(
-            JniBridge.getResource(
-                jni_new_string!(&self.ipc_provider_resource_id)?.as_obj()
-            ) -> JObject
-        )?;
-        assert!(!blocks_provider.as_obj().is_null());
-
-        let blocks_local = jni_call!(ScalaFunction0(blocks_provider.as_obj()).apply() -> JObject)?;
-        assert!(!blocks_local.as_obj().is_null());
-
-        let blocks = jni_new_global_ref!(blocks_local.as_obj())?;
-        read_ipc(blocks, exec_ctx.clone())
+        read_ipc(self.ipc_provider_resource_id.clone(), exec_ctx)
     }
 
     fn metrics(&self) -> Option<MetricsSet> {
@@ -157,7 +143,7 @@ impl ExecutionPlan for IpcReaderExec {
 }
 
 fn read_ipc(
-    blocks: GlobalRef,
+    ipc_provider_resource_id: String,
     exec_ctx: Arc<ExecutionContext>,
 ) -> Result<SendableRecordBatchStream> {
     let size_counter = exec_ctx.register_counter_metric("size");
@@ -168,7 +154,22 @@ fn read_ipc(
             sender.exclude_time(exec_ctx.baseline_metrics().elapsed_compute());
             log::info!("start ipc reading");
 
-            let _timer = exec_ctx.baseline_metrics().elapsed_compute().timer();
+            let elapsed_compute = exec_ctx.baseline_metrics().elapsed_compute().clone();
+            let _timer = elapsed_compute.timer();
+            let blocks = {
+                let blocks_provider = jni_call_static!(
+                    JniBridge.getResource(
+                        jni_new_string!(&ipc_provider_resource_id)?.as_obj()
+                    ) -> JObject
+                )?;
+                assert!(!blocks_provider.as_obj().is_null());
+
+                let blocks_local =
+                    jni_call!(ScalaFunction0(blocks_provider.as_obj()).apply() -> JObject)?;
+                assert!(!blocks_local.as_obj().is_null());
+
+                jni_new_global_ref!(blocks_local.as_obj())?
+            };
             let mut coalescer =
                 BatchCoalescer::new_with_default_batch_size(exec_ctx.output_schema());
 
@@ -184,30 +185,37 @@ fn read_ipc(
 
             while let Some(block) = {
                 let blocks = blocks.clone();
-                tokio::task::spawn_blocking(move || {
-                    if jni_call!(ScalaIterator(blocks.as_obj()).hasNext() -> bool)? {
-                        let block = jni_call!(ScalaIterator(blocks.as_obj()).next() -> JObject)?;
-                        return Ok(Some(jni_new_global_ref!(block.as_obj())?));
-                    }
-                    Ok::<_, DataFusionError>(None)
-                })
-                .await
-                .expect("tokio spawn_blocking error")?
+                let blocking_time = elapsed_compute.clone();
+                elapsed_compute
+                    .exclude_timer_async(tokio::task::spawn_blocking(move || {
+                        let _timer = blocking_time.timer();
+                        if jni_call!(ScalaIterator(blocks.as_obj()).hasNext() -> bool)? {
+                            let block =
+                                jni_call!(ScalaIterator(blocks.as_obj()).next() -> JObject)?;
+                            return Ok(Some(jni_new_global_ref!(block.as_obj())?));
+                        }
+                        Ok::<_, DataFusionError>(None)
+                    }))
+                    .await
+                    .expect("tokio spawn_blocking error")?
             } {
                 // get ipc reader
                 let block_cloned = block.clone();
-                let mut reader = tokio::task::spawn_blocking(|| {
-                    let block = block_cloned;
-                    if jni_call!(AuronBlockObject(block.as_obj()).hasFileSegment() -> bool)? {
-                        return get_file_reader(block.as_obj());
-                    }
-                    if jni_call!(AuronBlockObject(block.as_obj()).hasByteBuffer() -> bool)? {
-                        return get_byte_buffer_reader(block.as_obj());
-                    }
-                    get_channel_reader(block.as_obj())
-                })
-                .await
-                .expect("tokio spawn_blocking error")?;
+                let blocking_time = elapsed_compute.clone();
+                let mut reader = elapsed_compute
+                    .exclude_timer_async(tokio::task::spawn_blocking(move || {
+                        let _timer = blocking_time.timer();
+                        let block = block_cloned;
+                        if jni_call!(AuronBlockObject(block.as_obj()).hasFileSegment() -> bool)? {
+                            return get_file_reader(block.as_obj());
+                        }
+                        if jni_call!(AuronBlockObject(block.as_obj()).hasByteBuffer() -> bool)? {
+                            return get_byte_buffer_reader(block.as_obj());
+                        }
+                        get_channel_reader(block.as_obj())
+                    }))
+                    .await
+                    .expect("tokio spawn_blocking error")?;
 
                 while let Some((num_rows, cols)) =
                     reader.read_batch(&exec_ctx.output_schema()).or_else(|e| {

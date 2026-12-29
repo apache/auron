@@ -39,6 +39,7 @@ use datafusion_ext_commons::{
     batch_size, compute_suggested_batch_size_for_kway_merge,
     compute_suggested_batch_size_for_output, df_execution_err, downcast_any,
     io::{read_bytes_slice, read_len, write_len},
+    spill_num_buckets,
 };
 use futures::lock::Mutex;
 use once_cell::sync::OnceCell;
@@ -78,6 +79,7 @@ pub struct AggTable {
 impl AggTable {
     pub fn try_new(agg_ctx: Arc<AggContext>, exec_ctx: Arc<ExecutionContext>) -> Result<Self> {
         let hashing_time = exec_ctx.register_timer_metric("hashing_time");
+        let aggregating_time = exec_ctx.register_timer_metric("aggregating_time");
         let merging_time = exec_ctx.register_timer_metric("merging_time");
         let output_time = exec_ctx.register_timer_metric("output_time");
         Ok(Self {
@@ -88,6 +90,7 @@ impl AggTable {
                 exec_ctx.clone(),
                 true,
                 hashing_time.clone(),
+                aggregating_time.clone(),
                 merging_time.clone(),
             )?),
             spills: Mutex::default(),
@@ -241,7 +244,7 @@ impl AggTable {
 
         // create a radix tournament tree to do the merging
         // the mem-table and at least one spill should be in the tree
-        let num_spill_buckets = self.agg_ctx.num_spill_buckets(0);
+        let num_spill_buckets = spill_num_buckets();
         let mut cursors: RadixQueue<RecordsSpillCursor> =
             RadixQueue::new(cursors, num_spill_buckets);
         assert!(cursors.len() > 0);
@@ -388,6 +391,7 @@ pub struct InMemTable {
     exec_ctx: Arc<ExecutionContext>,
     data: InMemData,
     hashing_time: Time,
+    aggregating_time: Time,
     merging_time: Time,
 }
 
@@ -398,18 +402,24 @@ impl InMemTable {
         exec_ctx: Arc<ExecutionContext>,
         is_hashing: bool,
         hashing_time: Time,
+        aggregating_time: Time,
         merging_time: Time,
     ) -> Result<Self> {
         Ok(Self {
             id,
             data: if is_hashing {
-                InMemData::Hashing(HashingData::try_new(agg_ctx.clone(), hashing_time.clone())?)
+                InMemData::Hashing(HashingData::try_new(
+                    agg_ctx.clone(),
+                    hashing_time.clone(),
+                    aggregating_time.clone(),
+                )?)
             } else {
                 InMemData::Merging(MergingData::try_new(agg_ctx.clone(), merging_time.clone())?)
             },
             agg_ctx,
             exec_ctx,
             hashing_time,
+            aggregating_time,
             merging_time,
         })
     }
@@ -419,6 +429,7 @@ impl InMemTable {
         let task_ctx = self.exec_ctx.clone();
         let id = self.id + 1;
         let hashing_time = self.hashing_time.clone();
+        let aggregating_time = self.aggregating_time.clone();
         let merging_time = self.merging_time.clone();
 
         if let Some(udaf_mem_tracker) = agg_ctx.get_udaf_mem_tracker() {
@@ -432,6 +443,7 @@ impl InMemTable {
                 task_ctx,
                 is_hashing,
                 hashing_time,
+                aggregating_time,
                 merging_time,
             )?,
         ))
@@ -477,10 +489,15 @@ pub struct HashingData {
     map: Box<dyn AggHashMap>,
     num_input_records: usize,
     hashing_time: Time,
+    aggregating_time: Time,
 }
 
 impl HashingData {
-    fn try_new(agg_ctx: Arc<AggContext>, hashing_time: Time) -> Result<Self> {
+    fn try_new(
+        agg_ctx: Arc<AggContext>,
+        hashing_time: Time,
+        aggregating_time: Time,
+    ) -> Result<Self> {
         let acc_table = agg_ctx.create_acc_table(0);
         for acc in acc_table.cols() {
             if let Ok(udaf_column) = downcast_any!(acc, AccUDAFBufferRowsColumn) {
@@ -495,6 +512,7 @@ impl HashingData {
             num_input_records: 0,
             agg_ctx,
             hashing_time,
+            aggregating_time,
         })
     }
 
@@ -518,14 +536,15 @@ impl HashingData {
     }
 
     fn update_batch(&mut self, batch: RecordBatch) -> Result<()> {
-        let _timer = self.hashing_time.timer();
-
         let num_rows = batch.num_rows();
         self.num_input_records += num_rows;
 
-        let record_indices = self
-            .agg_ctx
-            .upsert_batch_to_map(self.map.as_mut(), &batch)?;
+        let record_indices = {
+            let _timer = self.hashing_time.timer();
+            self.agg_ctx
+                .upsert_batch_to_map(self.map.as_mut(), &batch)?
+        };
+        let _timer = self.aggregating_time.timer();
         self.agg_ctx.update_batch_to_acc_table(
             &batch,
             &mut self.acc_table,
@@ -539,7 +558,7 @@ impl HashingData {
             compute_suggested_batch_size_for_kway_merge(self.mem_used(), self.num_records());
 
         // sort all records using radix sort on hashcodes of keys
-        let num_spill_buckets = self.agg_ctx.num_spill_buckets(self.mem_used());
+        let num_spill_buckets = spill_num_buckets();
         let key_rows = self.agg_ctx.key_set_into_owned_rows(self.map.take_keys())?;
         let mut acc_table = self.acc_table;
         let mut entries = key_rows
@@ -633,7 +652,7 @@ impl MergingData {
         let num_rows = batch.num_rows();
         let num_entries_old = self.entries.len();
         let batch_idx = self.key_rows.len();
-        let num_spill_buckets = self.agg_ctx.num_spill_buckets(0);
+        let num_spill_buckets = spill_num_buckets();
 
         // update acc table
         // self.acc_table.resize(num_entries_old + num_rows);
@@ -666,7 +685,7 @@ impl MergingData {
     fn try_into_spill(self, spill: &mut Box<dyn Spill>, spill_idx: usize) -> Result<()> {
         let bucket_batch_size =
             compute_suggested_batch_size_for_kway_merge(self.mem_used(), self.num_records());
-        let num_spill_buckets = self.agg_ctx.num_spill_buckets(self.mem_used());
+        let num_spill_buckets = spill_num_buckets();
         let mut entries = self.entries;
         entries.shrink_to_fit();
 
@@ -802,7 +821,7 @@ impl<'a> RecordsSpillCursor<'a> {
     }
 
     fn has_next_bucket(&self) -> bool {
-        self.cur_bucket_idx < self.agg_ctx.num_spill_buckets(0)
+        self.cur_bucket_idx < spill_num_buckets()
     }
 
     fn read_bucket(&mut self) -> Result<(AccTable, Vec<OwnedKey>)> {
