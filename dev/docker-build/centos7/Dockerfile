@@ -17,29 +17,38 @@
 
 FROM centos:7
 
+# Use the final CentOS 7 snapshot and an independent archive mirror for yum failover.
+RUN set -e; \
+    use_centos_archive() { \
+        mirrorlist_pattern="$1"; \
+        repo_path="$2"; \
+        shift 2; \
+        sed -E -i "s@^mirrorlist=.*${mirrorlist_pattern}.*@baseurl=https://vault.centos.org/7.9.2009/${repo_path}\\n        https://archive.kernel.org/centos-vault/7.9.2009/${repo_path}\\nfailovermethod=priority@" "$@"; \
+    }; \
+    echo 'sslverify=false' >> /etc/yum.conf; \
+    use_centos_archive 'repo=(os|updates|extras|centosplus)' '\1/$basearch/' /etc/yum.repos.d/CentOS-Base.repo; \
+    yum update -y; \
+    yum install -y centos-release-scl epel-release; \
+    use_centos_archive 'repo=sclo-(rh|sclo)' 'sclo/$basearch/\1/' /etc/yum.repos.d/CentOS-SCLo-*.repo; \
+    sed -E -i \
+        -e 's/^metalink=/#metalink=/' \
+        -e 's|^#baseurl=https?://[^/]*/pub/epel/|baseurl=https://archives.fedoraproject.org/pub/archive/epel/|' \
+        /etc/yum.repos.d/epel.repo; \
+    yum clean all; \
+    yum makecache
+
 # install common tools
-RUN echo "sslverify=false" >> /etc/yum.conf
-RUN sed -i "s/mirror.centos.org/vault.centos.org/g" /etc/yum.repos.d/*.repo
-RUN sed -i "s/^#.*baseurl=http/baseurl=https/g" /etc/yum.repos.d/*.repo
-RUN sed -i "s/^mirrorlist/#mirrorlist/g" /etc/yum.repos.d/*.repo
-RUN yum update -y
-RUN yum install -y centos-release-scl epel-release
-RUN sed -i "s/mirror.centos.org/vault.centos.org/g" /etc/yum.repos.d/*.repo
-RUN sed -i "s/^#.*baseurl=http/baseurl=https/g" /etc/yum.repos.d/*.repo
-RUN sed -i "s/^mirrorlist/#mirrorlist/g" /etc/yum.repos.d/*.repo
-RUN sed -i "s|^metalink=|#metalink=|g" /etc/yum.repos.d/epel.repo
-RUN sed -i "s|https://download.fedoraproject.org/pub/epel|https://archives.fedoraproject.org/pub/archive/epel|g" /etc/yum.repos.d/epel.repo
-RUN yum clean all && yum makecache
 RUN yum install -y libzip unzip openssl-devel git
 
 # install gcc-11
 RUN yum install -y devtoolset-11-gcc devtoolset-11-gcc-c++
 RUN echo '. /opt/rh/devtoolset-11/enable' >> ~/.bashrc
 
-# install rust nightly toolchain
+# install rust stable toolchain
 RUN curl https://sh.rustup.rs > /rustup-init
 RUN chmod +x /rustup-init
-RUN /rustup-init -y --default-toolchain nightly-2025-05-09-x86_64-unknown-linux-gnu
+RUN /rustup-init -y --default-toolchain stable-x86_64-unknown-linux-gnu \
+    --component rust-src,cargo,rustfmt,clippy
 
 # install java
 RUN yum install -y java-1.8.0-openjdk java-1.8.0-openjdk-devel

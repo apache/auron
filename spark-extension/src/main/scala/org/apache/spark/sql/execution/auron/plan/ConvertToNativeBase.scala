@@ -55,7 +55,9 @@ abstract class ConvertToNativeBase(override val child: SparkPlan)
     NativeHelper
       .getDefaultNativeMetrics(sparkContext, Set("stage_id", "output_rows", "elapsed_compute"))
       .toSeq :+
-      ("size" -> SQLMetrics.createSizeMetric(sparkContext, "Native.batch_bytes_size")): _*)
+      ("size" -> SQLMetrics.createSizeMetric(sparkContext, "Native.batch_bytes_size")) :+
+      ("rowToArrowCodegenRows" -> SQLMetrics
+        .createMetric(sparkContext, "rows written by row-to-Arrow codegen")): _*)
 
   val renamedSchema: StructType = Util.getSchema(child.output)
   val nativeSchema: Schema = NativeConverters.convertSchema(renamedSchema)
@@ -66,6 +68,8 @@ abstract class ConvertToNativeBase(override val child: SparkPlan)
     } else {
       child.execute().asInstanceOf[RDD[Any]]
     }
+    val codegenRows =
+      if (child.supportsColumnar) None else Some(longMetric("rowToArrowCodegenRows"))
     val numInputPartitions = inputRDD.getNumPartitions
     val nativeMetrics = SparkMetricNode(metrics, Nil)
 
@@ -82,7 +86,9 @@ abstract class ConvertToNativeBase(override val child: SparkPlan)
         // ColumnarBatch / InternalRow input into Arrow.
         val inputIter = inputRDD.compute(partition, context).asInstanceOf[Iterator[Any]]
         val resourceId = s"ConvertToNativeExec:${UUID.randomUUID().toString}"
-        JniBridge.putResource(resourceId, new ArrowFFIExporter(inputIter, renamedSchema))
+        JniBridge.putResource(
+          resourceId,
+          new ArrowFFIExporter(inputIter, renamedSchema, codegenRows))
 
         PhysicalPlanNode
           .newBuilder()

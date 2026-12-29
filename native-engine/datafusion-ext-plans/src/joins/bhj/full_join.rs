@@ -14,6 +14,7 @@
 // limitations under the License.
 
 use std::{
+    ops::Range,
     pin::Pin,
     sync::{
         Arc,
@@ -22,32 +23,36 @@ use std::{
 };
 
 use arrow::{
-    array::{Array, ArrayRef, RecordBatch, RecordBatchOptions, UInt32Array, new_null_array},
+    array::{Array, ArrayRef, Int32Array, UInt32Array, new_null_array},
     buffer::NullBuffer,
-    compute::filter,
 };
 use async_trait::async_trait;
 use bitvec::{bitvec, prelude::BitVec};
 use datafusion::{common::Result, physical_plan::metrics::Time};
-use datafusion_ext_commons::{
-    arrow::{eq_comparator::EqComparator, selection::take_cols},
-    df_execution_err, likely,
-};
+use datafusion_ext_commons::{arrow::eq_comparator::EqComparator, likely};
 
 use crate::{
     broadcast_join_exec::Joiner,
-    common::{execution_context::WrappedRecordBatchSender, timer_helper::TimerHelper},
+    common::{
+        execution_context::WrappedLazyBatchSender,
+        lazy::{
+            CACHE, ColumnBatch, LazyBatch, LazyBatchRef, LazyColumnRef, column, evaluate_columns,
+            take_lazy_columns,
+        },
+        timer_helper::TimerHelper,
+    },
     joins::{
         JoinParams,
         bhj::{
-            ProbeSide,
+            ProbeSide, filter_cols, filter_rows_indexed,
             full_join::ProbeSide::{L, R},
+            reuse_candidate_columns,
         },
-        join_hash_map::{JoinHashMap, join_create_hashes},
+        join_hash_map::{JoinHashMap, MapValue, i32_row_indices},
     },
 };
 
-#[derive(std::marker::ConstParamTy, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct JoinerParams {
     probe_side: ProbeSide,
     probe_side_outer: bool,
@@ -68,15 +73,15 @@ impl JoinerParams {
     }
 }
 
-pub const LEFT_PROBED_INNER: JoinerParams = JoinerParams::new(L, false, false);
-pub const LEFT_PROBED_LEFT: JoinerParams = JoinerParams::new(L, true, false);
-pub const LEFT_PROBED_RIGHT: JoinerParams = JoinerParams::new(L, false, true);
-pub const LEFT_PROBED_OUTER: JoinerParams = JoinerParams::new(L, true, true);
+pub const LEFT_PROBED_INNER: i32 = 0;
+pub const LEFT_PROBED_LEFT: i32 = 1;
+pub const LEFT_PROBED_RIGHT: i32 = 2;
+pub const LEFT_PROBED_OUTER: i32 = 3;
 
-pub const RIGHT_PROBED_INNER: JoinerParams = JoinerParams::new(R, false, false);
-pub const RIGHT_PROBED_LEFT: JoinerParams = JoinerParams::new(R, false, true);
-pub const RIGHT_PROBED_RIGHT: JoinerParams = JoinerParams::new(R, true, false);
-pub const RIGHT_PROBED_OUTER: JoinerParams = JoinerParams::new(R, true, true);
+pub const RIGHT_PROBED_INNER: i32 = 4;
+pub const RIGHT_PROBED_LEFT: i32 = 5;
+pub const RIGHT_PROBED_RIGHT: i32 = 6;
+pub const RIGHT_PROBED_OUTER: i32 = 7;
 
 pub type LProbedInnerJoiner = FullJoiner<LEFT_PROBED_INNER>;
 pub type LProbedLeftJoiner = FullJoiner<LEFT_PROBED_LEFT>;
@@ -87,21 +92,35 @@ pub type RProbedLeftJoiner = FullJoiner<RIGHT_PROBED_LEFT>;
 pub type RProbedRightJoiner = FullJoiner<RIGHT_PROBED_RIGHT>;
 pub type RProbedFullOuterJoiner = FullJoiner<RIGHT_PROBED_OUTER>;
 
-pub struct FullJoiner<const P: JoinerParams> {
+const fn get_joiner(p: i32) -> JoinerParams {
+    match p {
+        LEFT_PROBED_INNER => JoinerParams::new(L, false, false),
+        LEFT_PROBED_LEFT => JoinerParams::new(L, true, false),
+        LEFT_PROBED_RIGHT => JoinerParams::new(L, false, true),
+        LEFT_PROBED_OUTER => JoinerParams::new(L, true, true),
+        RIGHT_PROBED_INNER => JoinerParams::new(R, false, false),
+        RIGHT_PROBED_LEFT => JoinerParams::new(R, false, true),
+        RIGHT_PROBED_RIGHT => JoinerParams::new(R, true, false),
+        RIGHT_PROBED_OUTER => JoinerParams::new(R, true, true),
+        _ => unreachable!(),
+    }
+}
+
+pub struct FullJoiner<const P: i32> {
     join_params: JoinParams,
-    output_sender: Arc<WrappedRecordBatchSender>,
-    map: Arc<JoinHashMap>,
+    output_sender: Arc<WrappedLazyBatchSender>,
+    map: Arc<dyn JoinHashMap>,
     map_joined: BitVec,
     output_rows: AtomicUsize,
 }
 
-impl<const P: JoinerParams> FullJoiner<P> {
+impl<const P: i32> FullJoiner<P> {
     pub fn new(
         join_params: JoinParams,
-        map: Arc<JoinHashMap>,
-        output_sender: Arc<WrappedRecordBatchSender>,
+        map: Arc<dyn JoinHashMap>,
+        output_sender: Arc<WrappedLazyBatchSender>,
     ) -> Self {
-        let map_joined = bitvec![0; map.data_batch().num_rows()];
+        let map_joined = bitvec![0; map.num_rows()];
         Self {
             join_params,
             output_sender,
@@ -111,177 +130,312 @@ impl<const P: JoinerParams> FullJoiner<P> {
         }
     }
 
-    fn create_probed_key_columns(&self, probed_batch: &RecordBatch) -> Result<Vec<ArrayRef>> {
-        let probed_key_exprs = match P.probe_side {
+    fn create_probed_key_columns(&self, probed_batch: &dyn LazyBatch) -> Result<Vec<ArrayRef>> {
+        let probed_key_exprs = match get_joiner(P).probe_side {
             L => &self.join_params.left_keys,
             R => &self.join_params.right_keys,
         };
-        let probed_key_columns: Vec<ArrayRef> = probed_key_exprs
-            .iter()
-            .map(|expr| {
-                Ok(expr
-                    .evaluate(probed_batch)?
-                    .into_array(probed_batch.num_rows())?)
-            })
-            .collect::<Result<_>>()?;
-        Ok(probed_key_columns)
+        evaluate_columns(probed_batch, probed_key_exprs)
+    }
+
+    async fn process_candidates<const EXACT: bool>(
+        mut self: Pin<&mut Self>,
+        probed_batch: &dyn LazyBatch,
+        mapped_indices: &[u32],
+        map_values: &[MapValue],
+        probed_valids: Option<&NullBuffer>,
+        eq: Option<&EqComparator>,
+        probed_side_compare_time: &Time,
+        build_output_time: &Time,
+    ) -> Result<()> {
+        let mut probe_indices: Vec<u32> = vec![];
+        let mut build_indices: Vec<u32> = vec![];
+        let mut chunk_start = 0;
+
+        let batch_size = self.join_params.batch_size.max(1);
+        let mut probed_joined =
+            bitvec![0; if get_joiner(P).probe_side_outer { probed_batch.num_rows() } else { 0 }];
+        let _probed_side_compare_timer = probed_side_compare_time.timer();
+
+        for row_idx in 0..probed_batch.num_rows() {
+            if probed_valids
+                .as_ref()
+                .map(|nb| nb.is_valid(row_idx))
+                .unwrap_or(true)
+            {
+                let map_value = map_values[row_idx];
+
+                let single = [map_value.get_single()];
+                let candidates = if map_value.is_single() {
+                    single.as_slice()
+                } else if map_value.is_range() {
+                    map_value.get_range(mapped_indices)
+                } else {
+                    &[]
+                };
+                for &map_idx in candidates {
+                    if EXACT
+                        || likely!(
+                            eq.expect("general join comparator")
+                                .eq(row_idx, map_idx as usize)
+                        )
+                    {
+                        probe_indices.push(row_idx as u32);
+                        build_indices.push(map_idx);
+                    }
+                    if probe_indices.len() >= batch_size {
+                        probed_side_compare_time
+                            .exclude_timer_async(self.as_mut().flush_hash_joined(
+                                probed_batch,
+                                chunk_start..row_idx,
+                                &mut probed_joined,
+                                std::mem::take(&mut probe_indices),
+                                std::mem::take(&mut build_indices),
+                                build_output_time,
+                            ))
+                            .await?;
+                        chunk_start = row_idx;
+                    }
+                }
+            }
+
+            // Bound deferred unmatched probe rows as well as candidate pairs.
+            if get_joiner(P).probe_side_outer && row_idx + 1 - chunk_start >= batch_size {
+                probed_side_compare_time
+                    .exclude_timer_async(self.as_mut().flush_hash_joined(
+                        probed_batch,
+                        chunk_start..row_idx + 1,
+                        &mut probed_joined,
+                        std::mem::take(&mut probe_indices),
+                        std::mem::take(&mut build_indices),
+                        build_output_time,
+                    ))
+                    .await?;
+                chunk_start = row_idx + 1;
+            }
+        }
+
+        // Outer rows with no candidates still need a null-extended output row.
+        let num_rows = probed_batch.num_rows();
+        if !probe_indices.is_empty() || (get_joiner(P).probe_side_outer && chunk_start < num_rows) {
+            probed_side_compare_time
+                .exclude_timer_async(self.as_mut().flush_hash_joined(
+                    probed_batch,
+                    chunk_start..num_rows,
+                    &mut probed_joined,
+                    probe_indices,
+                    build_indices,
+                    build_output_time,
+                ))
+                .await?;
+        }
+        Ok(())
     }
 
     async fn flush(
         &self,
-        probe_cols: Vec<ArrayRef>,
-        build_cols: Vec<ArrayRef>,
+        probe_cols: Vec<LazyColumnRef>,
+        build_cols: Vec<LazyColumnRef>,
         num_rows: usize,
     ) -> Result<()> {
-        let output_batch = RecordBatch::try_new_with_options(
-            self.join_params.output_schema.clone(),
-            match P.probe_side {
+        let output_batch = ColumnBatch::try_new(
+            self.join_params.projection.schema.clone(),
+            match get_joiner(P).probe_side {
                 L => [probe_cols, build_cols].concat(),
                 R => [build_cols, probe_cols].concat(),
             },
-            &RecordBatchOptions::new().with_row_count(Some(num_rows)),
+            num_rows,
         )?;
         self.output_rows.fetch_add(output_batch.num_rows(), Relaxed);
         self.output_sender.send(output_batch).await;
         Ok(())
     }
 
+    /// Only `probe_rows` are complete; the final candidate row may continue in
+    /// another chunk. Keep match bits across chunks and emit outer nulls
+    /// only for completed rows.
     async fn flush_hash_joined(
         mut self: Pin<&mut Self>,
-        probed_batch: &RecordBatch,
-        hash_joined_probe_indices: Vec<u32>,
-        hash_joined_build_inner_indices: Vec<u32>,
-        hash_joined_build_outer_indices: Vec<Option<u32>>,
+        probed_batch: &dyn LazyBatch,
+        probe_rows: Range<usize>,
+        probed_joined: &mut BitVec,
+        probe_indices: Vec<u32>,
+        build_indices: Vec<u32>,
         build_output_time: &Time,
     ) -> Result<()> {
         let _build_output_timer = build_output_time.timer();
-        let probe_indices = hash_joined_probe_indices;
-        let build_indices: UInt32Array = if P.probe_side_outer {
-            hash_joined_build_outer_indices.into()
-        } else {
-            hash_joined_build_inner_indices.into()
-        };
-        let num_rows = probe_indices.len();
+        let (pcols, bcols, num_rows) = self.as_mut().build_hash_joined_output(
+            probed_batch,
+            probe_rows,
+            probed_joined,
+            probe_indices,
+            build_indices,
+        )?;
+        build_output_time
+            .exclude_timer_async(self.flush(pcols, bcols, num_rows))
+            .await?;
+        Ok(())
+    }
 
-        assert_eq!(probe_indices.len(), build_indices.len());
+    /// Gather the output columns for the matched candidates. The residual
+    /// filter's candidate-level takes and the output takes share one lazy
+    /// cache scope, and output columns reading the filter's source columns
+    /// reuse those takes instead of gathering the source again.
+    fn build_hash_joined_output(
+        mut self: Pin<&mut Self>,
+        probed_batch: &dyn LazyBatch,
+        probe_rows: Range<usize>,
+        probed_joined: &mut BitVec,
+        probe_indices: Vec<u32>,
+        build_indices: Vec<u32>,
+    ) -> Result<(Vec<LazyColumnRef>, Vec<LazyColumnRef>, usize)> {
+        CACHE.with_scope(|| {
+            // Filter before null extension: equality matches can all fail the
+            // condition.
+            let mut candidate_takes = None;
+            let (probe_indices, build_indices) = match &self.join_params.residual_filter {
+                Some(filter) if !probe_indices.is_empty() => {
+                    let survived = match filter_rows_indexed(
+                        filter,
+                        get_joiner(P).probe_side,
+                        probed_batch,
+                        self.map.as_ref(),
+                        &probe_indices,
+                        &build_indices,
+                    )? {
+                        Some(survived) => {
+                            // no candidate-level takes to reuse: the output
+                            // takes below gather just the survivors from the
+                            // source columns
+                            survived
+                        }
+                        None => {
+                            let (cols, taken) = filter_cols(
+                                filter,
+                                get_joiner(P).probe_side,
+                                probed_batch,
+                                self.map.as_ref(),
+                                &probe_indices,
+                                &build_indices,
+                            )?;
+                            let survived = filter.apply_rows(cols, probe_indices.len())?;
+                            if !get_joiner(P).probe_side_outer {
+                                let positions =
+                                    survived.iter().map(|&i| i as i32).collect::<Int32Array>();
+                                candidate_takes = Some((taken, positions));
+                            }
+                            survived
+                        }
+                    };
+                    (
+                        survived
+                            .iter()
+                            .map(|&i| probe_indices[i as usize])
+                            .collect::<Vec<_>>(),
+                        survived
+                            .iter()
+                            .map(|&i| build_indices[i as usize])
+                            .collect::<Vec<_>>(),
+                    )
+                }
+                _ => (probe_indices, build_indices),
+            };
 
-        if let Some(join_filter) = &self.join_params.join_filter {
-            if P.probe_side_outer || P.build_side_outer {
-                df_execution_err!("join filter is only supported for inner hash join")?;
-            }
-            // Materialize candidate pairs from the hash lookup before
-            // evaluating the residual condition. This keeps the filter inside
-            // the join operator and avoids emitting rows that a parent filter
-            // would immediately discard.
+            let (probe_indices, build_indices): (Vec<u32>, UInt32Array) =
+                if get_joiner(P).probe_side_outer {
+                    for &row_idx in &probe_indices {
+                        probed_joined.set(row_idx as usize, true);
+                    }
+                    let mut probes = Vec::with_capacity(probe_indices.len() + probe_rows.len());
+                    let mut builds: Vec<Option<u32>> = Vec::with_capacity(probes.capacity());
+                    let mut i = 0;
+                    for row_idx in probe_rows.map(|row_idx| row_idx as u32) {
+                        while probe_indices.get(i) == Some(&row_idx) {
+                            probes.push(row_idx);
+                            builds.push(Some(build_indices[i]));
+                            i += 1;
+                        }
+                        if !probed_joined[row_idx as usize] {
+                            probes.push(row_idx);
+                            builds.push(None);
+                        }
+                    }
+                    // A large duplicate-key range can end this chunk mid-row.
+                    probes.extend_from_slice(&probe_indices[i..]);
+                    builds.extend(build_indices[i..].iter().copied().map(Some));
+                    (probes, builds.into())
+                } else {
+                    (probe_indices, build_indices.into())
+                };
+            let num_rows = probe_indices.len();
+
+            assert_eq!(probe_indices.len(), build_indices.len());
+
+            let pprojection = match get_joiner(P).probe_side {
+                L => &self.join_params.projection.left,
+                R => &self.join_params.projection.right,
+            };
+            let pprojected = pprojection
+                .iter()
+                .map(|&i| probed_batch.get_column(i))
+                .collect::<Result<Vec<_>>>()?;
+            let bcol_indices = match get_joiner(P).probe_side {
+                L => self.join_params.projection.right.clone(),
+                R => self.join_params.projection.left.clone(),
+            };
+
+            // fast path for the case where every probed records have 1-to-1 joined
             let pcols = if probe_indices.len() == probed_batch.num_rows()
                 && probe_indices
                     .iter()
                     .zip(0..probed_batch.num_rows() as u32)
                     .all(|(&idx, i)| idx == i)
             {
-                probed_batch.columns().to_vec()
+                pprojected
             } else {
-                take_cols(probed_batch.columns(), probe_indices)?
-            };
-            let bcols = take_cols(self.map.data_batch().columns(), build_indices)?;
-
-            let (left_cols, right_cols) = match P.probe_side {
-                L => (&pcols, &bcols),
-                R => (&bcols, &pcols),
-            };
-            let selected = join_filter.evaluate(left_cols, right_cols, num_rows)?;
-            let num_rows = selected.iter().filter(|v| matches!(v, Some(true))).count();
-            let left_cols = left_cols
-                .iter()
-                .map(|col| Ok(filter(col, &selected)?))
-                .collect::<Result<Vec<_>>>()?;
-            let right_cols = right_cols
-                .iter()
-                .map(|col| Ok(filter(col, &selected)?))
-                .collect::<Result<Vec<_>>>()?;
-            let pcols = match P.probe_side {
-                L => self.join_params.projection.project_left(&left_cols),
-                R => self.join_params.projection.project_right(&right_cols),
-            };
-            let bcols = match P.probe_side {
-                L => self.join_params.projection.project_right(&right_cols),
-                R => self.join_params.projection.project_left(&left_cols),
+                let indices = i32_row_indices(&UInt32Array::from(probe_indices));
+                let mut pcols = take_lazy_columns(&pprojected, &indices)?;
+                if let Some((taken, positions)) = &candidate_takes {
+                    reuse_candidate_columns(&mut pcols, pprojection, &taken.probe, positions)?;
+                }
+                pcols
             };
 
-            build_output_time
-                .exclude_timer_async(self.flush(pcols, bcols, num_rows))
-                .await?;
-            return Ok(());
-        }
-
-        let pprojected = match P.probe_side {
-            L => self
-                .join_params
-                .projection
-                .project_left(probed_batch.columns()),
-            R => self
-                .join_params
-                .projection
-                .project_right(probed_batch.columns()),
-        };
-        let mprojected = match P.probe_side {
-            L => self
-                .join_params
-                .projection
-                .project_right(self.map.data_batch().columns()),
-            R => self
-                .join_params
-                .projection
-                .project_left(self.map.data_batch().columns()),
-        };
-
-        // fast path for the case where every probed records have 1-to-1 joined
-        let pcols = if probe_indices.len() == probed_batch.num_rows()
-            && probe_indices
-                .iter()
-                .zip(0..probed_batch.num_rows() as u32)
-                .all(|(&idx, i)| idx == i)
-        {
-            pprojected
-        } else {
-            take_cols(&pprojected, probe_indices)?
-        };
-
-        if P.build_side_outer {
-            for idx in build_indices.iter().flatten() {
-                self.map_joined.set(idx as usize, true);
+            if get_joiner(P).build_side_outer {
+                for idx in build_indices.iter().flatten() {
+                    self.map_joined.set(idx as usize, true);
+                }
             }
-        }
-        let bcols = take_cols(&mprojected, build_indices)?;
-
-        build_output_time
-            .exclude_timer_async(self.flush(pcols, bcols, num_rows))
-            .await?;
-        Ok(())
+            let mut bcols = self.map.gather_lazy_columns(&bcol_indices, build_indices)?;
+            if let Some((taken, positions)) = &candidate_takes {
+                reuse_candidate_columns(&mut bcols, &bcol_indices, &taken.build, positions)?;
+            }
+            Ok((pcols, bcols, num_rows))
+        })
     }
 }
 
 #[async_trait]
-impl<const P: JoinerParams> Joiner for FullJoiner<P> {
+impl<const P: i32> Joiner for FullJoiner<P> {
     async fn join(
         mut self: Pin<&mut Self>,
-        probed_batch: RecordBatch,
+        probed_batch: LazyBatchRef,
         probed_side_hash_time: &Time,
         probed_side_search_time: &Time,
         probed_side_compare_time: &Time,
         build_output_time: &Time,
     ) -> Result<()> {
-        let mut hash_joined_probe_indices = vec![];
-        let mut hash_joined_build_inner_indices = vec![];
-        let mut hash_joined_build_outer_indices = vec![];
-
-        let batch_size = self.join_params.batch_size.max(probed_batch.num_rows());
-        let probed_key_columns = self.create_probed_key_columns(&probed_batch)?;
-        let probed_hashes = probed_side_hash_time
-            .with_timer(|| join_create_hashes(probed_batch.num_rows(), &probed_key_columns));
-
+        let probed_key_columns = self.create_probed_key_columns(probed_batch.as_ref())?;
         let map = self.map.clone();
-        let eq = EqComparator::try_new(&probed_key_columns, map.key_columns())?;
+        let exact = map.exact_key_matches();
+        let eq = if exact {
+            None
+        } else {
+            Some(EqComparator::try_new(
+                &probed_key_columns,
+                map.key_columns(),
+            )?)
+        };
 
         let probed_valids = probed_key_columns
             .iter()
@@ -289,86 +443,37 @@ impl<const P: JoinerParams> Joiner for FullJoiner<P> {
             .reduce(|nb1, nb2| NullBuffer::union(nb1.as_ref(), nb2.as_ref()))
             .flatten();
 
-        let map_values = probed_side_search_time.with_timer(|| {
-            let probed_hashes = if let Some(probed_valids) = &probed_valids {
-                probed_hashes
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(row_idx, &hash)| probed_valids.is_valid(row_idx).then_some(hash))
-                    .collect()
-            } else {
-                probed_hashes
-            };
-            map.lookup_many(probed_hashes)
-        });
+        let map_values = map.probe_batch(
+            probed_batch.num_rows(),
+            &probed_key_columns,
+            probed_side_hash_time,
+            probed_side_search_time,
+        )?;
+        let mapped_indices = map.mapped_indices();
 
-        let _probed_side_compare_timer = probed_side_compare_time.timer();
-        let mut hashes_idx = 0;
-
-        for row_idx in 0..probed_batch.num_rows() {
-            let mut joined = false;
-
-            if probed_valids
-                .as_ref()
-                .map(|nb| nb.is_valid(row_idx))
-                .unwrap_or(true)
-            {
-                let map_value = map_values[hashes_idx];
-                hashes_idx += 1;
-
-                let mut join = |map_idx| {
-                    if likely!(eq.eq(row_idx, map_idx as usize)) {
-                        if P.probe_side_outer {
-                            hash_joined_probe_indices.push(row_idx as u32);
-                            hash_joined_build_outer_indices.push(Some(map_idx));
-                        } else {
-                            hash_joined_probe_indices.push(row_idx as u32);
-                            hash_joined_build_inner_indices.push(map_idx);
-                        }
-                        joined = true;
-                    }
-                };
-
-                match map_value {
-                    map_value if map_value.is_single() => {
-                        join(map_value.get_single());
-                    }
-                    map_value if map_value.is_range() => {
-                        for &map_idx in map.get_range(map_value) {
-                            join(map_idx);
-                        }
-                    }
-                    _ => {} // map_value.is_empty
-                }
-            }
-
-            if P.probe_side_outer && !joined {
-                hash_joined_probe_indices.push(row_idx as u32);
-                hash_joined_build_outer_indices.push(None);
-            }
-
-            if hash_joined_probe_indices.len() > batch_size {
-                probed_side_compare_time
-                    .exclude_timer_async(self.as_mut().flush_hash_joined(
-                        &probed_batch,
-                        std::mem::take(&mut hash_joined_probe_indices),
-                        std::mem::take(&mut hash_joined_build_inner_indices),
-                        std::mem::take(&mut hash_joined_build_outer_indices),
-                        build_output_time,
-                    ))
-                    .await?;
-            }
-        }
-
-        if !hash_joined_probe_indices.is_empty() {
-            probed_side_compare_time
-                .exclude_timer_async(self.as_mut().flush_hash_joined(
-                    &probed_batch,
-                    hash_joined_probe_indices,
-                    hash_joined_build_inner_indices,
-                    hash_joined_build_outer_indices,
+        if exact {
+            self.as_mut()
+                .process_candidates::<true>(
+                    probed_batch.as_ref(),
+                    mapped_indices,
+                    &map_values,
+                    probed_valids.as_ref(),
+                    None,
+                    probed_side_compare_time,
                     build_output_time,
-                ))
+                )
+                .await?;
+        } else {
+            self.as_mut()
+                .process_candidates::<false>(
+                    probed_batch.as_ref(),
+                    mapped_indices,
+                    &map_values,
+                    probed_valids.as_ref(),
+                    eq.as_ref(),
+                    probed_side_compare_time,
+                    build_output_time,
+                )
                 .await?;
         }
         Ok(())
@@ -379,7 +484,7 @@ impl<const P: JoinerParams> Joiner for FullJoiner<P> {
 
         // output unjoined rows of probed side
         let map_joined = std::mem::take(&mut self.map_joined);
-        if P.build_side_outer {
+        if get_joiner(P).build_side_outer {
             let map_unjoined_indices = map_joined
                 .into_iter()
                 .enumerate()
@@ -387,28 +492,27 @@ impl<const P: JoinerParams> Joiner for FullJoiner<P> {
                 .map(|(idx, _)| idx as u32)
                 .collect::<Vec<_>>();
 
-            let pschema = match P.probe_side {
+            let pschema = match get_joiner(P).probe_side {
                 L => &self.join_params.left_schema,
                 R => &self.join_params.right_schema,
             };
-            let mprojected = match P.probe_side {
-                L => self
-                    .join_params
-                    .projection
-                    .project_right(self.map.data_batch().columns()),
-                R => self
-                    .join_params
-                    .projection
-                    .project_left(self.map.data_batch().columns()),
+            let bcol_indices = match get_joiner(P).probe_side {
+                L => &self.join_params.projection.right,
+                R => &self.join_params.projection.left,
             };
 
             let num_rows = map_unjoined_indices.len();
-            let pcols = pschema
-                .fields()
+            let pprojection = match get_joiner(P).probe_side {
+                L => &self.join_params.projection.left,
+                R => &self.join_params.projection.right,
+            };
+            let pcols = pprojection
                 .iter()
-                .map(|field| new_null_array(field.data_type(), num_rows))
+                .map(|&i| column(new_null_array(pschema.field(i).data_type(), num_rows)))
                 .collect::<Vec<_>>();
-            let bcols = take_cols(&mprojected, map_unjoined_indices)?;
+            let bcols = self
+                .map
+                .gather_lazy_columns(bcol_indices, map_unjoined_indices.into())?;
             build_output_time
                 .exclude_timer_async(self.as_mut().flush(pcols, bcols, num_rows))
                 .await?;
@@ -417,7 +521,7 @@ impl<const P: JoinerParams> Joiner for FullJoiner<P> {
     }
 
     fn can_early_stop(&self) -> bool {
-        if !P.probe_side_outer {
+        if !get_joiner(P).probe_side_outer {
             return self.map.is_all_nulls();
         }
         false

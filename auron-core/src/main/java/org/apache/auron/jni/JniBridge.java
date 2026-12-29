@@ -113,6 +113,12 @@ public class JniBridge {
         return AuronAdaptor.getInstance().getAuronUDFWrapperContext(udfSerialized);
     }
 
+    public static AuronUDFWrapperContext getGroupedAuronUDFWrapperContext(
+            ByteBuffer[] expressions, int[][] inputOrdinals, boolean useSubexpressionElimination) {
+        return AuronAdaptor.getInstance()
+                .getGroupedAuronUDFWrapperContext(expressions, inputOrdinals, useSubexpressionElimination);
+    }
+
     public static int intConf(String confKey) {
         return getConfValue(confKey);
     }

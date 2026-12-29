@@ -53,7 +53,27 @@ pub enum WindowRankType {
 }
 
 pub trait WindowFunctionProcessor: Send {
+    /// Called once before processing the batches of a window partition, with the
+    /// total number of rows in that partition.
+    fn begin_partition(&mut self, _partition_size: usize) {}
+
+    /// Called once before processing the batches of a window partition with all
+    /// staged batches of that partition, for processors that need bounded
+    /// look-ahead across batch boundaries.
+    fn prepare_partition(
+        &mut self,
+        _context: &WindowContext,
+        _batches: &[RecordBatch],
+    ) -> Result<()> {
+        Ok(())
+    }
+
     fn process_batch(&mut self, context: &WindowContext, batch: &RecordBatch) -> Result<ArrayRef>;
+
+    /// Called once after all batches of a window partition have been processed.
+    fn end_partition(&mut self) -> Result<()> {
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -102,7 +122,7 @@ impl WindowExpr {
             WindowFunction::CumeDist => Ok(Box::new(CumeDistProcessor::new())),
             WindowFunction::Agg(agg_func) => {
                 let agg = create_agg(
-                    agg_func.clone(),
+                    agg_func,
                     &self.children,
                     &context.input_schema,
                     self.return_type.clone(),
@@ -110,6 +130,10 @@ impl WindowExpr {
                 Ok(Box::new(AggProcessor::try_new(agg)?))
             }
         }
+    }
+
+    pub fn is_rank_like(&self) -> bool {
+        matches!(self.func, WindowFunction::RankLike(_))
     }
 
     pub fn requires_full_partition(&self) -> bool {

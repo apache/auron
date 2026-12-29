@@ -43,9 +43,11 @@ public abstract class AuronConfiguration {
             .withKey("auron.tokio.worker.threads.per.cpu")
             .withCategory("Runtime Configuration")
             .withDescription(
-                    "Number of Tokio worker threads to create per CPU core (spark.task.cpus). Set to 0 for automatic detection "
-                            + "based on available CPU cores. This setting controls the thread pool size for Tokio-based asynchronous operations.")
-            .withDefaultValue(0);
+                    "Number of Tokio worker threads to create per CPU core (spark.task.cpus). Each task creates its own "
+                            + "Tokio runtime, so the default of 1 sizes it to the task's CPU allocation. Set to 0 to use "
+                            + "all available CPU cores of the host for every task, which can create a very large number "
+                            + "of threads on many-core machines.")
+            .withDefaultValue(1);
 
     public static final ConfigOption<Integer> SUGGESTED_BATCH_MEM_SIZE = new ConfigOption<>(Integer.class)
             .withKey("auron.suggested.batch.memSize")
@@ -64,6 +66,42 @@ public abstract class AuronConfiguration {
                             + "In Spark, the value is retrieved from SparkEnv via the 'spark.task.cpus' option; "
                             + "if not configured, the default value of 1 is used.")
             .withDefaultValue(1);
+
+    public static final ConfigOption<Integer> SPILL_NUM_BUCKETS = new ConfigOption<>(Integer.class)
+            .withKey("auron.spill.numBuckets")
+            .withCategory("Runtime Configuration")
+            .withDescription("Number of spill buckets used by native hash aggregation and hybrid hash joins. "
+                    + "Set before starting the application. Must be between 1 and 65536.")
+            .withDefaultValue(4096)
+            .checkValue(value -> value >= 1 && value <= 65536, "must be between 1 and 65536");
+
+    public static final ConfigOption<Integer> NUM_MAX_SPILLING_CONSUMERS = new ConfigOption<>(Integer.class)
+            .withKey("auron.memory.spill.maxSpillingConsumers")
+            .withDescription("Maximum number of consumers that can be scheduled to spill "
+                    + "simultaneously at or above watermark L2. Must be positive.")
+            .checkValue(value -> value > 0, "Spill concurrency must be positive")
+            .withDefaultValue(2);
+
+    public static final ConfigOption<Double> MEM_SPILL_WATERMARK_L1 = new ConfigOption<>(Double.class)
+            .withKey("auron.memory.spill.watermarkL1")
+            .withDescription("Host (off-heap) memory usage ratio below which no spill is scheduled "
+                    + "at all. The ratio is relative to the MEMORY_FRACTION budget.")
+            .checkValue(
+                    value -> Double.isFinite(value) && value > 0 && value <= 1,
+                    "Spill watermarks must be finite and in (0, 1]")
+            .withDefaultValue(0.8);
+
+    public static final ConfigOption<Double> MEM_SPILL_WATERMARK_L2 = new ConfigOption<>(Double.class)
+            .withKey("auron.memory.spill.watermarkL2")
+            .withDescription("Host (off-heap) memory usage ratio at or above which the coordinator spills "
+                    + "as many consumers as possible (up to NUM_MAX_SPILLING_CONSUMERS) and blocks "
+                    + "the others. Between L1 and L2 only the single largest spillable consumer is "
+                    + "scheduled to spill. The ratio is relative to the MEMORY_FRACTION budget. "
+                    + "L1 must not exceed L2; invalid pairs use the default watermarks.")
+            .checkValue(
+                    value -> Double.isFinite(value) && value > 0 && value <= 1,
+                    "Spill watermarks must be finite and in (0, 1]")
+            .withDefaultValue(0.9);
 
     public abstract <T> Optional<T> getOptional(ConfigOption<T> option);
 

@@ -27,6 +27,7 @@ import org.apache.auron.functions.AuronUDFWrapperContext;
 import org.apache.auron.memory.OnHeapSpillManager;
 import org.apache.auron.spark.configuration.SparkAuronConfiguration;
 import org.apache.auron.spark.sql.SparkAuronUDFWrapperContext;
+import org.apache.auron.spark.sql.SparkAuronUDFWrapperContext$;
 import org.apache.spark.SparkEnv;
 import org.apache.spark.TaskContext;
 import org.apache.spark.TaskContext$;
@@ -101,6 +102,12 @@ public class SparkAuronAdaptor extends AuronAdaptor {
     @Override
     public AuronUDFWrapperContext getAuronUDFWrapperContext(ByteBuffer udfSerialized) {
         return new SparkAuronUDFWrapperContext(udfSerialized);
+    }
+
+    @Override
+    public AuronUDFWrapperContext getGroupedAuronUDFWrapperContext(
+            ByteBuffer[] expressions, int[][] inputOrdinals, boolean useSubexpressionElimination) {
+        return SparkAuronUDFWrapperContext$.MODULE$.grouped(expressions, inputOrdinals, useSubexpressionElimination);
     }
 
     @Override

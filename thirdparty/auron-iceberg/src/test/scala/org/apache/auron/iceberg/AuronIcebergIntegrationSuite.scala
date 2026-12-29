@@ -24,30 +24,179 @@ import java.util.concurrent.TimeUnit
 import scala.collection.JavaConverters._
 import scala.util.control.NonFatal
 
-import org.apache.iceberg.{AddedRowsScanTask, ChangelogScanTask, FileFormat, FileScanTask, MetadataColumns, ScanTask}
-import org.apache.iceberg.data.{GenericAppenderFactory, Record}
+import org.apache.hadoop.fs.Path
+import org.apache.iceberg.{AddedRowsScanTask, ChangelogScanTask, DataFiles, DeletedDataFileScanTask, FileFormat, FileScanTask, MetadataColumns, PartitionData, ScanTask, Table, TableProperties}
+import org.apache.iceberg.data.{GenericAppenderFactory, GenericRecord, Record}
 import org.apache.iceberg.deletes.PositionDelete
+import org.apache.iceberg.mapping.{MappingUtil, NameMappingParser}
 import org.apache.iceberg.spark.Spark3Util
+import org.apache.iceberg.spark.source.CountingSparkBatchQueryScan
+import org.apache.parquet.column.ParquetProperties.WriterVersion
+import org.apache.parquet.example.data.simple.SimpleGroupFactory
+import org.apache.parquet.hadoop.ParquetFileReader
+import org.apache.parquet.hadoop.example.ExampleParquetWriter
+import org.apache.parquet.hadoop.util.HadoopInputFile
+import org.apache.parquet.io.api.Binary
+import org.apache.parquet.schema.MessageTypeParser
 import org.apache.spark.scheduler.{SparkListener, SparkListenerEvent}
 import org.apache.spark.sql.{DataFrame, Row}
-import org.apache.spark.sql.auron.AuronColumnarOverrides
+import org.apache.spark.sql.auron.{AuronColumnarOverrides, AuronConvertStrategy, AuronPlanDiagnostics}
 import org.apache.spark.sql.auron.iceberg.{IcebergConvertProvider, IcebergScanSupport}
-import org.apache.spark.sql.catalyst.expressions.{And, Attribute, EqualTo, In, Literal, Not, Or}
+import org.apache.spark.sql.catalyst.CatalystTypeConverters
+import org.apache.spark.sql.catalyst.expressions.{Add, Alias, And, Attribute, Cast, EqualTo, Expression, GreaterThan, In, InSet, IsNotNull, Literal, Not, Or, Rand}
 import org.apache.spark.sql.catalyst.trees.TreeNodeTag
-import org.apache.spark.sql.execution.{FilterExec, FormattedMode, SparkPlan}
+import org.apache.spark.sql.execution.{FilterExec, FormattedMode, ProjectExec, SparkPlan}
 import org.apache.spark.sql.execution.ExplainUtils.collectFirst
 import org.apache.spark.sql.execution.adaptive.{AdaptiveSparkPlanExec, QueryStageExec}
 import org.apache.spark.sql.execution.auron.plan.NativeIcebergTableScanExec
 import org.apache.spark.sql.execution.datasources.v2.BatchScanExec
 import org.apache.spark.sql.execution.ui.SparkListenerDriverAccumUpdates
+import org.apache.spark.sql.types.{DecimalType, DoubleType, FloatType, IntegerType, LongType, StringType}
+import org.apache.spark.unsafe.types.UTF8String
 
 class AuronIcebergIntegrationSuite
     extends org.apache.spark.sql.QueryTest
     with BaseAuronIcebergSuite {
 
+  private val mappingProperty = TableProperties.DEFAULT_NAME_MAPPING
+  private val nameMappingFallbackReason =
+    "Iceberg name mapping (schema.name-mapping.default) is not supported by native scans."
+  private val deleteFilesFallbackReason =
+    "Iceberg delete files are not supported by native scans."
+  private val mixedFormatsFallbackReason =
+    "Mixed Iceberg data file formats are not supported by native scans: ORC, PARQUET."
+
+  test("imported parquet without field IDs remains readable with name mapping") {
+    withImportedParquet("local.db.t_mapping_import") { _ =>
+      checkNameMappingFallback(
+        "select id, value from local.db.t_mapping_import",
+        Seq(Row(1, "old")))
+      checkNameMappingFallback(
+        "select id from local.db.t_mapping_import where value = 'old'",
+        Seq(Row(1)))
+    }
+  }
+
+  for (changelog <- Seq(false, true)) {
+    test(s"imported parquet name mapping preserves renamed aliases: changelog=$changelog") {
+      val tableName = s"local.db.t_mapping_rename_$changelog"
+      withImportedParquet(tableName) { table =>
+        val fieldId = table.schema().findField("value").fieldId()
+        sql(s"alter table $tableName rename column value to renamed")
+        table.refresh()
+        val mapping = NameMappingParser.fromJson(table.properties().get(mappingProperty))
+        assert(mapping.find("value").id().intValue() == fieldId)
+        assert(mapping.find("renamed").id().intValue() == fieldId)
+        sql(s"insert into $tableName values (2, 'new')")
+
+        val source = if (changelog) s"$tableName.changes" else tableName
+        val scan = sql(s"select id, renamed from $source").queryExecution.sparkPlan.collectFirst {
+          case scan: BatchScanExec => scan
+        }.get
+        assert(IcebergScanSupport.plan(scan).isEmpty)
+        val copied = IcebergScanSupport.withRuntimeFilters(scan, Seq(Literal(true)))
+        assert(copied.runtimeFilters.nonEmpty)
+        assert(IcebergScanSupport.plan(copied, useRuntimeFilters = true).isEmpty)
+        assert(IcebergScanSupport.fallbackReason(copied).contains(nameMappingFallbackReason))
+
+        checkNameMappingFallback(
+          s"select id, renamed from $source",
+          Seq(Row(1, "old"), Row(2, "new")))
+        checkNameMappingFallback(s"select id from $source where renamed = 'old'", Seq(Row(1)))
+        checkNameMappingFallback(s"select id from $source where renamed is null", Seq.empty)
+        if (changelog) {
+          checkNameMappingFallback(
+            s"select id, _change_type from $source",
+            Seq(Row(1, "INSERT"), Row(2, "INSERT")))
+        }
+      }
+    }
+
+    test(s"imported parquet name mapping isolates a re-added column: changelog=$changelog") {
+      val tableName = s"local.db.t_mapping_drop_add_$changelog"
+      withImportedParquet(tableName) { table =>
+        val idFieldId = table.schema().findField("id").fieldId()
+        val oldFieldId = table.schema().findField("value").fieldId()
+        sql(s"alter table $tableName drop column value")
+        sql(s"alter table $tableName add column value string")
+        table.refresh()
+        val newFieldId = table.schema().findField("value").fieldId()
+        assert(newFieldId != oldFieldId)
+        // Schema updates reassign names; keep the imported name owned by the dropped field.
+        table
+          .updateProperties()
+          .set(
+            mappingProperty,
+            s"""[{"field-id":$idFieldId,"names":["id"]},
+             |{"field-id":$oldFieldId,"names":["value"]},
+             |{"field-id":$newFieldId,"names":[]}]""".stripMargin)
+          .commit()
+        spark.catalog.refreshTable(tableName)
+        table.refresh()
+        val mapping = NameMappingParser.fromJson(table.properties().get(mappingProperty))
+        assert(mapping.find("value").id().intValue() == oldFieldId)
+        assert(mapping.find(newFieldId).names().isEmpty)
+        sql(s"insert into $tableName values (2, 'new')")
+
+        val source = if (changelog) s"$tableName.changes" else tableName
+        checkNameMappingFallback(
+          s"select id, value from $source",
+          Seq(Row(1, null), Row(2, "new")))
+        checkNameMappingFallback(s"select value from $source", Seq(Row(null), Row("new")))
+        checkNameMappingFallback(s"select id from $source where value is null", Seq(Row(1)))
+        checkNameMappingFallback(s"select id from $source where value = 'old'", Seq.empty)
+        checkNameMappingFallback(s"select id from $source where value = 'new'", Seq(Row(2)))
+      }
+    }
+  }
+
+  test("imported parquet name mapping preserves aliases in full-data-file delete changelog") {
+    val tableName = "local.db.t_mapping_delete_changes"
+    withImportedParquet(tableName) { _ =>
+      sql(s"alter table $tableName rename column value to renamed")
+      sql(s"insert into $tableName values (2, 'new')")
+      sql(s"delete from $tableName")
+
+      val query = s"select id, renamed, _change_type from $tableName.changes"
+      val tasks = changelogScanTasks(query)
+      assert(tasks.exists(_.isInstanceOf[AddedRowsScanTask]))
+      assert(tasks.count(_.isInstanceOf[DeletedDataFileScanTask]) == 2)
+      checkNameMappingFallback(
+        query,
+        Seq(
+          Row(1, "old", "INSERT"),
+          Row(2, "new", "INSERT"),
+          Row(1, "old", "DELETE"),
+          Row(2, "new", "DELETE")))
+      checkNameMappingFallback(
+        s"select id from $tableName.changes where renamed = 'old'",
+        Seq(Row(1), Row(1)))
+    }
+  }
+
+  test("field-ID parquet stays native without name mapping and falls back when it is set") {
+    val tableName = "local.db.t_mapping_field_ids"
+    withTable(tableName) {
+      sql(s"create table $tableName (id int, value string) using iceberg")
+      sql(s"insert into $tableName values (1, 'native')")
+      val table = Spark3Util.loadIcebergTable(spark, tableName)
+      assert(!table.properties().containsKey(mappingProperty))
+      val df = sql(s"select id, value from $tableName")
+      checkAnswer(df, Seq(Row(1, "native")))
+      assert(df.queryExecution.executedPlan.toString().contains("NativeIcebergTableScan"))
+
+      table
+        .updateProperties()
+        .set(mappingProperty, NameMappingParser.toJson(MappingUtil.create(table.schema())))
+        .commit()
+      spark.catalog.refreshTable(tableName)
+      checkNameMappingFallback(s"select id, value from $tableName", Seq(Row(1, "native")))
+    }
+  }
+
   test("iceberg native scan with auron.enable.iceberg.scan=false") {
     withTable("local.db.t2") {
-      withSQLConf("spark.auron.enable" -> "true", "spark.auron.enable.iceberg.scan" -> "false") {
+      withSQLConf("spark.auron.enabled" -> "true", "spark.auron.enable.iceberg.scan" -> "false") {
         sql("create table local.db.t2 using iceberg as select 1 as id, 'a' as v")
         val df = sql("select * from local.db.t2")
         df.collect()
@@ -63,7 +212,7 @@ class AuronIcebergIntegrationSuite
     "iceberg scan falls back when reading unsupported metadata columns and check never convert reason") {
     withTable("local.db.t4_pos") {
       sql("create table local.db.t4_pos using iceberg as select 1 as id, 'a' as v")
-      withSQLConf("spark.auron.enable" -> "true", "spark.auron.enable.iceberg.scan" -> "true") {
+      withSQLConf("spark.auron.enabled" -> "true", "spark.auron.enable.iceberg.scan" -> "true") {
         val df = sql("select _pos from local.db.t4_pos")
         df.collect()
         val neverConvertReasonTag: TreeNodeTag[String] = TreeNodeTag("auron.never.convert.reason")
@@ -97,44 +246,122 @@ class AuronIcebergIntegrationSuite
     withTable("local.db.t_metrics") {
       sql("create table local.db.t_metrics using iceberg as select 1 as id, 'a' as v")
       withSQLConf("spark.sql.adaptive.enabled" -> "false") {
-        val df = sql("select * from local.db.t_metrics")
-        val nativeScan = executedNativeIcebergTableScanExec(df)
-        val metricIds = Map(
-          "numPartitions" -> nativeScan.metrics("numPartitions").id,
-          "numFiles" -> nativeScan.metrics("numFiles").id)
-        val driverMetricUpdates = new ConcurrentLinkedQueue[(Long, Long)]()
-        val driverMetricUpdatesPosted = new CountDownLatch(1)
-        val listener = new SparkListener {
-          override def onOtherEvent(event: SparkListenerEvent): Unit = event match {
-            case SparkListenerDriverAccumUpdates(_, updates) =>
-              updates.foreach { case (metricId, value) =>
-                driverMetricUpdates.add(metricId -> value)
-              }
-              val updatedMetricIds = driverMetricUpdates.iterator().asScala.map(_._1).toSet
-              if (metricIds.values.forall(updatedMetricIds.contains)) {
-                driverMetricUpdatesPosted.countDown()
-              }
-            case _ =>
+        checkNativeScanMetrics(sql("select * from local.db.t_metrics"), Seq(Row(1, "a")), 1L, 1L)
+      }
+    }
+  }
+
+  test("iceberg snapshot scan metrics count distinct data files across ranges") {
+    withTable("local.db.t_metrics_ranges", "local.db.t_metrics_dim") {
+      sql("""CREATE TABLE local.db.t_metrics_ranges (id INT, p INT)
+          |USING iceberg PARTITIONED BY (p)
+          |TBLPROPERTIES ('read.split.target-size' = '1024', 'read.split.open-file-cost' = '0')
+          |""".stripMargin)
+      val table = Spark3Util.loadIcebergTable(spark, "local.db.t_metrics_ranges")
+      val rowsPerFile = 1000
+      val parquetSchema =
+        MessageTypeParser.parseMessageType("message metrics { required int32 id = 1; }")
+      val groups = new SimpleGroupFactory(parquetSchema)
+
+      withSQLConf(
+        "spark.sql.adaptive.enabled" -> "false",
+        "spark.sql.files.openCostInBytes" -> "0",
+        "spark.sql.files.minPartitionNum" -> "1") {
+        Seq(1, 2).foreach { fileCount =>
+          val path =
+            new Path(table.locationProvider().newDataLocation(s"metrics-$fileCount/data.parquet"))
+          val writer = ExampleParquetWriter
+            .builder(path)
+            .withConf(spark.sessionState.newHadoopConf())
+            .withType(parquetSchema)
+            .withDictionaryEncoding(false)
+            .withRowGroupSize(1024L)
+            .withMinRowCountForPageSizeCheck(100)
+            .withMaxRowCountForPageSizeCheck(100)
+            .build()
+          try {
+            (0 until rowsPerFile).foreach { index =>
+              writer.write(groups.newGroup().append("id", (fileCount - 1) * rowsPerFile + index))
+            }
+          } finally {
+            writer.close()
+          }
+          val reader = ParquetFileReader.open(
+            HadoopInputFile.fromPath(path, spark.sessionState.newHadoopConf()))
+          val blocks =
+            try reader.getFooter.getBlocks.asScala.toSeq
+            finally reader.close()
+          assert(blocks.size > 1)
+          val partition = new PartitionData(table.spec().partitionType())
+          partition.set(0, Int.box(fileCount))
+          val dataFile = DataFiles
+            .builder(table.spec())
+            .withInputFile(table.io().newInputFile(path.toString))
+            .withPartition(partition)
+            .withRecordCount(rowsPerFile)
+            .withSplitOffsets(blocks.map(block => Long.box(block.getStartingPos)).asJava)
+            .build()
+          table.newAppend().appendFile(dataFile).commit()
+
+          val query = "SELECT id, p FROM local.db.t_metrics_ranges"
+          val expected =
+            (0 until fileCount * rowsPerFile).map(id => Row(id, id / rowsPerFile + 1))
+          withSQLConf("spark.auron.enabled" -> "false") {
+            checkAnswer(sql(query), expected)
+          }
+          Seq("1", "1048576").foreach { maxPartitionBytes =>
+            withSQLConf("spark.sql.files.maxPartitionBytes" -> maxPartitionBytes) {
+              val df = sql(query)
+              val scanTasks = executedNativeIcebergTableScanExec(df).staticPlan.scanTasks
+              val tasksByFile = scanTasks.groupBy(_.location)
+              assert(tasksByFile.size == fileCount)
+              assert(tasksByFile.values.forall(_.size > 1))
+              val expectedPartitions = if (maxPartitionBytes == "1") scanTasks.size else 1
+              checkNativeScanMetrics(df, expected, fileCount, expectedPartitions)
+            }
           }
         }
 
-        spark.sparkContext.addSparkListener(listener)
-        try {
-          checkAnswer(df, Seq(Row(1, "a")))
-          assert(driverMetricUpdatesPosted.await(30, TimeUnit.SECONDS))
-        } finally {
-          spark.sparkContext.removeSparkListener(listener)
+        checkNativeScanMetrics(
+          sql("SELECT id, p FROM local.db.t_metrics_ranges WHERE p = 9"),
+          Seq.empty,
+          0L,
+          0L)
+
+        sql("CREATE TABLE local.db.t_metrics_dim USING iceberg AS SELECT 1 AS id, 2 AS p")
+        withSQLConf(
+          "spark.sql.files.maxPartitionBytes" -> "1048576",
+          "spark.sql.optimizer.dynamicPartitionPruning.enabled" -> "true",
+          "spark.sql.optimizer.dynamicPartitionPruning.reuseBroadcastOnly" -> "true",
+          "spark.sql.autoBroadcastJoinThreshold" -> "1024") {
+          val df = sql("""SELECT /*+ BROADCAST(d) */ f.id, f.p
+              |FROM local.db.t_metrics_ranges f JOIN local.db.t_metrics_dim d ON f.p = d.p
+              |WHERE d.id = 1
+              |""".stripMargin)
+          val scan = executedNativeIcebergTableScanExec(df, "t_metrics_ranges")
+          assert(scan.runtimeFilters.nonEmpty)
+          assert(scan.staticPlan.scanTasks.map(_.location).distinct.size == 2)
+          checkNativeScanMetrics(
+            df,
+            (rowsPerFile until 2 * rowsPerFile).map(id => Row(id, 2)),
+            1L,
+            1L,
+            "t_metrics_ranges")
         }
 
-        val driverMetricValues = driverMetricUpdates
-          .iterator()
-          .asScala
-          .toSeq
-          .groupBy(_._1)
-          .mapValues(_.map(_._2).sum)
-          .toMap
-        assert(driverMetricValues.getOrElse(metricIds("numPartitions"), 0L) > 0)
-        assert(driverMetricValues.getOrElse(metricIds("numFiles"), 0L) > 0)
+        sql("DELETE FROM local.db.t_metrics_ranges WHERE p = 1")
+        val changesQuery = "SELECT id, p, _change_type FROM local.db.t_metrics_ranges.changes"
+        val expectedChanges =
+          (0 until 2 * rowsPerFile).map(id => Row(id, id / rowsPerFile + 1, "INSERT")) ++
+            (0 until rowsPerFile).map(id => Row(id, 1, "DELETE"))
+        withSQLConf("spark.auron.enabled" -> "false") {
+          checkAnswer(sql(changesQuery), expectedChanges)
+        }
+        val changes = sql(changesQuery)
+        val changelogScan = executedNativeIcebergTableScanExec(changes)
+        val changelogTasks = changelogScan.staticPlan.scanTasks
+        assert(changelogTasks.size > changelogTasks.map(_.location).distinct.size)
+        checkNativeScanMetrics(changes, expectedChanges, changelogTasks.size, 1L)
       }
     }
   }
@@ -165,6 +392,47 @@ class AuronIcebergIntegrationSuite
     }
   }
 
+  Seq("parquet", "orc").foreach { format =>
+    test(s"iceberg native scan fills omitted identity partition columns: $format") {
+      withTable("local.db.t_identity") {
+        sql("""CREATE TABLE local.db.t_identity (id INT, p STRING, d DATE, amount DECIMAL(8, 2))
+            |USING iceberg PARTITIONED BY (amount, p, d)""".stripMargin)
+        val table = Spark3Util.loadIcebergTable(spark, "local.db.t_identity")
+        val dataSchema = table.schema().select("id")
+        val append = table.newAppend()
+        Seq("east", "west", null).zipWithIndex.foreach { case (value, index) =>
+          val partition = new PartitionData(table.spec().partitionType())
+          partition.set(0, if (value == null) null else new java.math.BigDecimal("12.34"))
+          partition.set(1, value)
+          partition.set(2, if (value == null) null else Int.box(20000 + index))
+          val path = table.locationProvider().newDataLocation(s"identity-$index.$format")
+          val output = table.encryption().encrypt(table.io().newOutputFile(path))
+          val writer = new GenericAppenderFactory(dataSchema, table.spec())
+            .newDataWriter(output, FileFormat.fromString(format), partition)
+          val record = GenericRecord.create(dataSchema)
+          record.setField("id", Int.box(index))
+          try {
+            writer.write(record)
+          } finally {
+            writer.close()
+          }
+          append.appendFile(writer.toDataFile())
+        }
+        append.commit()
+
+        val df = checkSparkAnswerAndOperator("SELECT p, id FROM local.db.t_identity")
+        checkAnswer(df, Seq(Row("east", 0), Row("west", 1), Row(null, 2)))
+        checkSparkAnswerAndOperator("SELECT p FROM local.db.t_identity WHERE p = 'east'")
+        checkSparkAnswerAndOperator("SELECT p FROM local.db.t_identity WHERE p IS NULL")
+        checkSparkAnswerAndOperator("SELECT amount, d, p FROM local.db.t_identity")
+        checkSparkAnswerAndOperator("SELECT id, p, _file, _spec_id FROM local.db.t_identity")
+        checkSparkAnswerAndOperator(
+          "SELECT id, p, d, amount, _change_type FROM local.db.t_identity.changes")
+
+      }
+    }
+  }
+
   test("iceberg native scan is applied for partitioned COW table with filter") {
     withTable("local.db.t_partition") {
       sql("""
@@ -191,7 +459,7 @@ class AuronIcebergIntegrationSuite
       sql("create table local.db.t_dpp_dim using iceberg as select 1 as id, 2 as p")
 
       withSQLConf(
-        "spark.auron.enable" -> "true",
+        "spark.auron.enabled" -> "true",
         "spark.auron.enable.iceberg.scan" -> "true",
         "spark.sql.optimizer.dynamicPartitionPruning.enabled" -> "true",
         "spark.sql.optimizer.dynamicPartitionPruning.reuseBroadcastOnly" -> "true",
@@ -223,7 +491,7 @@ class AuronIcebergIntegrationSuite
       sql("create table local.db.t_dpp_empty_dim using iceberg as select 1 as id, 9 as p")
 
       withSQLConf(
-        "spark.auron.enable" -> "true",
+        "spark.auron.enabled" -> "true",
         "spark.auron.enable.iceberg.scan" -> "true",
         "spark.sql.optimizer.dynamicPartitionPruning.enabled" -> "true",
         "spark.sql.optimizer.dynamicPartitionPruning.reuseBroadcastOnly" -> "true",
@@ -271,7 +539,7 @@ class AuronIcebergIntegrationSuite
       sql("create table local.db.t_orc_dpp_dim using iceberg as select 1 as id, 2 as p")
 
       withSQLConf(
-        "spark.auron.enable" -> "true",
+        "spark.auron.enabled" -> "true",
         "spark.auron.enable.iceberg.scan" -> "true",
         "spark.sql.optimizer.dynamicPartitionPruning.enabled" -> "true",
         "spark.sql.optimizer.dynamicPartitionPruning.reuseBroadcastOnly" -> "true",
@@ -299,6 +567,12 @@ class AuronIcebergIntegrationSuite
       val df = sql("select id, new_name from local.db.t_rename")
       checkAnswer(df, Seq(Row(1, "before"), Row(2, "after")))
       assert(df.queryExecution.executedPlan.toString().contains("NativeIcebergTableScan"))
+      for (pageFiltering <- Seq("false", "true")) {
+        withSQLConf("spark.auron.parquet.enable.pageFiltering" -> pageFiltering) {
+          checkSparkAnswerAndOperator(
+            "select id from local.db.t_rename where new_name = 'before'")
+        }
+      }
     }
   }
 
@@ -310,11 +584,81 @@ class AuronIcebergIntegrationSuite
       sql("alter table local.db.t_drop_add add column value string")
       sql("insert into local.db.t_drop_add values (2, 'new')")
 
-      val df = sql("select id, value from local.db.t_drop_add")
+      val df = checkSparkAnswerAndOperator("select id, value from local.db.t_drop_add")
       checkAnswer(df, Seq(Row(1, null), Row(2, "new")))
-      assert(df.queryExecution.executedPlan.toString().contains("NativeIcebergTableScan"))
+      // The old file has no matching field when only the new column is projected.
+      checkSparkAnswerAndOperator("select value from local.db.t_drop_add")
+      for (pageFiltering <- Seq("false", "true")) {
+        withSQLConf("spark.auron.parquet.enable.pageFiltering" -> pageFiltering) {
+          checkSparkAnswerAndOperator("select id from local.db.t_drop_add where value is null")
+          checkSparkAnswerAndOperator("select id from local.db.t_drop_add where value = 'old'")
+          checkSparkAnswerAndOperator(
+            "select id from local.db.t_drop_add where value is null or value = 'new'")
+        }
+      }
     }
   }
+
+  Seq(
+    (IntegerType, LongType, -7L, 2147483648L),
+    (FloatType, DoubleType, 1.5d, 1.0000000000000002d),
+    (
+      DecimalType(9, 2),
+      DecimalType(18, 2),
+      new java.math.BigDecimal("-123.45"),
+      new java.math.BigDecimal("12345678.90")))
+    .foreach { case (oldType, newType, oldValue, newValue) =>
+      test(
+        s"iceberg native parquet scan reads mixed files after ${oldType.sql} to ${newType.sql} promotion") {
+        val table = "local.db.t_type_promotion"
+        val oldLiteral = s"CAST('$oldValue' AS ${oldType.sql})"
+        val newLiteral = s"CAST('$newValue' AS ${newType.sql})"
+
+        withTable(table) {
+          sql(s"""CREATE TABLE $table (id INT, v ${oldType.sql}) USING iceberg
+                 |TBLPROPERTIES ('write.format.default' = 'parquet')
+                 |""".stripMargin)
+          sql(s"INSERT INTO $table VALUES (1, $oldLiteral), (2, NULL)")
+          val oldSnapshotId = currentSnapshotId(table)
+          sql(s"ALTER TABLE $table ALTER COLUMN v TYPE ${newType.sql}")
+          sql(s"INSERT INTO $table VALUES (3, $newLiteral), (4, NULL)")
+
+          val iceberg = Spark3Util.loadIcebergTable(spark, table)
+          val newSnapshot = iceberg.currentSnapshot()
+          assert(newSnapshot.snapshotId() != oldSnapshotId)
+          val filesBySnapshot = Seq(iceberg.snapshot(oldSnapshotId), newSnapshot)
+            .map(_.addedDataFiles(iceberg.io()).asScala.map(_.location()).toSet)
+          assert(filesBySnapshot.forall(_.nonEmpty))
+
+          val projected = checkSparkAnswerAndOperator(s"SELECT id, v FROM $table")
+          assert(projected.schema("v").dataType == newType)
+          val scan = executedNativeIcebergTableScanExec(projected)
+          assert(scan.staticPlan.scanTasks.map(_.location).toSet == filesBySnapshot.flatten.toSet)
+          checkAnswer(
+            projected,
+            Seq(Row(1, oldValue), Row(2, null), Row(3, newValue), Row(4, null)))
+
+          for (pageFiltering <- Seq("false", "true")) {
+            withSQLConf("spark.auron.parquet.enable.pageFiltering" -> pageFiltering) {
+              checkAnswer(
+                checkSparkAnswerAndOperator(s"SELECT id FROM $table WHERE v >= -1000"),
+                Seq(Row(1), Row(3)))
+              checkAnswer(
+                checkSparkAnswerAndOperator(s"SELECT id FROM $table WHERE v = $newLiteral"),
+                Seq(Row(3)))
+              checkAnswer(
+                checkSparkAnswerAndOperator(s"SELECT id FROM $table WHERE v IS NULL"),
+                Seq(Row(2), Row(4)))
+            }
+          }
+
+          checkAnswer(
+            checkSparkAnswerAndOperator(
+              s"SELECT id < 3, SUM(v), COUNT(v) FROM $table GROUP BY id < 3"),
+            Seq(Row(true, oldValue, 1L), Row(false, newValue, 1L)))
+        }
+      }
+    }
 
   test("iceberg ORC scan falls back after a top-level column rename") {
     withTable("local.db.t_orc_rename") {
@@ -407,6 +751,141 @@ class AuronIcebergIntegrationSuite
     }
   }
 
+  Seq("parquet", "orc").foreach { format =>
+    test(s"iceberg primitive projections remain native after nested schema evolution: $format") {
+      withTable("local.db.t_nested_projection") {
+        sql(s"""CREATE TABLE local.db.t_nested_projection (
+             |  id INT, payload STRUCT<a: INT, b: STRING>,
+             |  items ARRAY<INT>, attributes MAP<STRING, INT>
+             |) USING iceberg TBLPROPERTIES ('write.format.default' = '$format')
+             |""".stripMargin)
+        sql("""INSERT INTO local.db.t_nested_projection
+            |VALUES (1, named_struct('a', 10, 'b', 'before'), array(10), map('k', 10))
+            |""".stripMargin)
+        sql("ALTER TABLE local.db.t_nested_projection RENAME COLUMN payload.a TO renamed")
+        sql("""INSERT INTO local.db.t_nested_projection
+            |VALUES (2, named_struct('renamed', 20, 'b', 'after'), array(20), map('k', 20))
+            |""".stripMargin)
+
+        Seq("local.db.t_nested_projection", "local.db.t_nested_projection.changes").foreach {
+          source =>
+            checkAnswer(
+              checkSparkAnswerAndOperator(s"SELECT id FROM $source"),
+              Seq(Row(1), Row(2)))
+            checkAnswer(
+              checkSparkAnswerAndOperator(s"SELECT id FROM $source WHERE id = 2"),
+              Seq(Row(2)))
+            checkAnswer(
+              checkSparkAnswerAndOperator(s"SELECT id, _spec_id FROM $source"),
+              Seq(Row(1, 0), Row(2, 0)))
+            checkAnswer(
+              checkSparkAnswerAndOperator(s"SELECT _spec_id FROM $source"),
+              Seq(Row(0), Row(0)))
+            checkAnswer(
+              checkSparkAnswerAndOperator(
+                s"SELECT payload FROM $source",
+                nativeScanExpected = false),
+              Seq(Row(Row(10, "before")), Row(Row(20, "after"))))
+            checkAnswer(
+              checkSparkAnswerAndOperator(
+                s"SELECT payload.renamed FROM $source",
+                nativeScanExpected = false),
+              Seq(Row(10), Row(20)))
+            checkAnswer(
+              checkSparkAnswerAndOperator(
+                s"SELECT id FROM $source WHERE payload.renamed = 10",
+                nativeScanExpected = false),
+              Seq(Row(1)))
+            checkAnswer(
+              checkSparkAnswerAndOperator(
+                s"SELECT id FROM $source WHERE length(payload.b) = 6",
+                nativeScanExpected = false),
+              Seq(Row(1)))
+            checkAnswer(
+              checkSparkAnswerAndOperator(
+                s"SELECT items FROM $source",
+                nativeScanExpected = false),
+              Seq(Row(Seq(10)), Row(Seq(20))))
+            checkAnswer(
+              checkSparkAnswerAndOperator(
+                s"SELECT attributes FROM $source",
+                nativeScanExpected = false),
+              Seq(Row(Map("k" -> 10)), Row(Map("k" -> 20))))
+        }
+
+        sql("ALTER TABLE local.db.t_nested_projection DROP COLUMN payload.renamed")
+        sql("""INSERT INTO local.db.t_nested_projection
+            |VALUES (3, named_struct('b', 'dropped'), array(30), map('k', 30))
+            |""".stripMargin)
+        Seq("local.db.t_nested_projection", "local.db.t_nested_projection.changes").foreach {
+          source =>
+            checkAnswer(
+              checkSparkAnswerAndOperator(s"SELECT id FROM $source"),
+              Seq(Row(1), Row(2), Row(3)))
+            checkAnswer(
+              checkSparkAnswerAndOperator(
+                s"SELECT payload FROM $source",
+                nativeScanExpected = false),
+              Seq(Row(Row("before")), Row(Row("after")), Row(Row("dropped"))))
+        }
+
+        sql("ALTER TABLE local.db.t_nested_projection ADD COLUMN payload.renamed INT")
+        sql("""INSERT INTO local.db.t_nested_projection
+            |VALUES (4, named_struct('b', 'added', 'renamed', 40), array(40), map('k', 40))
+            |""".stripMargin)
+        Seq("local.db.t_nested_projection", "local.db.t_nested_projection.changes").foreach {
+          source =>
+            checkAnswer(
+              checkSparkAnswerAndOperator(s"SELECT id FROM $source"),
+              Seq(Row(1), Row(2), Row(3), Row(4)))
+            checkAnswer(
+              checkSparkAnswerAndOperator(
+                s"SELECT payload.renamed FROM $source",
+                nativeScanExpected = false),
+              Seq(Row(null), Row(null), Row(null), Row(40)))
+            checkAnswer(
+              checkSparkAnswerAndOperator(
+                s"SELECT id FROM $source WHERE payload.renamed IS NULL",
+                nativeScanExpected = false),
+              Seq(Row(1), Row(2), Row(3)))
+        }
+      }
+    }
+
+    test(s"iceberg primitive projections preserve top-level evolution guards: $format") {
+      withTable("local.db.t_mixed_projection") {
+        sql(s"""CREATE TABLE local.db.t_mixed_projection (
+             |  id INT, value STRING, payload STRUCT<a: INT>
+             |) USING iceberg TBLPROPERTIES ('write.format.default' = '$format')
+             |""".stripMargin)
+        sql("""INSERT INTO local.db.t_mixed_projection
+            |VALUES (1, 'old', named_struct('a', 10))
+            |""".stripMargin)
+        sql("ALTER TABLE local.db.t_mixed_projection RENAME COLUMN id TO renamed_id")
+        sql("ALTER TABLE local.db.t_mixed_projection RENAME COLUMN payload.a TO renamed")
+        sql("ALTER TABLE local.db.t_mixed_projection DROP COLUMN value")
+        sql("ALTER TABLE local.db.t_mixed_projection ADD COLUMN value STRING")
+        sql("""INSERT INTO local.db.t_mixed_projection
+            |VALUES (2, named_struct('renamed', 20), 'new')
+            |""".stripMargin)
+
+        Seq("local.db.t_mixed_projection", "local.db.t_mixed_projection.changes").foreach {
+          source =>
+            checkAnswer(
+              checkSparkAnswerAndOperator(
+                s"SELECT renamed_id, value FROM $source",
+                nativeScanExpected = format == "parquet"),
+              Seq(Row(1, null), Row(2, "new")))
+            checkAnswer(
+              checkSparkAnswerAndOperator(
+                s"SELECT renamed_id, payload.renamed FROM $source",
+                nativeScanExpected = false),
+              Seq(Row(1, 10), Row(2, 20)))
+        }
+      }
+    }
+  }
+
   test("iceberg native scan is applied when delete files are null (format v1)") {
     withTable("local.db.t_v1") {
       sql("""
@@ -446,6 +925,145 @@ class AuronIcebergIntegrationSuite
       val plan = df.queryExecution.executedPlan.toString()
       assert(plan.contains("NativeIcebergTableScan"))
       assert(plan.contains("NativeFilter"))
+    }
+  }
+
+  Seq(
+    ("int32", 9, 2),
+    ("int64", 18, 0),
+    ("int64", 18, 2),
+    ("int64", 18, 18),
+    ("fixed_len_byte_array(8)", 18, 2))
+    .foreach { case (physicalType, precision, scale) =>
+      test(
+        s"iceberg decimal pruning skips Parquet row groups safely: $physicalType, scale $scale") {
+        withTable("local.db.t_decimal_pruning") {
+          sql(
+            s"CREATE TABLE local.db.t_decimal_pruning (id INT, d DECIMAL($precision, $scale)) USING iceberg")
+          val table = Spark3Util.loadIcebergTable(spark, "local.db.t_decimal_pruning")
+          val path = new Path(table.locationProvider().newDataLocation("decimal-pruning.parquet"))
+          val parquetSchema = MessageTypeParser.parseMessageType(s"""
+            |message decimal_pruning {
+            |  required int32 id = 1;
+            |  optional $physicalType d (DECIMAL($precision, $scale)) = 2;
+            |}
+            |""".stripMargin)
+          val groups = new SimpleGroupFactory(parquetSchema)
+          val writer = ExampleParquetWriter
+            .builder(path)
+            .withConf(spark.sessionState.newHadoopConf())
+            .withType(parquetSchema)
+            .withWriterVersion(WriterVersion.PARQUET_1_0)
+            .withDictionaryEncoding(true)
+            .withBloomFilterEnabled("d", true)
+            .withBloomFilterNDV("d", 16L)
+            .config("parquet.bloom.filter.max.bytes", "1024")
+            .withRowGroupSize(1024L)
+            .withMinRowCountForPageSizeCheck(100)
+            .withMaxRowCountForPageSizeCheck(100)
+            .build()
+          val max = BigInt(10).pow(precision).toLong - 1
+          val values =
+            Seq(Some(-max), Some(-100L), Some(0L), Some(100L), Some(500L), Some(max), None)
+          def decimalLiteral(unscaled: Long): String =
+            java.math.BigDecimal.valueOf(unscaled, scale).toPlainString
+          val rowsPerValue = 500
+          try {
+            values.zipWithIndex.foreach { case (value, index) =>
+              (0 until rowsPerValue).foreach { offset =>
+                val group = groups.newGroup().append("id", index * rowsPerValue + offset)
+                value.foreach { unscaled =>
+                  physicalType match {
+                    case "int32" => group.append("d", unscaled.toInt)
+                    case "int64" => group.append("d", unscaled)
+                    case _ =>
+                      group.append(
+                        "d",
+                        Binary.fromConstantByteArray(
+                          java.nio.ByteBuffer.allocate(8).putLong(unscaled).array()))
+                  }
+                }
+                writer.write(group)
+              }
+            }
+          } finally {
+            writer.close()
+          }
+          val reader = ParquetFileReader.open(
+            HadoopInputFile.fromPath(path, spark.sessionState.newHadoopConf()))
+          val footer =
+            try reader.getFooter
+            finally reader.close()
+          assert(footer.getBlocks.size() > 1)
+          assert(footer.getBlocks.asScala.exists(_.getColumns.get(1).getBloomFilterOffset > 0))
+          if (physicalType != "fixed_len_byte_array(8)") {
+            assert(
+              footer.getBlocks.asScala.exists(
+                _.getColumns.get(1).getEncodings.asScala.exists(_.name() == "PLAIN_DICTIONARY")))
+          }
+          val dataFile = DataFiles
+            .builder(table.spec())
+            .withInputFile(table.io().newInputFile(path.toString))
+            .withRecordCount(values.size * rowsPerValue)
+            .build()
+          table.newAppend().appendFile(dataFile).commit()
+
+          withSQLConf(
+            "spark.sql.adaptive.enabled" -> "false",
+            "spark.auron.parquet.enable.pageFiltering" -> "false",
+            "spark.auron.parquet.enable.bloomFilter" -> "true") {
+            Seq(
+              s"= ${decimalLiteral(100)}",
+              s"= ${decimalLiteral(-100)}",
+              "= 0",
+              s"= ${decimalLiteral(500)}",
+              s"= ${decimalLiteral(150)}",
+              s"= ${decimalLiteral(max)}",
+              s"= ${decimalLiteral(-max)}",
+              "< 0",
+              s"<= ${decimalLiteral(-100)}",
+              "> 0",
+              s">= ${decimalLiteral(100)}")
+              .foreach { predicate =>
+                val df = checkSparkAnswerAndOperator(
+                  s"SELECT * FROM local.db.t_decimal_pruning WHERE d $predicate")
+                val scanPlan = icebergScanPlan(df).get
+                assert(scanPlan.scanTasks.map(_.location).distinct.size == 1)
+                assert(scanPlan.pruningPredicates.nonEmpty)
+                assert(df.queryExecution.executedPlan.toString.contains("NativeFilter"))
+                val scan = executedNativeIcebergTableScanExec(df)
+                assert(scan.metrics("numFiles").value == 1L)
+                // Exclude pruning provided by IS NOT NULL, with page filtering disabled.
+                assert(
+                  scan.metrics("output_rows").value < values.count(_.nonEmpty) * rowsPerValue)
+                assert(scan.metrics("row_groups_pruned_bloom_filter").value == 0)
+              }
+            checkSparkAnswerAndOperator(
+              "SELECT * FROM local.db.t_decimal_pruning WHERE d IS NULL")
+            checkSparkAnswerAndOperator(
+              s"SELECT * FROM local.db.t_decimal_pruning WHERE d != ${decimalLiteral(100)}")
+            checkSparkAnswerAndOperator(
+              s"SELECT * FROM local.db.t_decimal_pruning WHERE d IN (${decimalLiteral(100)}, ${decimalLiteral(500)})")
+            checkSparkAnswerAndOperator(
+              s"SELECT * FROM local.db.t_decimal_pruning WHERE d = ${decimalLiteral(100)} OR id < 10")
+            checkSparkAnswerAndOperator(
+              s"SELECT * FROM local.db.t_decimal_pruning.changes WHERE d = ${decimalLiteral(100)}")
+            withSQLConf("spark.auron.parquet.enable.pageFiltering" -> "true") {
+              checkSparkAnswerAndOperator(
+                s"SELECT * FROM local.db.t_decimal_pruning WHERE d = ${decimalLiteral(100)}")
+            }
+          }
+        }
+      }
+    }
+
+  test("iceberg ORC decimal comparisons keep post-scan filtering") {
+    withTable("local.db.t_orc_decimal") {
+      sql("""CREATE TABLE local.db.t_orc_decimal (id INT, d DECIMAL(18, 2)) USING iceberg
+          |TBLPROPERTIES ('write.format.default'='orc')""".stripMargin)
+      sql("INSERT INTO local.db.t_orc_decimal VALUES (1, -1.00), (2, 1.00), (3, NULL)")
+      val df = checkSparkAnswerAndOperator("SELECT * FROM local.db.t_orc_decimal WHERE d = 1.00")
+      assert(icebergScanPlan(df).get.pruningPredicates.forall(_.hasIsNotNullExpr))
     }
   }
 
@@ -543,6 +1161,119 @@ class AuronIcebergIntegrationSuite
     withTable("local.db.t4_spec_id") {
       sql("create table local.db.t4_spec_id using iceberg as select 1 as id, 'a' as v")
       checkSparkAnswerAndOperator("select _spec_id from local.db.t4_spec_id")
+    }
+  }
+
+  Seq("parquet", "orc").foreach { format =>
+    test(s"iceberg native scan supports _partition on unpartitioned tables: $format") {
+      withTable("local.db.t_partition_metadata") {
+        sql(s"""CREATE TABLE local.db.t_partition_metadata (id INT) USING iceberg
+            |TBLPROPERTIES ('write.format.default' = '$format')""".stripMargin)
+        checkSparkAnswerAndOperator("SELECT id, _partition FROM local.db.t_partition_metadata")
+        sql("INSERT INTO local.db.t_partition_metadata VALUES (1), (2)")
+        withSQLConf("spark.sql.adaptive.enabled" -> "true") {
+          val df =
+            checkSparkAnswerAndOperator(
+              "SELECT id, _partition FROM local.db.t_partition_metadata")
+          // The helper collects once; this second action must also work with AQE.
+          checkAnswer(df, Seq(Row(1, null), Row(2, null)))
+        }
+        checkSparkAnswerAndOperator("SELECT _partition FROM local.db.t_partition_metadata")
+      }
+    }
+
+    test(s"iceberg native scan supports _partition values and field projections: $format") {
+      withTable("local.db.t_partition_metadata") {
+        sql(s"""CREATE TABLE local.db.t_partition_metadata
+            |(id INT, p STRING, ts TIMESTAMP, d DATE, amount DECIMAL(8, 2)) USING iceberg
+            |PARTITIONED BY (p, bucket(4, id), days(ts), d, amount)
+            |TBLPROPERTIES ('write.format.default' = '$format')""".stripMargin)
+        sql("""INSERT INTO local.db.t_partition_metadata VALUES
+            |(1, 'east', TIMESTAMP '2026-01-01 12:00:00', DATE '2026-01-01', 12.34),
+            |(2, 'west', TIMESTAMP '2026-01-02 12:00:00', DATE '2026-01-02', 56.78),
+            |(3, NULL, NULL, NULL, NULL)""".stripMargin)
+
+        checkSparkAnswerAndOperator("SELECT _partition FROM local.db.t_partition_metadata")
+        checkSparkAnswerAndOperator("SELECT id, _partition FROM local.db.t_partition_metadata")
+        checkSparkAnswerAndOperator(
+          "SELECT _partition, _file, p, id, _spec_id FROM local.db.t_partition_metadata")
+        checkSparkAnswerAndOperator(
+          "SELECT _partition.p, _partition.id_bucket, _partition.ts_day, " +
+            "_partition.d, _partition.amount FROM local.db.t_partition_metadata")
+        val df = checkSparkAnswerAndOperator(
+          "SELECT id, _partition.p FROM local.db.t_partition_metadata")
+        checkAnswer(df, Seq(Row(1, "east"), Row(2, "west"), Row(3, null)))
+      }
+    }
+
+    test(s"iceberg native scan supports _partition across partition specs: $format") {
+      withTable("local.db.t_partition_metadata") {
+        sql(s"""CREATE TABLE local.db.t_partition_metadata
+            |(id INT, p STRING, ts TIMESTAMP) USING iceberg
+            |PARTITIONED BY (p, bucket(4, id))
+            |TBLPROPERTIES ('format-version' = '2', 'write.format.default' = '$format')
+            |""".stripMargin)
+        sql("""INSERT INTO local.db.t_partition_metadata VALUES
+            |(1, 'east', TIMESTAMP '2026-01-01 12:00:00'), (2, NULL, NULL)""".stripMargin)
+        sql("ALTER TABLE local.db.t_partition_metadata DROP PARTITION FIELD p")
+        sql("ALTER TABLE local.db.t_partition_metadata ADD PARTITION FIELD days(ts)")
+        sql("""INSERT INTO local.db.t_partition_metadata VALUES
+            |(3, 'west', TIMESTAMP '2026-01-03 12:00:00'), (4, NULL, NULL)""".stripMargin)
+
+        val df = checkSparkAnswerAndOperator(
+          "SELECT id, _partition, _spec_id FROM local.db.t_partition_metadata")
+        assert(df.collect().map(_.getInt(2)).distinct.length == 2)
+        checkSparkAnswerAndOperator("SELECT _partition FROM local.db.t_partition_metadata")
+        val fields = checkSparkAnswerAndOperator(
+          "SELECT id, _partition.p, _partition.ts_day FROM local.db.t_partition_metadata")
+        val rows = fields.collect().map(row => row.getInt(0) -> row).toMap
+        assert(rows(1).getString(1) == "east" && rows(1).isNullAt(2))
+        assert(rows(3).isNullAt(1) && !rows(3).isNullAt(2))
+        assert(rows(2).isNullAt(1) && rows(2).isNullAt(2))
+        assert(rows(4).isNullAt(1) && rows(4).isNullAt(2))
+      }
+    }
+  }
+
+  test("iceberg _partition scan falls back for unsupported partition types") {
+    withTable("local.db.t_partition_metadata") {
+      sql("""CREATE TABLE local.db.t_partition_metadata (id INT, p DECIMAL(20, 2))
+          |USING iceberg PARTITIONED BY (p)""".stripMargin)
+      sql("INSERT INTO local.db.t_partition_metadata VALUES (1, 12.34)")
+      val query = "SELECT _partition FROM local.db.t_partition_metadata"
+      var expected: Seq[Row] = Nil
+      withSQLConf("spark.auron.enabled" -> "false") {
+        expected = sql(query).collect().toSeq
+      }
+      withSQLConf("spark.auron.enabled" -> "true", "spark.auron.enable.iceberg.scan" -> "true") {
+        val df = sql(query)
+        checkAnswer(df, expected)
+        assert(!df.queryExecution.executedPlan.toString().contains("NativeIcebergTableScan"))
+      }
+    }
+  }
+
+  test("iceberg _partition scan falls back for row metadata and changelog tasks") {
+    withTable("local.db.t_partition_metadata") {
+      sql(
+        "CREATE TABLE local.db.t_partition_metadata (id INT, p STRING) " +
+          "USING iceberg PARTITIONED BY (p)")
+      sql("INSERT INTO local.db.t_partition_metadata VALUES (1, 'east')")
+      Seq(
+        "SELECT id, _partition, _pos FROM local.db.t_partition_metadata",
+        "SELECT id, _partition FROM local.db.t_partition_metadata.changes").foreach { query =>
+        var expected: Seq[Row] = Nil
+        withSQLConf("spark.auron.enabled" -> "false") {
+          expected = sql(query).collect().toSeq
+        }
+        withSQLConf(
+          "spark.auron.enabled" -> "true",
+          "spark.auron.enable.iceberg.scan" -> "true") {
+          val df = sql(query)
+          checkAnswer(df, expected)
+          assert(!df.queryExecution.executedPlan.toString().contains("NativeIcebergTableScan"))
+        }
+      }
     }
   }
 
@@ -656,13 +1387,50 @@ class AuronIcebergIntegrationSuite
           And(
             EqualTo(attributes("_commit_snapshot_id"), Literal(secondSnapshotId)),
             EqualTo(attributes("id"), Literal(2))),
-        expectedTaskCount = 3)
+        expectedTaskCount = 1)
       checkPlan(
         attributes =>
           EqualTo(attributes("_commit_snapshot_id").newInstance(), Literal(secondSnapshotId)),
         expectedTaskCount = 3)
+      checkPlan(
+        attributes =>
+          And(
+            EqualTo(attributes("id"), Literal(2)),
+            EqualTo(attributes("_commit_snapshot_id"), Literal(secondSnapshotId))),
+        expectedTaskCount = 1)
+      checkPlan(
+        attributes =>
+          And(
+            EqualTo(attributes("_commit_snapshot_id").newInstance(), Literal(secondSnapshotId)),
+            EqualTo(attributes("id"), Literal(2))),
+        expectedTaskCount = 3)
+      checkPlan(
+        attributes =>
+          And(
+            EqualTo(attributes("_commit_snapshot_id"), Literal(secondSnapshotId)),
+            EqualTo(attributes("_commit_snapshot_id").newInstance(), Literal(-1L))),
+        expectedTaskCount = 1)
+      checkPlan(
+        attributes =>
+          And(
+            GreaterThan(Rand(Literal(0L)), Literal(0.5)),
+            EqualTo(attributes("_commit_snapshot_id"), Literal(secondSnapshotId))),
+        expectedTaskCount = 3)
 
-      withSQLConf("spark.auron.enable" -> "true", "spark.auron.enable.iceberg.scan" -> "true") {
+      val projectedScan =
+        rawChangelogScan("local.db.t_changelog_direct_pruning", startSnapshotId, endSnapshotId)
+      val projectedId =
+        Alias(Add(projectedScan.output.find(_.name == "id").get, Literal(1)), "next_id")()
+      val project = ProjectExec(projectedScan.output :+ projectedId, projectedScan)
+      val condition = And(
+        EqualTo(
+          projectedScan.output.find(_.name == "_commit_snapshot_id").get,
+          Literal(secondSnapshotId)),
+        EqualTo(projectedId.toAttribute, Literal(3)))
+      new IcebergConvertProvider().prepare(FilterExec(condition, project))
+      assert(IcebergScanSupport.plan(projectedScan).get.scanTasks.size == 1)
+
+      withSQLConf("spark.auron.enabled" -> "true", "spark.auron.enable.iceberg.scan" -> "true") {
         val scan =
           rawChangelogScan("local.db.t_changelog_direct_pruning", startSnapshotId, endSnapshotId)
         val commitSnapshotId = scan.output.find(_.name == "_commit_snapshot_id").get
@@ -697,11 +1465,11 @@ class AuronIcebergIntegrationSuite
           endSnapshotId)
 
         def checkQuery(query: String, expected: Seq[Row], expectedTaskCount: Int): Unit = {
-          withSQLConf("spark.auron.enable" -> "false") {
+          withSQLConf("spark.auron.enabled" -> "false") {
             checkAnswer(sql(query), expected)
           }
           withSQLConf(
-            "spark.auron.enable" -> "true",
+            "spark.auron.enabled" -> "true",
             "spark.auron.enable.iceberg.scan" -> "true") {
             if (expectedTaskCount > 0) {
               val df = sql(query)
@@ -768,6 +1536,112 @@ class AuronIcebergIntegrationSuite
     }
   }
 
+  test("iceberg native changelog scan prunes tasks by _file and _spec_id") {
+    val tableName = "local.db.t_changelog_file_spec_pruning"
+    withTable(tableName) {
+      sql(s"""
+             |create table $tableName (id int, p int)
+             |using iceberg
+             |partitioned by (p)
+             |tblproperties ('format-version' = '2')
+             |""".stripMargin)
+      sql(s"insert into $tableName values (1, 1)")
+      val startSnapshotId = currentSnapshotId(tableName)
+      sql(s"delete from $tableName where p = 1")
+      sql(s"insert into $tableName values (2, 2)")
+      sql(s"alter table $tableName add partition field bucket(4, id)")
+      sql(s"insert into $tableName values (3, 3)")
+      val endSnapshotId = currentSnapshotId(tableName)
+
+      def collectChanges(columns: String*): Seq[Row] = {
+        var rows: Seq[Row] = Nil
+        withSQLConf("spark.auron.enabled" -> "false") {
+          rows = spark.read
+            .option("start-snapshot-id", startSnapshotId)
+            .option("end-snapshot-id", endSnapshotId)
+            .table(s"$tableName.changes")
+            .select(columns.head, columns.tail: _*)
+            .collect()
+            .toSeq
+        }
+        rows
+      }
+      val changeById = collectChanges("id", "_change_type", "_change_ordinal")
+        .map(r => r.getInt(0) -> ((r.getString(1), r.getInt(2))))
+        .toMap
+      val fileSpecRows = collectChanges("id", "_spec_id", "_file")
+      val specById = fileSpecRows.map(r => r.getInt(0) -> r.getInt(1)).toMap
+      val fileById = fileSpecRows.map(r => r.getInt(0) -> r.getString(2)).toMap
+      assert(
+        changeById.keys.toSeq.sorted.map(id =>
+          (id, changeById(id)._1, changeById(id)._2, specById(id))) ==
+          Seq((1, "DELETE", 0, 0), (2, "INSERT", 1, 0), (3, "INSERT", 2, 1)))
+
+      def checkPlan(
+          condition: Map[String, Attribute] => Expression,
+          expectedTaskCount: Int): Unit = {
+        val scan = rawChangelogScan(
+          tableName,
+          startSnapshotId,
+          endSnapshotId,
+          Seq("id", "_change_type", "_spec_id", "_file"))
+        val attributes = scan.output.map(attribute => attribute.name -> attribute).toMap
+        val predicate = condition(attributes)
+        new IcebergConvertProvider().prepare(FilterExec(predicate, scan))
+        assert(IcebergScanSupport.plan(scan).get.scanTasks.size == expectedTaskCount, predicate)
+      }
+
+      checkPlan(a => EqualTo(a("_spec_id"), Literal(1)), 1)
+      checkPlan(a => EqualTo(Literal(0), a("_spec_id")), 2)
+      checkPlan(a => In(a("_spec_id"), Seq(Literal(1), Literal(99))), 1)
+      checkPlan(a => EqualTo(a("_spec_id"), Literal(99)), 0)
+      checkPlan(a => EqualTo(a("_file"), Literal(fileById(1))), 1)
+      checkPlan(
+        a => In(a("_file"), Seq(Literal(fileById(2)), Literal.create(null, StringType))),
+        1)
+      checkPlan(a => InSet(a("_file"), Set(UTF8String.fromString(fileById(3)))), 1)
+      checkPlan(a => EqualTo(a("_file"), Literal("missing")), 0)
+      checkPlan(
+        a =>
+          And(EqualTo(a("_spec_id"), Literal(0)), EqualTo(a("_change_type"), Literal("INSERT"))),
+        1)
+      checkPlan(a => IsNotNull(a("_file")), 3)
+      checkPlan(a => EqualTo(a("_spec_id").newInstance(), Literal(1)), 3)
+      checkPlan(a => EqualTo(Cast(a("_spec_id"), LongType), Literal(1L)), 3)
+      checkPlan(a => Not(EqualTo(a("_spec_id"), Literal(0))), 3)
+
+      val viewName = "t_changelog_file_spec_pruning_events"
+      withTempView(viewName) {
+        spark.read
+          .option("start-snapshot-id", startSnapshotId)
+          .option("end-snapshot-id", endSnapshotId)
+          .table(s"$tableName.changes")
+          .select("id", "_spec_id", "_file")
+          .createOrReplaceTempView(viewName)
+
+        def checkPruned(predicate: String, expectedId: Int): Unit = {
+          val df = checkSparkAnswerAndOperator(s"""
+               |select c.id
+               |from $viewName c
+               |where exists (
+               |  select 1
+               |  from values (1), (2), (3), (4) as w(id)
+               |  where w.id = c.id and $predicate
+               |)
+               |""".stripMargin)
+          val scan = executedNativeIcebergTableScanExec(df, "t_changelog_file_spec_pruning")
+          assert(scan.staticPlan.scanTasks.size == 1, predicate)
+          assert(scan.metrics("numFiles").value == 1L, predicate)
+          checkAnswer(df, Seq(Row(expectedId)))
+        }
+
+        checkPruned("c._spec_id = 1", 3)
+        checkPruned(s"c._file = '${fileById(2)}'", 2)
+        checkPruned(s"c._file = '${fileById(1)}'", 1)
+      }
+    }
+  }
+
   test("iceberg native scan supports full-data-file delete changelog scan") {
     withTable("local.db.t_changelog_full_file_delete") {
       withTempView("t_changelog_full_file_delete_changes") {
@@ -797,10 +1671,12 @@ class AuronIcebergIntegrationSuite
             |order by id
             |""".stripMargin
         val expected = Seq(Row(1, "a", 1, "DELETE"))
-        withSQLConf("spark.auron.enable" -> "false") {
+        withSQLConf("spark.auron.enabled" -> "false") {
           checkAnswer(sql(query), expected)
         }
-        withSQLConf("spark.auron.enable" -> "true", "spark.auron.enable.iceberg.scan" -> "true") {
+        withSQLConf(
+          "spark.auron.enabled" -> "true",
+          "spark.auron.enable.iceberg.scan" -> "true") {
           val df = sql(query)
           checkAnswer(df, expected)
           val nativeScan = executedNativeIcebergTableScanExec(df)
@@ -812,13 +1688,204 @@ class AuronIcebergIntegrationSuite
             |from t_changelog_full_file_delete_changes
             |where _change_type = 'INSERT'
             |""".stripMargin
-        withSQLConf("spark.auron.enable" -> "false") {
+        withSQLConf("spark.auron.enabled" -> "false") {
           checkAnswer(sql(metadataFilterQuery), Seq.empty)
         }
-        withSQLConf("spark.auron.enable" -> "true", "spark.auron.enable.iceberg.scan" -> "true") {
+        withSQLConf(
+          "spark.auron.enabled" -> "true",
+          "spark.auron.enable.iceberg.scan" -> "true") {
           val df = sql(metadataFilterQuery)
           checkAnswer(df, Seq.empty)
+          // The changelog view's row processing prevents pushing this filter down to the scan.
           assert(executedNativeIcebergTableScanExec(df).metrics("numFiles").value == 1L)
+        }
+      }
+    }
+  }
+
+  test(
+    "iceberg native changelog scan prunes full-data-file delete tasks by metadata predicates") {
+    val tableName = "local.db.t_changelog_delete_pruning"
+    withTable(tableName) {
+      sql(s"""
+             |create table $tableName (id int, p int)
+             |using iceberg
+             |partitioned by (p)
+             |tblproperties ('format-version' = '2')
+             |""".stripMargin)
+      sql(s"insert into $tableName values (1, 1), (2, 2)")
+      val startSnapshotId = currentSnapshotId(tableName)
+      sql(s"delete from $tableName where p = 1")
+      val firstDeleteSnapshotId = currentSnapshotId(tableName)
+      sql(s"insert into $tableName values (3, 3), (4, 3)")
+      val insertSnapshotId = currentSnapshotId(tableName)
+      sql(s"delete from $tableName where p = 2")
+      val endSnapshotId = currentSnapshotId(tableName)
+
+      val scan = rawChangelogScan(tableName, startSnapshotId, endSnapshotId)
+      val tasks = scan.scan.toBatch.planInputPartitions().toSeq.flatMap(icebergScanTasks)
+      assert(tasks.size == 3)
+      assert(tasks.count(_.isInstanceOf[AddedRowsScanTask]) == 1)
+      val deleteTasks = tasks.collect { case task: DeletedDataFileScanTask => task }
+      assert(deleteTasks.size == 2)
+      assert(deleteTasks.forall(_.existingDeletes().isEmpty))
+
+      val firstDelete = Row(1, 1, "DELETE", 0, firstDeleteSnapshotId)
+      val insert = Row(3, 3, "INSERT", 1, insertSnapshotId)
+      val otherInsert = Row(4, 3, "INSERT", 1, insertSnapshotId)
+      val secondDelete = Row(2, 2, "DELETE", 2, endSnapshotId)
+      val cases: Seq[(Map[String, Attribute] => Expression, Seq[Row], Int)] = Seq(
+        (
+          attributes => EqualTo(attributes("_change_type"), Literal("DELETE")),
+          Seq(firstDelete, secondDelete),
+          2),
+        (
+          attributes => EqualTo(attributes("_change_type"), Literal("INSERT")),
+          Seq(insert, otherInsert),
+          1),
+        (
+          attributes => EqualTo(attributes("_commit_snapshot_id"), Literal(endSnapshotId)),
+          Seq(secondDelete),
+          1),
+        (
+          attributes =>
+            In(
+              attributes("_commit_snapshot_id"),
+              Seq(Literal(firstDeleteSnapshotId), Literal(insertSnapshotId))),
+          Seq(firstDelete, insert, otherInsert),
+          2),
+        (attributes => EqualTo(attributes("_change_ordinal"), Literal(0)), Seq(firstDelete), 1),
+        (
+          attributes => In(attributes("_change_ordinal"), Seq(Literal(1), Literal(2))),
+          Seq(insert, otherInsert, secondDelete),
+          2),
+        (
+          attributes =>
+            And(
+              EqualTo(attributes("_change_type"), Literal("DELETE")),
+              EqualTo(attributes("_commit_snapshot_id"), Literal(firstDeleteSnapshotId))),
+          Seq(firstDelete),
+          1),
+        (
+          attributes => EqualTo(attributes("_commit_snapshot_id"), Literal(startSnapshotId)),
+          Seq.empty,
+          0),
+        (
+          attributes =>
+            And(
+              EqualTo(attributes("_change_type"), Literal("INSERT")),
+              EqualTo(attributes("_change_ordinal"), Literal(0))),
+          Seq.empty,
+          0),
+        (
+          attributes =>
+            And(
+              EqualTo(attributes("_change_type"), Literal("INSERT")),
+              EqualTo(attributes("id"), Literal(3))),
+          Seq(insert),
+          1),
+        (
+          attributes =>
+            And(
+              EqualTo(attributes("_change_type"), Literal("DELETE")),
+              GreaterThan(attributes("id"), Literal(1))),
+          Seq(secondDelete),
+          2),
+        (
+          attributes =>
+            And(
+              And(
+                In(
+                  attributes("_commit_snapshot_id"),
+                  Seq(Literal(firstDeleteSnapshotId), Literal(insertSnapshotId))),
+                EqualTo(attributes("id"), Literal(3))),
+              EqualTo(attributes("_change_type"), Literal("INSERT"))),
+          Seq(insert),
+          1),
+        (
+          attributes =>
+            And(
+              EqualTo(attributes("_change_type"), Literal("INSERT")),
+              And(
+                EqualTo(attributes("_change_ordinal"), Literal(0)),
+                EqualTo(attributes("id"), Literal(3)))),
+          Seq.empty,
+          0),
+        (
+          attributes =>
+            And(
+              EqualTo(attributes("_change_type"), Literal("INSERT")),
+              EqualTo(attributes("id"), Literal(-1))),
+          Seq.empty,
+          1),
+        (
+          attributes =>
+            And(
+              EqualTo(attributes("_change_type"), Literal("INSERT")),
+              Or(EqualTo(attributes("id"), Literal(3)), EqualTo(attributes("id"), Literal(4)))),
+          Seq(insert, otherInsert),
+          1),
+        (
+          attributes =>
+            And(
+              EqualTo(attributes("_change_type"), Literal("INSERT")),
+              Not(EqualTo(attributes("id"), Literal(4)))),
+          Seq(insert),
+          1),
+        (
+          attributes =>
+            Or(
+              And(
+                EqualTo(attributes("_change_type"), Literal("INSERT")),
+                EqualTo(attributes("id"), Literal(3))),
+              EqualTo(attributes("_change_type"), Literal("DELETE"))),
+          Seq(firstDelete, insert, secondDelete),
+          3),
+        (
+          attributes =>
+            Not(
+              And(
+                EqualTo(attributes("_change_type"), Literal("INSERT")),
+                EqualTo(attributes("id"), Literal(3)))),
+          Seq(firstDelete, otherInsert, secondDelete),
+          3),
+        (attributes => EqualTo(attributes("id"), Literal(3)), Seq(insert), 3))
+
+      cases.foreach { case (condition, expected, expectedTaskCount) =>
+        def filteredScan: FilterExec = {
+          val scan = rawChangelogScan(tableName, startSnapshotId, endSnapshotId)
+          FilterExec(
+            condition(scan.output.map(attribute => attribute.name -> attribute).toMap),
+            scan)
+        }
+
+        def checkRows(plan: SparkPlan): Unit = {
+          val schema = plan.schema
+          val rows = plan
+            .execute()
+            .mapPartitions { rows =>
+              val toScala = CatalystTypeConverters.createToScalaConverter(schema)
+              rows.map(row => toScala(row).asInstanceOf[Row])
+            }
+            .collect()
+            .toSeq
+          assert(rows.sortBy(_.getInt(0)) == expected.sortBy(_.getInt(0)), plan.treeString)
+        }
+
+        withSQLConf("spark.auron.enabled" -> "false") {
+          checkRows(filteredScan)
+        }
+        withSQLConf(
+          "spark.auron.enabled" -> "true",
+          "spark.auron.enable.iceberg.scan" -> "true") {
+          val transformed =
+            AuronColumnarOverrides(spark).preColumnarTransitions.apply(filteredScan)
+          val nativeScan = transformed.collectFirst { case native: NativeIcebergTableScanExec =>
+            native
+          }.get
+          assert(nativeScan.staticPlan.scanTasks.size == expectedTaskCount)
+          checkRows(transformed)
+          assert(nativeScan.metrics("numFiles").value == expectedTaskCount)
         }
       }
     }
@@ -848,7 +1915,7 @@ class AuronIcebergIntegrationSuite
         sql("create table local.db.t_changelog_dpp_dim using iceberg as select 1 as id, 2 as p")
 
         withSQLConf(
-          "spark.auron.enable" -> "true",
+          "spark.auron.enabled" -> "true",
           "spark.auron.enable.iceberg.scan" -> "true",
           "spark.sql.optimizer.dynamicPartitionPruning.enabled" -> "true",
           "spark.sql.optimizer.dynamicPartitionPruning.reuseBroadcastOnly" -> "true",
@@ -887,7 +1954,9 @@ class AuronIcebergIntegrationSuite
         startSnapshotId,
         endSnapshotId)
       val changeOrdinal = scan.output.find(_.name == "_change_ordinal").get
-      new IcebergConvertProvider().prepare(FilterExec(EqualTo(changeOrdinal, Literal(1)), scan))
+      val id = scan.output.find(_.name == "id").get
+      new IcebergConvertProvider().prepare(
+        FilterExec(And(EqualTo(changeOrdinal, Literal(1)), EqualTo(id, Literal(2))), scan))
 
       val copied = IcebergScanSupport.withRuntimeFilters(scan, Seq(Literal(true)))
       assert(copied.runtimeFilters.nonEmpty)
@@ -984,17 +2053,51 @@ class AuronIcebergIntegrationSuite
             |order by id, _change_type
             |""".stripMargin
         var expected: Seq[Row] = Nil
-        withSQLConf("spark.auron.enable" -> "false") {
+        withSQLConf("spark.auron.enabled" -> "false") {
           expected = sql(query).collect().toSeq
         }
         assert(expected.exists(row => row.getString(3) == "DELETE"))
         assert(expected.exists(row => row.getString(3) == "INSERT"))
-        withSQLConf("spark.auron.enable" -> "true", "spark.auron.enable.iceberg.scan" -> "true") {
+        withSQLConf(
+          "spark.auron.enabled" -> "true",
+          "spark.auron.enable.iceberg.scan" -> "true") {
           val df = sql(query)
           checkAnswer(df, expected)
           executedNativeIcebergTableScanExec(df)
         }
       }
+    }
+  }
+
+  test("iceberg snapshot scan reports mixed file formats only for selected files") {
+    val tableName = "local.db.t_mixed_formats"
+    withTable(tableName) {
+      sql(s"create table $tableName (id int, v string) using iceberg partitioned by (id)")
+      sql(s"insert into $tableName values (1, 'parquet')")
+      checkCachedPlanning(tableName, None)
+      sql(s"alter table $tableName set tblproperties ('write.format.default' = 'orc')")
+      sql(s"insert into $tableName values (2, 'orc')")
+
+      val query = s"select * from $tableName"
+      val scan = sql(query).queryExecution.sparkPlan.collectFirst { case s: BatchScanExec =>
+        s
+      }.get
+      val tasks = scan.scan.toBatch.planInputPartitions().toSeq.flatMap(icebergScanTasks)
+      val formats = tasks.collect { case task: FileScanTask => task.file().format() }
+      assert(formats.toSet == Set(FileFormat.PARQUET, FileFormat.ORC), formats)
+      checkScanFallback(query, mixedFormatsFallbackReason)
+      checkCachedPlanning(tableName, Some(mixedFormatsFallbackReason))
+      checkSparkAnswerAndOperator(s"$query where id = 1")
+      checkSparkAnswerAndOperator(s"$query where id = 2")
+
+      assert(IcebergScanSupport.plan(scan).isEmpty)
+      assert(IcebergScanSupport.fallbackReason(scan).contains(mixedFormatsFallbackReason))
+      val copied = IcebergScanSupport.withRuntimeFilters(scan, Seq(Literal(true)))
+      assert(IcebergScanSupport.fallbackReason(copied).isEmpty)
+      assert(IcebergScanSupport.plan(copied, useRuntimeFilters = true).isEmpty)
+      assert(IcebergScanSupport.fallbackReason(copied).isEmpty)
+      assert(IcebergScanSupport.plan(copied).isEmpty)
+      assert(IcebergScanSupport.fallbackReason(copied).contains(mixedFormatsFallbackReason))
     }
   }
 
@@ -1027,22 +2130,202 @@ class AuronIcebergIntegrationSuite
             |from t_changelog_mixed_formats_changes
             |order by id
             |""".stripMargin
-        var expected: Seq[Row] = Nil
-        withSQLConf("spark.auron.enable" -> "false") {
-          expected = sql(query).collect().toSeq
-        }
         val changelogTasks = changelogScanTasks(query)
         assert(changelogTasks.forall(_.isInstanceOf[AddedRowsScanTask]), changelogTasks)
         val formats = changelogTasks.collect { case task: AddedRowsScanTask =>
           task.file().format()
         }
         assert(formats.toSet == Set(FileFormat.PARQUET, FileFormat.ORC), formats)
-        withSQLConf("spark.auron.enable" -> "true", "spark.auron.enable.iceberg.scan" -> "true") {
-          val df = sql(query)
-          checkAnswer(df, expected)
-          val plan = df.queryExecution.executedPlan.toString()
-          assert(!plan.contains("NativeIcebergTableScan"))
+        checkScanFallback(query, mixedFormatsFallbackReason)
+      }
+    }
+  }
+
+  test("iceberg changelog metadata pruning runs before mixed-format fallback") {
+    val tableName = "local.db.t_changelog_mixed_format_pruning"
+    val viewName = "t_changelog_mixed_format_pruning_events"
+    withTable(tableName) {
+      withTempView(viewName) {
+        sql(s"""
+               |create table $tableName (id int, v string, p int)
+               |using iceberg
+               |partitioned by (p)
+               |tblproperties ('format-version' = '2')
+               |""".stripMargin)
+        sql(s"insert into $tableName values (1, 'seed', 1)")
+        val startSnapshotId = currentSnapshotId(tableName)
+        sql(s"delete from $tableName where p = 1")
+        sql(s"insert into $tableName values (2, 'p1', 2)")
+        sql(s"insert into $tableName values (3, 'p2', 3)")
+        sql(s"""
+               |alter table $tableName
+               |set tblproperties ('write.format.default' = 'orc')
+               |""".stripMargin)
+        sql(s"insert into $tableName values (4, 'orc', 4)")
+        val endSnapshotId = currentSnapshotId(tableName)
+
+        spark.read
+          .option("start-snapshot-id", startSnapshotId)
+          .option("end-snapshot-id", endSnapshotId)
+          .table(s"$tableName.changes")
+          .createOrReplaceTempView(viewName)
+
+        val tasks = changelogScanTasks(
+          s"select id, _change_type, _change_ordinal, _commit_snapshot_id from $viewName")
+        assert(tasks.size == 4, tasks)
+        val deleteTasks = tasks.collect { case task: DeletedDataFileScanTask => task }
+        val addedTasks = tasks.collect { case task: AddedRowsScanTask => task }
+        assert(deleteTasks.size == 1 && deleteTasks.forall(_.existingDeletes().isEmpty))
+        assert(addedTasks.size == 3 && addedTasks.forall(_.deletes().isEmpty))
+        assert(deleteTasks.map(_.file().format()) == Seq(FileFormat.PARQUET))
+        assert(
+          addedTasks.map(_.file().format()).groupBy(identity).map { case (format, grouped) =>
+            format -> grouped.size
+          } ==
+            Map(FileFormat.PARQUET -> 2, FileFormat.ORC -> 1))
+
+        def existsQuery(predicate: String): String =
+          s"""
+             |select c.id, c._change_type, c._change_ordinal, c._commit_snapshot_id
+             |from $viewName c
+             |where exists (
+             |  select 1
+             |  from values (1), (2), (3), (4) as w(id)
+             |  where w.id = c.id and $predicate
+             |)
+             |""".stripMargin
+
+        Seq(
+          ("c._change_ordinal = 1", Seq(2), FileFormat.PARQUET, 1),
+          ("c._change_ordinal in (0, 1)", Seq(1, 2), FileFormat.PARQUET, 2),
+          ("c._change_ordinal = 3", Seq(4), FileFormat.ORC, 1),
+          ("c._change_ordinal = 99", Seq.empty, FileFormat.PARQUET, 0)).foreach {
+          case (predicate, expectedIds, expectedFormat, expectedTasks) =>
+            val df =
+              checkSparkAnswerAndOperator(existsQuery(predicate), nativeScanExpected = true)
+            val nativeScan = executedNativeIcebergTableScanExec(df)
+            assert(nativeScan.staticPlan.fileFormat == expectedFormat)
+            assert(nativeScan.staticPlan.scanTasks.size == expectedTasks)
+            assert(nativeScan.metrics("numFiles").value == expectedTasks)
+            if (expectedTasks == 0) {
+              assert(nativeScan.metrics("numPartitions").value == 0L)
+            }
+            assert(df.collect().map(_.getInt(0)).toSeq.sorted == expectedIds)
         }
+
+        val mixedDf = checkSparkAnswerAndOperator(
+          existsQuery("c._change_ordinal in (1, 3)"),
+          nativeScanExpected = false)
+        assert(mixedDf.collect().map(_.getInt(0)).toSeq.sorted == Seq(2, 4))
+      }
+    }
+  }
+
+  test("iceberg changelog metadata pruning preserves schema evolution and format checks") {
+    val renameTable = "local.db.t_changelog_mixed_rename"
+    val renameView = "t_changelog_mixed_rename_events"
+    withTable(renameTable) {
+      withTempView(renameView) {
+        sql(s"""
+               |create table $renameTable (id int, old_name string)
+               |using iceberg
+               |tblproperties ('format-version' = '2')
+               |""".stripMargin)
+        sql(s"insert into $renameTable values (0, 'seed')")
+        val startSnapshotId = currentSnapshotId(renameTable)
+        sql(s"insert into $renameTable values (1, 'parquet_before')")
+        sql(s"alter table $renameTable rename column old_name to new_name")
+        sql(s"""
+               |alter table $renameTable
+               |set tblproperties ('write.format.default' = 'orc')
+               |""".stripMargin)
+        sql(s"insert into $renameTable values (2, 'orc_after')")
+        val endSnapshotId = currentSnapshotId(renameTable)
+
+        spark.read
+          .option("start-snapshot-id", startSnapshotId)
+          .option("end-snapshot-id", endSnapshotId)
+          .table(s"$renameTable.changes")
+          .createOrReplaceTempView(renameView)
+
+        def renameQuery(ordinal: Int): String =
+          s"""
+             |select c.id, c.new_name, c._change_type, c._change_ordinal
+             |from $renameView c
+             |where exists (
+             |  select 1
+             |  from values (1), (2) as w(id)
+             |  where w.id = c.id and c._change_ordinal = $ordinal
+             |)
+             |""".stripMargin
+
+        // Top-level rename still blocks native ORC execution when only ORC tasks remain.
+        val orcDf = checkSparkAnswerAndOperator(renameQuery(1), nativeScanExpected = false)
+        checkAnswer(orcDf, Seq(Row(2, "orc_after", "INSERT", 1)))
+
+        // Parquet matches columns by field ID, so retaining only the Parquet task can run natively.
+        val parquetDf = checkSparkAnswerAndOperator(renameQuery(0), nativeScanExpected = true)
+        val parquetScan = executedNativeIcebergTableScanExec(parquetDf)
+        assert(parquetScan.staticPlan.fileFormat == FileFormat.PARQUET)
+        assert(parquetScan.staticPlan.scanTasks.size == 1)
+        assert(parquetScan.metrics("numFiles").value == 1L)
+        checkAnswer(parquetDf, Seq(Row(1, "parquet_before", "INSERT", 0)))
+      }
+    }
+
+    val avroTable = "local.db.t_changelog_mixed_avro"
+    val avroView = "t_changelog_mixed_avro_events"
+    withTable(avroTable) {
+      withTempView(avroView) {
+        sql(s"""
+               |create table $avroTable (id int, v string)
+               |using iceberg
+               |tblproperties ('format-version' = '2')
+               |""".stripMargin)
+        sql(s"insert into $avroTable values (0, 'seed')")
+        val startSnapshotId = currentSnapshotId(avroTable)
+        sql(s"insert into $avroTable values (1, 'parquet')")
+        sql(s"""
+               |alter table $avroTable
+               |set tblproperties ('write.format.default' = 'avro')
+               |""".stripMargin)
+        sql(s"insert into $avroTable values (2, 'avro')")
+        val endSnapshotId = currentSnapshotId(avroTable)
+
+        spark.read
+          .option("start-snapshot-id", startSnapshotId)
+          .option("end-snapshot-id", endSnapshotId)
+          .table(s"$avroTable.changes")
+          .createOrReplaceTempView(avroView)
+
+        val tasks = changelogScanTasks(s"select id, _change_type, _change_ordinal from $avroView")
+        assert(
+          tasks.collect { case task: AddedRowsScanTask => task.file().format() }.toSet ==
+            Set(FileFormat.PARQUET, FileFormat.AVRO),
+          tasks)
+
+        def avroQuery(ordinal: Int): String =
+          s"""
+             |select c.id, c.v, c._change_type, c._change_ordinal
+             |from $avroView c
+             |where exists (
+             |  select 1
+             |  from values (1), (2) as w(id)
+             |  where w.id = c.id and c._change_ordinal = $ordinal
+             |)
+             |""".stripMargin
+
+        // Retaining only an unsupported Avro task must still fall back to Spark.
+        val avroDf = checkSparkAnswerAndOperator(avroQuery(1), nativeScanExpected = false)
+        checkAnswer(avroDf, Seq(Row(2, "avro", "INSERT", 1)))
+
+        // Retaining only the Parquet task allows native execution.
+        val parquetDf = checkSparkAnswerAndOperator(avroQuery(0), nativeScanExpected = true)
+        val parquetScan = executedNativeIcebergTableScanExec(parquetDf)
+        assert(parquetScan.staticPlan.fileFormat == FileFormat.PARQUET)
+        assert(parquetScan.staticPlan.scanTasks.size == 1)
+        assert(parquetScan.metrics("numFiles").value == 1L)
+        checkAnswer(parquetDf, Seq(Row(1, "parquet", "INSERT", 0)))
       }
     }
   }
@@ -1050,7 +2333,7 @@ class AuronIcebergIntegrationSuite
   test("iceberg scan falls back when reading unsupported metadata columns") {
     withTable("local.db.t4_pos") {
       sql("create table local.db.t4_pos using iceberg as select 1 as id, 'a' as v")
-      withSQLConf("spark.auron.enable" -> "true", "spark.auron.enable.iceberg.scan" -> "true") {
+      withSQLConf("spark.auron.enabled" -> "true", "spark.auron.enable.iceberg.scan" -> "true") {
         val df = sql("select _pos from local.db.t4_pos")
         df.collect()
         val plan = df.queryExecution.executedPlan.toString()
@@ -1086,8 +2369,9 @@ class AuronIcebergIntegrationSuite
             |  'write.delete.mode' = 'merge-on-read'
             |)
             |""".stripMargin)
-      sql("insert into local.db.t_delete values (1, 'a'), (2, 'b')")
+      sql("insert into local.db.t_delete values (1, 'a')")
       addPositionDeleteFile("local.db.t_delete")
+      sql("insert into local.db.t_delete values (2, 'b')")
       val icebergTable = Spark3Util.loadIcebergTable(spark, "local.db.t_delete")
       val scanTasks = icebergTable.newScan().planFiles()
       val hasDeletes =
@@ -1100,10 +2384,12 @@ class AuronIcebergIntegrationSuite
           scanTasks.close()
         }
       assert(hasDeletes)
-      val df = sql("select * from local.db.t_delete")
-      df.collect()
-      val plan = df.queryExecution.executedPlan.toString()
-      assert(!plan.contains("NativeIcebergTableScan"))
+      val query = "select * from local.db.t_delete"
+      checkAnswer(checkScanFallback(query, deleteFilesFallbackReason), Seq(Row(2, "b")))
+      checkCachedPlanning("local.db.t_delete", Some(deleteFilesFallbackReason))
+      sql("alter table local.db.t_delete set tblproperties ('write.format.default' = 'orc')")
+      sql("insert into local.db.t_delete values (3, 'c')")
+      checkScanFallback(query, deleteFilesFallbackReason)
     }
   }
 
@@ -1172,13 +2458,14 @@ class AuronIcebergIntegrationSuite
   private def rawChangelogScan(
       tableName: String,
       startSnapshotId: Long,
-      endSnapshotId: Long): BatchScanExec = {
-    spark.read
+      endSnapshotId: Long,
+      columns: Seq[String] = Nil): BatchScanExec = {
+    val changes = spark.read
       .option("start-snapshot-id", startSnapshotId)
       .option("end-snapshot-id", endSnapshotId)
       .table(s"$tableName.changes")
-      .queryExecution
-      .sparkPlan
+    val df = if (columns.isEmpty) changes else changes.selectExpr(columns: _*)
+    df.queryExecution.sparkPlan
       .collectFirst {
         case scan: BatchScanExec if isChangelogScan(scan.scan) => scan
       }
@@ -1190,20 +2477,110 @@ class AuronIcebergIntegrationSuite
   private def currentSnapshotId(tableName: String): Long =
     Spark3Util.loadIcebergTable(spark, tableName).currentSnapshot().snapshotId()
 
-  private def checkSparkAnswerAndOperator(sqlText: String): DataFrame = {
+  private def checkSparkAnswerAndOperator(
+      sqlText: String,
+      nativeScanExpected: Boolean = true): DataFrame = {
     var expected: Seq[Row] = Nil
-    withSQLConf("spark.auron.enable" -> "false") {
-      expected = sql(sqlText).collect().toSeq
+    withSQLConf("spark.auron.enabled" -> "false") {
+      val iceberg = sql(sqlText)
+      expected = iceberg.collect().toSeq
+      val plan = iceberg.queryExecution.executedPlan.toString()
+      assert(!plan.contains("NativeIcebergTableScan"), plan)
+      assert(plan.contains("BatchScan"), plan)
     }
 
     var df: DataFrame = null
-    withSQLConf("spark.auron.enable" -> "true", "spark.auron.enable.iceberg.scan" -> "true") {
+    withSQLConf("spark.auron.enabled" -> "true", "spark.auron.enable.iceberg.scan" -> "true") {
       df = sql(sqlText)
       checkAnswer(df, expected)
       val plan = df.queryExecution.executedPlan.toString()
-      assert(plan.contains("NativeIcebergTableScan"))
+      assert(plan.contains("NativeIcebergTableScan") == nativeScanExpected, plan)
+      if (!nativeScanExpected) {
+        assert(plan.contains("BatchScan"), plan)
+      }
     }
     df
+  }
+
+  private def checkCachedPlanning(tableName: String, expectedReason: Option[String]): Unit = {
+    val table = Spark3Util.loadIcebergTable(spark, tableName)
+    val countingScan = new CountingSparkBatchQueryScan(spark, table)
+    val scan = sql(s"select * from $tableName").queryExecution.sparkPlan.collectFirst {
+      case s: BatchScanExec => s.copy(scan = countingScan)
+    }.get
+    val provider = new IcebergConvertProvider()
+    assert(IcebergScanSupport.fallbackReason(scan).isEmpty)
+    assert(countingScan.partitionPlans == 0)
+    // With no runtime filters, both calls must share the base plan and its reason.
+    assert(scan.runtimeFilters.isEmpty)
+    val plan = IcebergScanSupport.plan(scan, useRuntimeFilters = true)
+    assert(plan.isEmpty == expectedReason.isDefined)
+    assert(countingScan.partitionPlans == 1)
+    for (_ <- 1 to 2) {
+      assert(IcebergScanSupport.plan(scan) == plan)
+      assert(IcebergScanSupport.fallbackReason(scan) == expectedReason)
+      assert(provider.isSupported(scan))
+      expectedReason.foreach { reason =>
+        assert(intercept[AssertionError](provider.convert(scan)).getMessage == reason)
+      }
+    }
+    assert(countingScan.partitionPlans == 1)
+  }
+
+  private def checkScanFallback(query: String, expectedReason: String): DataFrame = {
+    val df = checkSparkAnswerAndOperator(query, nativeScanExpected = false)
+    val plan = df.queryExecution.executedPlan
+    val scan = collectFirst(plan) { case s: BatchScanExec => s }.get
+    val reason = scan.getTagValue(AuronConvertStrategy.neverConvertReasonTag)
+    assert(reason.contains(expectedReason), s"$reason\n$plan")
+    val nodes = AuronPlanDiagnostics.collect(plan)
+    assert(
+      nodes.exists(n =>
+        n.name == scan.nodeName && n.status == "Fallback" && n.reason == expectedReason),
+      nodes)
+    df
+  }
+
+  private def checkNativeScanMetrics(
+      df: DataFrame,
+      expected: Seq[Row],
+      expectedFiles: Long,
+      expectedPartitions: Long,
+      tableName: String = ""): Unit = {
+    val nativeScan = executedNativeIcebergTableScanExec(df, tableName)
+    val metricIds = Map(
+      "numPartitions" -> nativeScan.metrics("numPartitions").id,
+      "numFiles" -> nativeScan.metrics("numFiles").id)
+    val driverMetricUpdates = new ConcurrentLinkedQueue[(Long, Long)]()
+    val driverMetricUpdatesPosted = new CountDownLatch(1)
+    val listener = new SparkListener {
+      override def onOtherEvent(event: SparkListenerEvent): Unit = event match {
+        case SparkListenerDriverAccumUpdates(_, updates) =>
+          updates.foreach { case (metricId, value) =>
+            driverMetricUpdates.add(metricId -> value)
+          }
+          val updatedMetricIds = driverMetricUpdates.iterator().asScala.map(_._1).toSet
+          if (metricIds.values.forall(updatedMetricIds.contains)) {
+            driverMetricUpdatesPosted.countDown()
+          }
+        case _ =>
+      }
+    }
+
+    spark.sparkContext.addSparkListener(listener)
+    try {
+      checkAnswer(df, expected)
+      assert(driverMetricUpdatesPosted.await(30, TimeUnit.SECONDS))
+    } finally {
+      spark.sparkContext.removeSparkListener(listener)
+    }
+
+    assert(nativeScan.metrics("numFiles").value == expectedFiles)
+    assert(nativeScan.metrics("numPartitions").value == expectedPartitions)
+    assert(nativeScan.executeNative().getNumPartitions == expectedPartitions)
+    val driverMetricValues = driverMetricUpdates.iterator().asScala.toMap
+    assert(driverMetricValues(metricIds("numFiles")) == expectedFiles)
+    assert(driverMetricValues(metricIds("numPartitions")) == expectedPartitions)
   }
 
   private def checkNativeDppScan(
@@ -1320,4 +2697,63 @@ class AuronIcebergIntegrationSuite
       assert(df.rdd.getNumPartitions === 1)
     }
   }
+
+  private def withImportedParquet(tableName: String)(f: Table => Unit): Unit = {
+    withTable(tableName) {
+      withTempDir { dir =>
+        sql(s"""create table $tableName (id int, value string) using iceberg
+               |tblproperties ('format-version' = '2')""".stripMargin)
+        val path = new Path(dir.toURI.toString, "imported.parquet")
+        val schema = MessageTypeParser.parseMessageType("""
+            |message imported {
+            |  required int32 id;
+            |  optional binary value (UTF8);
+            |}
+            |""".stripMargin)
+        val conf = spark.sessionState.newHadoopConf()
+        val writer = ExampleParquetWriter.builder(path).withConf(conf).withType(schema).build()
+        try {
+          writer.write(
+            new SimpleGroupFactory(schema).newGroup().append("id", 1).append("value", "old"))
+        } finally {
+          writer.close()
+        }
+        val reader = ParquetFileReader.open(HadoopInputFile.fromPath(path, conf))
+        try {
+          assert(
+            reader.getFooter.getFileMetaData.getSchema.getFields.asScala.forall(_.getId == null))
+        } finally {
+          reader.close()
+        }
+        sql(s"""CALL local.system.add_files(
+               |  table => '${tableName.stripPrefix("local.")}',
+               |  source_table => 'parquet.`${dir.toURI}`')""".stripMargin)
+        val table = Spark3Util.loadIcebergTable(spark, tableName)
+        val mapping = NameMappingParser.fromJson(table.properties().get(mappingProperty))
+        assert(
+          mapping.find("value").id().intValue() == table.schema().findField("value").fieldId())
+        f(table)
+      }
+    }
+  }
+
+  private def checkNameMappingFallback(query: String, expected: Seq[Row]): Unit = {
+    withSQLConf("spark.auron.enabled" -> "false") {
+      val reference = sql(query)
+      checkAnswer(reference, expected)
+      val plan = reference.queryExecution.executedPlan.toString()
+      assert(plan.contains("BatchScan") && !plan.contains("NativeIcebergTableScan"), plan)
+    }
+    withSQLConf("spark.auron.enabled" -> "true", "spark.auron.enable.iceberg.scan" -> "true") {
+      val df = sql(query)
+      checkAnswer(df, expected)
+      val plan = df.queryExecution.executedPlan
+      assert(!plan.toString().contains("NativeIcebergTableScan"), plan)
+      val reason = collectFirst(plan) { case scan: BatchScanExec =>
+        scan.getTagValue(TreeNodeTag[String]("auron.never.convert.reason"))
+      }.flatten
+      assert(reason.contains(nameMappingFallbackReason), s"$reason\n$plan")
+    }
+  }
+
 }

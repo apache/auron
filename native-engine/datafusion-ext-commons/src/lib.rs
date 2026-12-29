@@ -13,13 +13,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#![allow(internal_features)]
-#![feature(core_intrinsics)]
-#![feature(slice_swap_unchecked)]
-#![feature(vec_into_raw_parts)]
-
-use auron_jni_bridge::conf::{
-    BATCH_SIZE, IntConf, SUGGESTED_BATCH_MEM_SIZE, SUGGESTED_BATCH_MEM_SIZE_KWAY_MERGE,
+use auron_jni_bridge::{
+    conf::{
+        BATCH_SIZE, IntConf, SPILL_NUM_BUCKETS, SUGGESTED_BATCH_MEM_SIZE,
+        SUGGESTED_BATCH_MEM_SIZE_KWAY_MERGE,
+    },
+    is_jni_bridge_inited,
 };
 use once_cell::sync::OnceCell;
 use smallvec::SmallVec;
@@ -33,6 +32,7 @@ pub mod io;
 pub mod scalar_value;
 pub mod spark_bit_array;
 pub mod spark_bloom_filter;
+pub mod spark_float;
 pub mod spark_hash;
 pub mod uda;
 
@@ -71,9 +71,40 @@ macro_rules! downcast_any {
     }};
 }
 
+/// Like [`downcast_any`], but for types whose trait already has `Any` as a
+/// supertrait (e.g. `dyn PhysicalExpr`, `dyn ExecutionPlan`) and therefore no
+/// longer expose an explicit `as_any()` method -- the value can be downcast
+/// directly via trait-object upcasting.
+#[macro_export]
+macro_rules! downcast_any_dyn {
+    ($value:expr, $ty:ty) => {{
+        match ($value).downcast_ref::<$ty>() {
+            Some(v) => Ok(v),
+            None => $crate::df_execution_err!("error downcasting to {}", stringify!($ty)),
+        }
+    }};
+}
+
 pub fn batch_size() -> usize {
     static CACHED_BATCH_SIZE: OnceCell<usize> = OnceCell::new();
     *CACHED_BATCH_SIZE.get_or_init(|| BATCH_SIZE.value().unwrap_or(10000) as usize)
+}
+
+pub fn spill_num_buckets() -> usize {
+    static NUM_BUCKETS: OnceCell<usize> = OnceCell::new();
+    if !is_jni_bridge_inited() {
+        return 4096;
+    }
+    *NUM_BUCKETS.get_or_init(|| {
+        let num_buckets = SPILL_NUM_BUCKETS
+            .value()
+            .expect("error reading auron.spill.numBuckets");
+        assert!(
+            (1..=i32::from(u16::MAX) + 1).contains(&num_buckets),
+            "auron.spill.numBuckets must be between 1 and 65536"
+        );
+        num_buckets as usize
+    })
 }
 
 pub fn suggested_batch_mem_size() -> usize {
@@ -132,7 +163,7 @@ macro_rules! assume {
         // safety: use assume
         #[allow(unused_unsafe)]
         unsafe {
-            std::intrinsics::assume($e)
+            ::branches::assume($e)
         }
     }};
 }
@@ -140,34 +171,34 @@ macro_rules! assume {
 #[macro_export]
 macro_rules! prefetch_read_data {
     ($e:expr) => {{
-        // safety: use prefetch
-        let locality = 3;
+        const LOCALITY: i32 = 3;
+        // safety: $e may contain unchecked indexing used only to compute the prefetch
+        // address
         #[allow(unused_unsafe)]
-        unsafe {
-            std::intrinsics::prefetch_read_data($e, locality)
-        }
+        let __prefetch_ptr = unsafe { $e };
+        ::branches::prefetch_read_data::<_, LOCALITY>(__prefetch_ptr)
     }};
 }
 #[macro_export]
 macro_rules! prefetch_write_data {
     ($e:expr) => {{
-        // safety: use prefetch
-        let locality = 3;
+        const LOCALITY: i32 = 3;
+        // safety: $e may contain unchecked indexing used only to compute the prefetch
+        // address
         #[allow(unused_unsafe)]
-        unsafe {
-            std::intrinsics::prefetch_write_data($e, locality)
-        }
+        let __prefetch_ptr = unsafe { $e };
+        ::branches::prefetch_write_data::<_, LOCALITY>(__prefetch_ptr)
     }};
 }
 
 #[macro_export]
 macro_rules! likely {
-    ($e:expr) => {{ std::intrinsics::likely($e) }};
+    ($e:expr) => {{ ::branches::likely($e) }};
 }
 
 #[macro_export]
 macro_rules! unlikely {
-    ($e:expr) => {{ std::intrinsics::unlikely($e) }};
+    ($e:expr) => {{ ::branches::unlikely($e) }};
 }
 
 pub trait UncheckedIndexIntoInner<T> {
