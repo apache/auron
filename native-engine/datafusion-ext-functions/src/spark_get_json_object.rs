@@ -393,6 +393,11 @@ impl GetJsonObjectEvaluator {
         use GetJsonObjectError::InvalidJsonPath;
         use GetJsonObjectMatcher::{Child, Subscript, SubscriptAll};
 
+        fn trim_spark_whitespace(s: &str) -> &str {
+            // Spark's \s also matches vertical tabs.
+            s.trim_start_matches(|c: char| c.is_ascii_whitespace() || c == '\u{000B}')
+        }
+
         let spark = dialect == JsonDialect::Spark;
         let mut path = json_path.strip_prefix('$').ok_or(InvalidJsonPath)?;
         let mut matchers = Vec::new();
@@ -402,7 +407,7 @@ impl GetJsonObjectEvaluator {
                     return Err(InvalidJsonPath);
                 }
                 path = if spark {
-                    rest.trim_ascii_start()
+                    trim_spark_whitespace(rest)
                 } else {
                     rest.trim_start_matches(' ')
                 };
@@ -415,13 +420,14 @@ impl GetJsonObjectEvaluator {
                 }
                 matchers.push(Child(path[..end].to_owned()));
                 path = &path[end..];
-            } else if spark && let Some(rest) = path.trim_ascii_start().strip_prefix("['") {
+            } else if spark && let Some(rest) = trim_spark_whitespace(path).strip_prefix("['") {
                 // Spark skips whitespace before a quoted field, but not before an index.
                 let (key, tail) = rest.split_once('\'').ok_or(InvalidJsonPath)?;
-                if key == "*" || key.contains('?') || key.trim_ascii_start().is_empty() {
+                let trimmed_key = trim_spark_whitespace(key);
+                if key == "*" || key.contains('?') || trimmed_key.is_empty() {
                     return Err(InvalidJsonPath);
                 }
-                matchers.push(Child(key.trim_ascii_start().to_owned()));
+                matchers.push(Child(trimmed_key.to_owned()));
                 path = tail.strip_prefix(']').ok_or(InvalidJsonPath)?;
             } else if let Some(rest) = path.strip_prefix('[') {
                 let (index, tail) = rest.split_once(']').ok_or(InvalidJsonPath)?;
@@ -429,7 +435,7 @@ impl GetJsonObjectEvaluator {
                     matchers.push(SubscriptAll);
                 } else {
                     let index = if spark {
-                        index.trim_ascii_start()
+                        trim_spark_whitespace(index)
                     } else {
                         index
                     };
@@ -439,7 +445,7 @@ impl GetJsonObjectEvaluator {
                     matchers.push(Subscript(index.parse().map_err(|_| InvalidJsonPath)?));
                 }
                 path = tail;
-            } else if spark && path.trim_ascii_start().is_empty() {
+            } else if spark && trim_spark_whitespace(path).is_empty() {
                 break;
             } else {
                 return Err(InvalidJsonPath);
@@ -891,7 +897,7 @@ mod test {
 
     #[test]
     fn spark_json_paths() -> Result<(), Box<dyn Error>> {
-        let input = r#"[{"a":[1,2],"b":"one"},{"a":[3]},{"a":null},null]"#;
+        let input = r#"[{"a":[1,2],"b":"one"},{"a":[3],"\u000ba":2},{"a":null},null]"#;
         let json = ColumnarValue::Scalar(ScalarValue::from(input));
         let parsed = spark_parse_json(std::slice::from_ref(&json))?;
         for (path, expected) in [
@@ -900,6 +906,7 @@ mod test {
             ("$$", None),
             ("$[0", None),
             ("$[2].a", None),
+            ("$[1].\u{000B}a", Some("[3]")),
             ("$[3]", Some("null")),
             ("$.a", None),
             ("$[*].a", Some("[[1,2],[3]]")),
