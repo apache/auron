@@ -18,7 +18,6 @@ package org.apache.spark.sql.auron
 
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
-import java.io.ObjectInputStream
 import java.io.ObjectOutputStream
 import java.time.ZoneOffset
 
@@ -36,6 +35,7 @@ import org.apache.commons.lang3.reflect.FieldUtils
 import org.apache.commons.lang3.reflect.MethodUtils
 import org.apache.spark.TaskContext
 import org.apache.spark.internal.Logging
+import org.apache.spark.serializer.JavaDeserializationStream
 import org.apache.spark.sql.auron.codegen.{DirectArrowEvaluator, FallbackExpressionPayload}
 import org.apache.spark.sql.auron.util.Using
 import org.apache.spark.sql.catalyst.InternalRow
@@ -513,6 +513,15 @@ object NativeConverters extends Logging {
       this.buildScalarFunctionNode(_, _, _, isPruningExpr, fallback)
     val buildExtScalarFunction: (String, Seq[Expression], DataType) => PhysicalExprNode =
       this.buildExtScalarFunctionNode(_, _, _, isPruningExpr, fallback)
+
+    def buildIndexedField(child: Expression, key: Literal): PhysicalExprNode =
+      buildExprNode {
+        _.setGetIndexedFieldExpr(
+          pb.PhysicalGetIndexedFieldExprNode
+            .newBuilder()
+            .setExpr(convertExprWithFallback(child, isPruningExpr, fallback))
+            .setKey(convertExpr(key).getLiteral))
+      }
 
     sparkExpr match {
       case e @ (_: Year | _: Month | _: DayOfMonth | _: DayOfYear | _: DayOfWeek | _: WeekOfYear |
@@ -1366,13 +1375,7 @@ object NativeConverters extends Logging {
             .isInstanceOf[Number] =>
         // NOTE: data-fusion index starts from 1
         val ordinalValue = e.ordinal.asInstanceOf[Literal].value.asInstanceOf[Number]
-        buildExprNode {
-          _.setGetIndexedFieldExpr(
-            pb.PhysicalGetIndexedFieldExprNode
-              .newBuilder()
-              .setExpr(convertExprWithFallback(e.child, isPruningExpr, fallback))
-              .setKey(convertExpr(Literal(ordinalValue.longValue() + 1, LongType)).getLiteral))
-        }
+        buildIndexedField(e.child, Literal(ordinalValue.longValue() + 1, LongType))
 
       case e: GetMapValue if e.key.isInstanceOf[Literal] =>
         val value = e.key.asInstanceOf[Literal].value
@@ -1386,13 +1389,11 @@ object NativeConverters extends Logging {
         }
 
       case e: GetStructField =>
-        buildExprNode {
-          _.setGetIndexedFieldExpr(
-            pb.PhysicalGetIndexedFieldExprNode
-              .newBuilder()
-              .setExpr(convertExprWithFallback(e.child, isPruningExpr, fallback))
-              .setKey(convertExpr(Literal(e.ordinal, IntegerType)).getLiteral))
-        }
+        buildIndexedField(e.child, Literal(e.ordinal, IntegerType))
+
+      // The ordinal refers to the pruned schema, but scan filters may see the full file schema.
+      case e: GetArrayStructFields if !isPruningExpr =>
+        buildIndexedField(e.child, Literal(e.ordinal, IntegerType))
 
       case StubExpr("RowNum", _, _) =>
         buildExprNode {
@@ -1783,10 +1784,12 @@ object NativeConverters extends Logging {
   def deserializeExpression[E <: Expression, S <: Serializable](
       serialized: Array[Byte]): (E with Serializable, S) = {
     Utils.tryWithResource(new ByteArrayInputStream(serialized)) { bis =>
-      Utils.tryWithResource(new ObjectInputStream(bis)) { ois =>
+      // Resolve classes with the task's classloader so UDFs from user jars can be loaded.
+      Utils.tryWithResource(
+        new JavaDeserializationStream(bis, Utils.getContextOrSparkClassLoader)) { ois =>
         def read(): (E with Serializable, S) = {
-          val expr = ois.readObject().asInstanceOf[E with Serializable]
-          val payload = ois.readObject().asInstanceOf[S with Serializable]
+          val expr = ois.readObject[AnyRef]().asInstanceOf[E with Serializable]
+          val payload = ois.readObject[AnyRef]().asInstanceOf[S with Serializable]
           (expr, payload)
         }
         // Spark TaskMetrics#externalAccums is not thread-safe

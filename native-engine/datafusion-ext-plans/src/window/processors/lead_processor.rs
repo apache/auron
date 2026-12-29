@@ -26,16 +26,30 @@ use crate::window::{WindowFunctionProcessor, window_context::WindowContext};
 
 pub struct LeadProcessor {
     children: Vec<PhysicalExprRef>,
+    batches: Vec<RecordBatch>,
+    batch_offsets: Vec<usize>,
+    partition_size: usize,
+    offset: Option<i64>,
+    batch_idx: usize,
+    cached_src_batch_idx: Option<usize>,
+    cached_src_values: Option<ArrayRef>,
 }
 
 impl LeadProcessor {
     pub fn new(children: Vec<PhysicalExprRef>) -> Self {
-        Self { children }
+        Self {
+            children,
+            batches: Vec::new(),
+            batch_offsets: Vec::new(),
+            partition_size: 0,
+            offset: None,
+            batch_idx: 0,
+            cached_src_batch_idx: None,
+            cached_src_values: None,
+        }
     }
-}
 
-impl WindowFunctionProcessor for LeadProcessor {
-    fn process_batch(&mut self, context: &WindowContext, batch: &RecordBatch) -> Result<ArrayRef> {
+    fn evaluate_children(&self, batch: &RecordBatch) -> Result<(ArrayRef, i64, ArrayRef)> {
         assert_eq!(
             self.children.len(),
             3,
@@ -72,38 +86,87 @@ impl WindowFunctionProcessor for LeadProcessor {
             cast(&default_values, input_values.data_type())?
         };
 
-        let mut partition_starts = vec![0usize; batch.num_rows()];
-        let mut partition_ends = vec![batch.num_rows(); batch.num_rows()];
-        if context.has_partition() && batch.num_rows() > 0 {
-            let partition_rows = context.get_partition_rows(batch)?;
-            let mut partition_start = 0usize;
-            for row_idx in 1..=batch.num_rows() {
-                let is_boundary = row_idx == batch.num_rows()
-                    || partition_rows.row(row_idx).as_ref()
-                        != partition_rows.row(partition_start).as_ref();
-                if is_boundary {
-                    for idx in partition_start..row_idx {
-                        partition_starts[idx] = partition_start;
-                        partition_ends[idx] = row_idx;
-                    }
-                    partition_start = row_idx;
-                }
-            }
-        }
+        Ok((input_values, offset, default_values))
+    }
 
-        let mut output = Vec::with_capacity(batch.num_rows());
-        for row_idx in 0..batch.num_rows() {
-            let target_idx = row_idx as i64 + offset;
-            let partition_start = partition_starts[row_idx] as i64;
-            let partition_end = partition_ends[row_idx] as i64;
-            let value = if target_idx >= partition_start && target_idx < partition_end {
-                ScalarValue::try_from_array(&input_values, target_idx as usize)?
+    fn source_value(&mut self, context: &WindowContext, target_idx: usize) -> Result<ScalarValue> {
+        let mut src_batch_idx = self.cached_src_batch_idx.unwrap_or(0);
+        while src_batch_idx + 1 < self.batch_offsets.len()
+            && self.batch_offsets[src_batch_idx + 1] <= target_idx
+        {
+            src_batch_idx += 1;
+        }
+        if self.cached_src_batch_idx != Some(src_batch_idx) {
+            let src_batch = &self.batches[src_batch_idx];
+            let values = self.children[0]
+                .evaluate(src_batch)
+                .and_then(|v| v.into_array(src_batch.num_rows()))?;
+            self.cached_src_batch_idx = Some(src_batch_idx);
+            self.cached_src_values = Some(values);
+        }
+        let src_row_idx = target_idx - self.batch_offsets[src_batch_idx];
+        ScalarValue::try_from_array(
+            self.cached_src_values
+                .as_ref()
+                .expect("source values must be cached"),
+            src_row_idx,
+        )
+        .map_err(|err| DataFusionError::Execution(format!("lead source value error: {err}")))
+    }
+}
+
+impl WindowFunctionProcessor for LeadProcessor {
+    fn begin_partition(&mut self, partition_size: usize) {
+        self.partition_size = partition_size;
+        self.batch_idx = 0;
+        self.cached_src_batch_idx = None;
+        self.cached_src_values = None;
+    }
+
+    fn prepare_partition(
+        &mut self,
+        _context: &WindowContext,
+        batches: &[RecordBatch],
+    ) -> Result<()> {
+        self.batches = batches.to_vec();
+        self.batch_offsets.clear();
+        self.batch_offsets.push(0);
+        for batch in batches {
+            let offset = *self.batch_offsets.last().unwrap_or(&0);
+            self.batch_offsets.push(offset + batch.num_rows());
+        }
+        self.partition_size = *self.batch_offsets.last().unwrap_or(&0);
+        self.offset = None;
+        Ok(())
+    }
+
+    fn process_batch(&mut self, context: &WindowContext, batch: &RecordBatch) -> Result<ArrayRef> {
+        let (_, offset, default_values) = self.evaluate_children(batch)?;
+        if self.offset.is_none() {
+            self.offset = Some(offset);
+        }
+        let offset = self.offset.unwrap_or(offset);
+        let base_idx = self.batch_offsets[self.batch_idx];
+        let num_rows = batch.num_rows();
+        let mut output = Vec::with_capacity(num_rows);
+        for row_idx in 0..num_rows {
+            let target_idx = (base_idx + row_idx) as i64 + offset;
+            let value = if target_idx >= 0 && (target_idx as usize) < self.partition_size {
+                self.source_value(context, target_idx as usize)?
             } else {
                 ScalarValue::try_from_array(&default_values, row_idx)?
             };
             output.push(value);
         }
-
+        self.batch_idx += 1;
         ScalarValue::iter_to_array(output)
+    }
+
+    fn end_partition(&mut self) -> Result<()> {
+        self.batches.clear();
+        self.batch_offsets.clear();
+        self.cached_src_batch_idx = None;
+        self.cached_src_values = None;
+        Ok(())
     }
 }
