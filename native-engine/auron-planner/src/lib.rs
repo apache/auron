@@ -434,38 +434,6 @@ fn build_arrow_field(field: &protobuf::Field) -> Result<Field, PlanSerDeError> {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use prost::Message;
-
-    use super::*;
-
-    #[test]
-    fn parquet_field_id_preserves_presence() {
-        for field_id in [None, Some(0), Some(1)] {
-            let field = protobuf::Field {
-                name: "value".into(),
-                arrow_type: Some(Box::new(protobuf::ArrowType {
-                    arrow_type_enum: Some(protobuf::arrow_type::ArrowTypeEnum::Int32(
-                        protobuf::EmptyMessage {},
-                    )),
-                })),
-                field_id,
-                ..Default::default()
-            };
-            let decoded = protobuf::Field::decode(field.encode_to_vec().as_slice()).unwrap();
-            let arrow_field = build_arrow_field(&decoded).unwrap();
-            assert_eq!(
-                arrow_field
-                    .metadata()
-                    .get(PARQUET_FIELD_ID_META_KEY)
-                    .cloned(),
-                field_id.map(|id| id.to_string()),
-            );
-        }
-    }
-}
-
 impl TryInto<Schema> for &protobuf::Schema {
     type Error = PlanSerDeError;
 
@@ -488,5 +456,39 @@ impl TryInto<datafusion::scalar::ScalarValue> for &protobuf::ScalarValue {
         let batch = ipc_reader.next().expect("missing record batch")?;
         let scalar = ScalarValue::try_from_array(batch.column(0), 0)?;
         Ok(scalar)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use prost::Message;
+
+    use super::*;
+
+    #[test]
+    fn parquet_field_id_preserves_presence() -> Result<(), PlanSerDeError> {
+        for field_id in [None, Some(0), Some(1)] {
+            let field = protobuf::Field {
+                name: "value".into(),
+                arrow_type: Some(Box::new(protobuf::ArrowType {
+                    arrow_type_enum: Some(protobuf::arrow_type::ArrowTypeEnum::Int32(
+                        protobuf::EmptyMessage {},
+                    )),
+                })),
+                field_id,
+                ..Default::default()
+            };
+            let decoded = protobuf::Field::decode(field.encode_to_vec().as_slice())
+                .map_err(|e| proto_error(format!("error decoding field: {e}")))?;
+            let arrow_field = build_arrow_field(&decoded)?;
+            assert_eq!(
+                arrow_field
+                    .metadata()
+                    .get(PARQUET_FIELD_ID_META_KEY)
+                    .cloned(),
+                field_id.map(|id| id.to_string()),
+            );
+        }
+        Ok(())
     }
 }
