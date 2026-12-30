@@ -16,13 +16,11 @@
  */
 package org.apache.spark.sql.auron.iceberg
 
-import java.lang.reflect.InvocationTargetException
 import java.math.RoundingMode
 
 import scala.collection.JavaConverters._
 import scala.util.control.NonFatal
 
-import org.apache.commons.lang3.reflect.MethodUtils
 import org.apache.iceberg.{AddedRowsScanTask, ChangelogOperation, ChangelogScanTask, ContentScanTask, DataFile, DeletedDataFileScanTask, FileFormat, FileScanTask, MetadataColumns, ScanTask}
 import org.apache.iceberg.expressions.{And => IcebergAnd, BoundPredicate, Expression => IcebergExpression, Not => IcebergNot, Or => IcebergOr, UnboundPredicate}
 import org.apache.iceberg.spark.SparkUtil
@@ -30,7 +28,7 @@ import org.apache.iceberg.spark.source.AuronIcebergSourceUtil
 import org.apache.iceberg.types.Types
 import org.apache.iceberg.util.PartitionUtil
 import org.apache.spark.internal.Logging
-import org.apache.spark.sql.auron.{NativeConverters, Shims}
+import org.apache.spark.sql.auron.{NativeConverters, RuntimeFilteredPartitions, Shims}
 import org.apache.spark.sql.catalyst.CatalystTypeConverters
 import org.apache.spark.sql.catalyst.expressions.{And => SparkAnd, AttributeReference, EqualTo, Expression => SparkExpression, GreaterThan, GreaterThanOrEqual, In, InSet, IsNaN, IsNotNull, IsNull, LessThan, LessThanOrEqual, Literal, Not => SparkNot, Or => SparkOr, StartsWith}
 import org.apache.spark.sql.catalyst.trees.TreeNodeTag
@@ -485,7 +483,7 @@ object IcebergScanSupport extends Logging {
       exec: BatchScanExec,
       useRuntimeFilters: Boolean): Seq[InputPartition] = {
     if (useRuntimeFilters) {
-      runtimeFilteredPartitions(exec) match {
+      RuntimeFilteredPartitions.read(exec) match {
         case Some(partitions) => return partitions
         case None =>
       }
@@ -544,59 +542,6 @@ object IcebergScanSupport extends Logging {
           t)
         Seq.empty
     }
-  }
-
-  private def runtimeFilteredPartitions(exec: BatchScanExec): Option[Seq[InputPartition]] = {
-    if (exec.runtimeFilters.isEmpty) {
-      return None
-    }
-
-    exec.prepare()
-    try {
-      MethodUtils.invokeMethod(exec, true, "waitForSubqueries")
-    } catch {
-      case e: InvocationTargetException if e.getCause != null =>
-        throw e.getCause
-      case e: InvocationTargetException =>
-        throw e
-      case NonFatal(t) =>
-        logDebug(
-          s"Runtime-filter hook waitForSubqueries is unavailable on ${exec.getClass.getName}.",
-          t)
-        return None
-    }
-
-    val partitions =
-      try {
-        MethodUtils.invokeMethod(exec, true, "filteredPartitions")
-      } catch {
-        case e: InvocationTargetException if e.getCause != null =>
-          throw e.getCause
-        case e: InvocationTargetException =>
-          throw e
-        case NonFatal(t) =>
-          logDebug(
-            s"Runtime-filter hook filteredPartitions is unavailable on ${exec.getClass.getName}.",
-            t)
-          return None
-      }
-    partitions match {
-      case seq: scala.collection.Seq[_] =>
-        Some(flattenPartitions(seq))
-      case _ =>
-        None
-    }
-  }
-
-  private def flattenPartitions(seq: scala.collection.Seq[_]): Seq[InputPartition] = {
-    seq.flatMap {
-      case partition: InputPartition =>
-        Seq(partition)
-      case nested: scala.collection.Seq[_] =>
-        flattenPartitions(nested)
-      case _ =>
-        Seq.empty
-    }.toSeq
   }
 
   private case class IcebergPartitionView(tasks: Seq[ScanTask])

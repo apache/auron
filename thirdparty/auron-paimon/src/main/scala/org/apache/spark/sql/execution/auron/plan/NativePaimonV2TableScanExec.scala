@@ -30,7 +30,8 @@ import org.apache.spark.broadcast.Broadcast
 import org.apache.spark.internal.Logging
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.auron.{EmptyNativeRDD, NativeConverters, NativeHelper, NativeRDD, NativeSupports, Shims}
-import org.apache.spark.sql.auron.paimon.{PaimonFile, PaimonScanPlan}
+import org.apache.spark.sql.auron.paimon.{PaimonFile, PaimonScanPlan, PaimonScanSupport}
+import org.apache.spark.sql.catalyst.expressions.Expression
 import org.apache.spark.sql.execution.{LeafExecNode, SparkPlan, SQLExecution}
 import org.apache.spark.sql.execution.datasources.{FilePartition, PartitionedFile}
 import org.apache.spark.sql.execution.datasources.v2.BatchScanExec
@@ -44,7 +45,10 @@ import org.apache.auron.{protobuf => pb}
 import org.apache.auron.jni.JniBridge
 import org.apache.auron.metric.SparkMetricNode
 
-case class NativePaimonV2TableScanExec(basedScan: BatchScanExec, plan: PaimonScanPlan)
+case class NativePaimonV2TableScanExec(
+    basedScan: BatchScanExec,
+    plan: PaimonScanPlan,
+    runtimeFilters: Seq[Expression])
     extends LeafExecNode
     with NativeSupports
     with Logging {
@@ -59,7 +63,13 @@ case class NativePaimonV2TableScanExec(basedScan: BatchScanExec, plan: PaimonSca
 
   private lazy val fileSchema: StructType = plan.fileSchema
   private lazy val partitionSchema: StructType = plan.partitionSchema
-  private lazy val files: Seq[PaimonFile] = plan.files
+  private def filteredScan: BatchScanExec =
+    if (runtimeFilters == basedScan.runtimeFilters) basedScan
+    else Shims.get.copyBatchScanExecWithRuntimeFilters(basedScan, runtimeFilters)
+
+  private lazy val files: Seq[PaimonFile] =
+    if (runtimeFilters.isEmpty) plan.files
+    else PaimonScanSupport.runtimePlan(filteredScan).getOrElse(plan).files
 
   private lazy val partitions: Array[FilePartition] = {
     val filePartitions = buildFilePartitions()
@@ -178,7 +188,7 @@ case class NativePaimonV2TableScanExec(basedScan: BatchScanExec, plan: PaimonSca
 
   override val nodeName: String = "NativePaimonV2TableScan"
 
-  override protected def doCanonicalize(): SparkPlan = basedScan.canonicalized
+  override protected def doCanonicalize(): SparkPlan = filteredScan.canonicalized
 
   private lazy val nativeFileGroups: FilePartition => pb.FileGroup = (partition: FilePartition) =>
     {
