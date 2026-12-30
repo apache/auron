@@ -1264,7 +1264,7 @@ class AuronQuerySuite extends AuronQueryTest with BaseAuronSQLSuite with AuronSQ
 
   test("compute branch-independent rollup projections before expand") {
     withTempView("rollup_inputs") {
-      Seq(("a", Some(2)), ("a", None), (null, Some(3)))
+      Seq(("a", Some(2L)), ("a", None), (null, Some(3L)))
         .toDF("k", "v")
         .createOrReplaceTempView("rollup_inputs")
 
