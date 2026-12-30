@@ -75,18 +75,31 @@ class NativeConvertersSuite
 
   @sparkver("4.3")
   private def testNanosecondTimestampFallback(): Unit = {
+    import org.apache.spark.sql.Row
+    import org.apache.spark.sql.execution.ProjectExec
     import org.apache.spark.sql.types.{TimestampLTZNanosType, TimestampNTZNanosType}
 
-    test("nanosecond timestamps stay on Spark") {
-      withSQLConf("spark.sql.timestampNanosTypes.enabled" -> "true") {
+    test("nanosecond timestamps stay on Spark without losing precision") {
+      withSQLConf(
+        "spark.sql.timestampNanosTypes.enabled" -> "true",
+        SQLConf.SESSION_LOCAL_TIMEZONE.key -> "UTC") {
+        val timestamp = "2026-01-02 03:04:05.123456789"
         for ((sqlType, dataType) <- Seq(
             "TIMESTAMP_NTZ(9)" -> TimestampNTZNanosType(9),
             "TIMESTAMP_LTZ(9)" -> TimestampLTZNanosType(9))) {
           assert(!NativeConverters.isTypeSupported(dataType))
-          val df =
-            spark.sql(s"SELECT IF(id = 0, NULL, CAST(NULL AS $sqlType)) AS ts FROM range(2)")
+          val query =
+            s"SELECT IF(id = 0, NULL, CAST('$timestamp' AS $sqlType)) AS ts FROM range(2)"
+          val df = checkSparkAnswer(query)
           assert(df.schema("ts").dataType == dataType)
-          checkAnswer(df, Seq.fill(2)(org.apache.spark.sql.Row(null)))
+          val plan = stripAQEPlan(df.queryExecution.executedPlan)
+          assert(
+            plan.exists {
+              case project: ProjectExec => project.output.exists(_.dataType == dataType)
+              case _ => false
+            },
+            plan.toString())
+          checkAnswer(df.selectExpr("CAST(ts AS STRING)"), Seq(Row(null), Row(timestamp)))
         }
       }
     }
