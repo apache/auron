@@ -40,7 +40,8 @@ use datafusion::{
     error::DataFusionError,
     execution::context::TaskContext,
     physical_plan::{
-        ExecutionPlan, displayable, empty::EmptyExec, metrics::ExecutionPlanMetricsSet,
+        ExecutionPlan, ExecutionPlanProperties, displayable, empty::EmptyExec,
+        metrics::ExecutionPlanMetricsSet,
     },
 };
 use datafusion_ext_commons::{
@@ -125,6 +126,7 @@ impl NativeExecutionRuntime {
         let classloader_global = jni_new_global_ref!(classloader.as_obj())?;
         let mut tokio_runtime_builder = tokio::runtime::Builder::new_multi_thread();
         tokio_runtime_builder
+            .enable_time()
             .thread_name(format!(
                 "auron-native-stage-{stage_id}-part-{partition_id}-tid-{tid}"
             ))
@@ -164,8 +166,10 @@ impl NativeExecutionRuntime {
                     .execute_optimized(&execution_plan_cloned, &ExecuteOptimizedProps::default())?,
             );
 
-            // coalesce output stream if necessary
-            if downcast_any_dyn!(execution_plan_cloned, EmptyExec).is_err()
+            // coalesce output stream if necessary. An unbounded plan never reaches the end of
+            // input that flushes the coalescer, so its last rows would be held back forever.
+            if !execution_plan_cloned.boundedness().is_unbounded()
+                && downcast_any_dyn!(execution_plan_cloned, EmptyExec).is_err()
                 && downcast_any_dyn!(execution_plan_cloned, OrcSinkExec).is_err()
                 && downcast_any_dyn!(execution_plan_cloned, ParquetSinkExec).is_err()
                 && downcast_any_dyn!(execution_plan_cloned, IpcWriterExec).is_err()
