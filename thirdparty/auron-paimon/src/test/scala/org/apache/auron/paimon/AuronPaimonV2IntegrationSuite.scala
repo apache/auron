@@ -24,14 +24,16 @@ import scala.collection.JavaConverters._
 
 import org.apache.paimon.spark.PaimonInputPartition
 import org.apache.paimon.table.source.DataSplit
-import org.apache.spark.scheduler.{SparkListener, SparkListenerEvent}
+import org.apache.spark.scheduler.{SparkListener, SparkListenerEvent, SparkListenerJobStart}
 import org.apache.spark.sql.{DataFrame, Row}
 import org.apache.spark.sql.auron.paimon.PaimonScanSupport
-import org.apache.spark.sql.execution.SparkPlan
+import org.apache.spark.sql.catalyst.expressions.DynamicPruningExpression
+import org.apache.spark.sql.execution.{InSubqueryExec, SparkPlan, SubqueryBroadcastExec}
 import org.apache.spark.sql.execution.adaptive.{AdaptiveSparkPlanExec, QueryStageExec}
-import org.apache.spark.sql.execution.auron.plan.NativePaimonV2TableScanExec
+import org.apache.spark.sql.execution.auron.plan.{NativeBroadcastExchangeBase, NativePaimonV2TableScanExec}
 import org.apache.spark.sql.execution.datasources.v2.BatchScanExec
-import org.apache.spark.sql.execution.ui.SparkListenerDriverAccumUpdates
+import org.apache.spark.sql.execution.exchange.ReusedExchangeExec
+import org.apache.spark.sql.execution.ui.{SparkListenerDriverAccumUpdates, SparkListenerSQLExecutionEnd}
 
 class AuronPaimonV2IntegrationSuite
     extends org.apache.spark.sql.QueryTest
@@ -482,12 +484,44 @@ class AuronPaimonV2IntegrationSuite
             }
 
             val df = query(key)
-            checkAnswer(df, expected)
+            val verifyBroadcastReuse = !aqe && !cow && key == 1
+            if (verifyBroadcastReuse) {
+              checkSingleBroadcastJob(df, expected)
+            } else {
+              checkAnswer(df, expected)
+            }
             val scan = nodes(df.queryExecution.executedPlan).collectFirst {
               case n: NativePaimonV2TableScanExec if n.output.exists(_.name == "v") => n
             }.get
             assert(scan.runtimeFilters.nonEmpty)
             assert(scan.metrics("numFiles").value == fileCount)
+            if (verifyBroadcastReuse) {
+              val plan = df.queryExecution.executedPlan
+              val pruningBroadcasts = scan.runtimeFilters
+                .collect { case DynamicPruningExpression(in: InSubqueryExec) =>
+                  in.plan
+                }
+                .collect { case subquery: SubqueryBroadcastExec => subquery.child }
+                .flatMap(nativeBroadcast)
+              assert(pruningBroadcasts.size == 1, plan.toString())
+              val broadcast = pruningBroadcasts.head
+              assert(nodes(plan).flatMap(nativeBroadcast).exists(_ eq broadcast), plan.toString())
+
+              val dimensionScans = nodes(broadcast).collect {
+                case dimension: NativePaimonV2TableScanExec
+                    if dimension.output.exists(_.name == "k") =>
+                  dimension
+              }
+              assert(dimensionScans.size == 1, plan.toString())
+              withSQLConf("spark.sql.exchange.reuse" -> "false") {
+                val withoutReuse = query(key)
+                checkAnswer(withoutReuse, expected)
+                val unpruned = nodes(withoutReuse.queryExecution.executedPlan).collectFirst {
+                  case n: NativePaimonV2TableScanExec if n.output.exists(_.name == "v") => n
+                }.get
+                assert(unpruned.metrics("numFiles").value == 3L)
+              }
+            }
           }
         }
       }
@@ -540,6 +574,53 @@ class AuronPaimonV2IntegrationSuite
       }
     }
   }
+
+  private def checkSingleBroadcastJob(df: DataFrame, expected: Seq[Row]): Unit = {
+    val sc = spark.sparkContext
+    val markerKey = "auron.test.dpp.broadcast"
+    val marker = java.util.UUID.randomUUID().toString
+    val executionIds = new ConcurrentLinkedQueue[String]()
+    val completed = new CountDownLatch(1)
+    val listener = new SparkListener {
+      override def onJobStart(event: SparkListenerJobStart): Unit = {
+        val props = event.properties
+        if (props != null && marker == props.getProperty(markerKey) &&
+          Option(props.getProperty("spark.job.description"))
+            .exists(_.startsWith("native broadcast exchange (runId "))) {
+          executionIds.add(props.getProperty("spark.sql.execution.id"))
+        }
+      }
+
+      override def onOtherEvent(event: SparkListenerEvent): Unit = event match {
+        case end: SparkListenerSQLExecutionEnd
+            if executionIds.contains(end.executionId.toString) =>
+          completed.countDown()
+        case _ =>
+      }
+    }
+
+    val previousMarker = sc.getLocalProperty(markerKey)
+    sc.addSparkListener(listener)
+    sc.setLocalProperty(markerKey, marker)
+    try {
+      // QueryTest.checkAnswer may execute both the RDD and collect paths.
+      assert(df.collect().toSeq == expected)
+      assert(completed.await(30, TimeUnit.SECONDS), "No native broadcast job completed")
+      assert(
+        executionIds.size() == 1,
+        s"Expected one native broadcast job, got ${executionIds.size()}")
+    } finally {
+      sc.setLocalProperty(markerKey, previousMarker)
+      sc.removeSparkListener(listener)
+    }
+  }
+
+  private def nativeBroadcast(plan: SparkPlan): Option[NativeBroadcastExchangeBase] =
+    plan match {
+      case b: NativeBroadcastExchangeBase => Some(b)
+      case r: ReusedExchangeExec => nativeBroadcast(r.child)
+      case _ => None
+    }
 
   private def nodes(plan: SparkPlan): Seq[SparkPlan] = plan match {
     case a: AdaptiveSparkPlanExec => nodes(a.executedPlan)
