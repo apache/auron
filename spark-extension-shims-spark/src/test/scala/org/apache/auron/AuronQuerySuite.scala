@@ -1268,8 +1268,10 @@ class AuronQuerySuite extends AuronQueryTest with BaseAuronSQLSuite with AuronSQ
         .toDF("k", "v")
         .createOrReplaceTempView("rollup_inputs")
 
-      val df = checkSparkAnswerAndOperator(
-        "SELECT k, grouping_id(), sum(v * v) FROM rollup_inputs GROUP BY ROLLUP(k)")
+      val df = checkSparkAnswerAndOperator("""
+        |SELECT k, grouping_id(), sum(v * v), sum(coalesce(v, 0))
+        |FROM rollup_inputs GROUP BY ROLLUP(k)
+        |""".stripMargin)
       val plan = stripAQEPlan(df.queryExecution.executedPlan)
       val expand = collectFirst(plan) {
         case agg: NativeAggBase if agg.child.isInstanceOf[NativeExpandBase] =>
@@ -1291,6 +1293,23 @@ class AuronQuerySuite extends AuronQueryTest with BaseAuronSQLSuite with AuronSQ
     val project = AuronConverters.convertProjectExec(ProjectExec(Seq(expr), expand))
     assert(project.isInstanceOf[NativeProjectBase])
     assert(project.children.head eq expand)
+  }
+
+  test("keep non-nullable computations without a literal fallback above expand") {
+    withSQLConf("spark.auron.enableNativeDateTimeFunctions" -> "true") {
+      Seq("last_day(v)", "coalesce(d, v)").foreach { expr =>
+        val df = checkSparkAnswerAndOperator(s"""
+          |SELECT k, min($expr)
+          |FROM VALUES ('a', NULL, DATE '2020-01-01'),
+          |            ('a', DATE '2020-02-01', DATE '2020-03-01') AS t(k, d, v)
+          |GROUP BY ROLLUP(k)
+          |""".stripMargin)
+        assert(collectFirst(stripAQEPlan(df.queryExecution.executedPlan)) {
+          case project: NativeProjectBase if project.child.isInstanceOf[NativeExpandBase] =>
+            project
+        }.isDefined)
+      }
+    }
   }
 
   test("keep non-nullable narrowing casts above expand") {

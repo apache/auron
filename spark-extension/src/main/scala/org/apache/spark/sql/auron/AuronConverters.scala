@@ -40,23 +40,16 @@ import org.apache.spark.sql.catalyst.expressions.Ascending
 import org.apache.spark.sql.catalyst.expressions.Attribute
 import org.apache.spark.sql.catalyst.expressions.AttributeReference
 import org.apache.spark.sql.catalyst.expressions.BoundReference
-import org.apache.spark.sql.catalyst.expressions.Cast
-import org.apache.spark.sql.catalyst.expressions.DayOfMonth
-import org.apache.spark.sql.catalyst.expressions.DayOfWeek
-import org.apache.spark.sql.catalyst.expressions.DayOfYear
+import org.apache.spark.sql.catalyst.expressions.Coalesce
 import org.apache.spark.sql.catalyst.expressions.Expression
 import org.apache.spark.sql.catalyst.expressions.ExprId
 import org.apache.spark.sql.catalyst.expressions.Literal
-import org.apache.spark.sql.catalyst.expressions.Month
 import org.apache.spark.sql.catalyst.expressions.NamedExpression
 import org.apache.spark.sql.catalyst.expressions.PlanExpression
-import org.apache.spark.sql.catalyst.expressions.Quarter
 import org.apache.spark.sql.catalyst.expressions.SortOrder
 import org.apache.spark.sql.catalyst.expressions.UserDefinedExpression
-import org.apache.spark.sql.catalyst.expressions.WeekOfYear
 import org.apache.spark.sql.catalyst.expressions.WindowExpression
 import org.apache.spark.sql.catalyst.expressions.WindowSpecDefinition
-import org.apache.spark.sql.catalyst.expressions.Year
 import org.apache.spark.sql.catalyst.expressions.aggregate.AggregateExpression
 import org.apache.spark.sql.catalyst.expressions.aggregate.AggregateFunction
 import org.apache.spark.sql.catalyst.expressions.aggregate.Final
@@ -98,7 +91,6 @@ import org.apache.spark.sql.types.DoubleType
 import org.apache.spark.sql.types.FloatType
 import org.apache.spark.sql.types.IntegerType
 import org.apache.spark.sql.types.LongType
-import org.apache.spark.sql.types.NumericType
 import org.apache.spark.sql.types.ShortType
 import org.apache.spark.sql.types.StringType
 import org.apache.spark.sql.types.StructType
@@ -677,16 +669,13 @@ object AuronConverters extends Logging {
         case literal: Literal =>
           projectedColumns += Seq.fill(branchCount)(literal)
         case computation =>
-          if (!computation.deterministic || computation.find {
-              case cast: Cast if !named.nullable && !cast.nullable =>
-                // Native numeric casts can return NULL on overflow in a non-nullable slot.
-                cast.child.dataType.isInstanceOf[NumericType] &&
-                cast.dataType.isInstanceOf[NumericType] &&
-                !Cast.canUpCast(cast.child.dataType, cast.dataType)
-              case part @ (_: Year | _: Quarter | _: Month | _: WeekOfYear | _: DayOfYear |
-                  _: DayOfMonth | _: DayOfWeek) =>
-                // Native date extraction can return NULL for an out-of-range date.
-                !named.nullable && !part.nullable && NativeConverters.nativeDateTimeFunctionsEnabled
+          // Native evaluation can produce NULL even when Spark declares the result non-nullable.
+          val safeNullability = named.nullable || (computation match {
+            case Coalesce(_ :+ Literal(value, dataType)) =>
+              value != null && dataType == named.dataType
+            case _ => false
+          })
+          if (!safeNullability || !computation.deterministic || computation.find {
               case _: BoundReference | _: PlanExpression[_] | _: UserDefinedExpression |
                   _: NativeConverters.NativeExprWrapperBase =>
                 true
