@@ -35,13 +35,21 @@ import java.util.UUID;
 import java.util.function.Consumer;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+import org.apache.arrow.c.ArrowArray;
+import org.apache.arrow.c.CDataDictionaryProvider;
+import org.apache.arrow.c.Data;
 import org.apache.arrow.memory.BufferAllocator;
+import org.apache.arrow.vector.FieldVector;
 import org.apache.arrow.vector.VectorSchemaRoot;
 import org.apache.auron.flink.arrow.FlinkArrowFFIExporter;
+import org.apache.auron.flink.arrow.FlinkArrowUtils;
+import org.apache.auron.flink.utils.SchemaConverters;
 import org.apache.auron.jni.JniBridge;
 import org.apache.auron.protobuf.FFIReaderExecNode;
 import org.apache.auron.protobuf.FilterExecNode;
 import org.apache.auron.protobuf.LimitExecNode;
+import org.apache.auron.protobuf.PhysicalColumn;
+import org.apache.auron.protobuf.PhysicalExprNode;
 import org.apache.auron.protobuf.PhysicalPlanNode;
 import org.apache.auron.protobuf.ProjectionExecNode;
 import org.apache.auron.protobuf.Schema;
@@ -66,6 +74,8 @@ import org.apache.flink.table.data.RowData;
 import org.apache.flink.table.types.logical.IntType;
 import org.apache.flink.table.types.logical.LogicalType;
 import org.apache.flink.table.types.logical.RowType;
+import org.apache.flink.table.types.logical.TinyIntType;
+import org.apache.flink.types.RowKind;
 import org.apache.flink.util.OutputTag;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
@@ -100,6 +110,7 @@ import org.junit.jupiter.api.Test;
  *       plan as the sole element.
  *   <li>{@link SupportsAuronNative#getAuronOperatorId()} must return the unsuffixed value
  *       passed in the constructor.
+ *   <li>Each emitted row must carry the {@code RowKind} of the input row it was computed from.
  * </ol>
  */
 public class FlinkAuronCalcOperatorTest {
@@ -263,13 +274,15 @@ public class FlinkAuronCalcOperatorTest {
      * against an empty buffer. Three consecutive batch-full triggers must produce no
      * exception; the factory must be invoked once per drain cycle (= 3 total); the exporter
      * must be re-registered under the same {@code resourceId} after each cycle; and the
-     * operator must still accept offers after the reinit cycles.
+     * operator must still accept offers after the reinit cycles. The input is insert-only, so
+     * every cycle runs the planner's projection without a change type column.
      */
     @Test
     public void testProcessElementMultiCycleDrainReinitializesWrapper() throws Exception {
         java.util.concurrent.atomic.AtomicInteger factoryCalls = new java.util.concurrent.atomic.AtomicInteger();
         FlinkAuronCalcOperator.NativeRuntimeFactory factory = (a, p, m, mem) -> {
             factoryCalls.incrementAndGet();
+            assertEquals(0, p.getProjection().getExprCount(), "Insert-only input must not add a column to the plan");
             return new OneShotNativeRuntime();
         };
         PhysicalPlanNode plan = buildProjectFilterFfiReaderPlan(1);
@@ -554,6 +567,70 @@ public class FlinkAuronCalcOperatorTest {
                 "Exception message must identify the unexpected node type for diagnostics, got: " + ex.getMessage());
     }
 
+    // ---------------------------------------------------------------------
+    // 14) Each emitted row keeps the RowKind of its input row
+    // ---------------------------------------------------------------------
+
+    /**
+     * Contract: every row is emitted once, in input order, with the {@link RowKind} it came in with.
+     * The first case buffers inserts before the operator has to start carrying change types, the
+     * second needs them from the first row on. Both run two drain cycles, because the exporter is
+     * closed and reset in between.
+     */
+    @Test
+    public void testRowKindsSurviveNativeRoundTrip() throws Exception {
+        assertBatchSurvivesTwoCycles(
+                RowKind.INSERT, RowKind.INSERT, RowKind.UPDATE_BEFORE, RowKind.UPDATE_AFTER, RowKind.DELETE);
+        assertBatchSurvivesTwoCycles(RowKind.DELETE, RowKind.INSERT);
+    }
+
+    /** Closing the operator also checks for leaks, because its allocator rejects unreleased memory. */
+    private static void assertBatchSurvivesTwoCycles(RowKind... batch) throws Exception {
+        RowType rowType = RowType.of(new LogicalType[] {new IntType()}, new String[] {"id"});
+        PhysicalPlanNode plan = PhysicalPlanNode.newBuilder()
+                .setProjection(ProjectionExecNode.newBuilder()
+                        .setInput(buildFfiReaderPlan(rowType))
+                        .addExpr(PhysicalExprNode.newBuilder()
+                                .setColumn(PhysicalColumn.newBuilder().setName("id")))
+                        .addExprName("id")
+                        .addDataType(SchemaConverters.convertToAuronArrowType(new IntType())))
+                .build();
+        TestFlinkAuronCalcOperator op = new TestFlinkAuronCalcOperator(
+                plan, rowType, rowType, "auron-op-id", (a, p, m, mem) -> new LoopbackNativeRuntime(a, p));
+        List<RowData> rows = new ArrayList<>();
+
+        op.open();
+        for (int cycle = 0; cycle < 2; cycle++) {
+            for (RowKind kind : batch) {
+                RowData row = GenericRowData.ofKind(kind, rows.size() + 10);
+                rows.add(row);
+                op.processElement(new StreamRecord<>(row));
+            }
+            op.processWatermark(new Watermark(cycle));
+        }
+        op.close();
+
+        assertEquals(rows, op.fakeOutput.collected);
+    }
+
+    /**
+     * Contract: a plan without a projection at its root cannot emit change types, so the first row that
+     * needs one fails instead of being emitted as an insert. The operator can still be closed.
+     */
+    @Test
+    public void testNonInsertRowFailsWithoutRootProjection() throws Exception {
+        RowType rowType = RowType.of(new LogicalType[] {new IntType()}, new String[] {"id"});
+        TestFlinkAuronCalcOperator op = newOperator(buildFfiReaderPlan(rowType));
+        op.open();
+
+        IllegalStateException ex = assertThrows(
+                IllegalStateException.class,
+                () -> op.processElement(new StreamRecord<>(GenericRowData.ofKind(RowKind.DELETE, 1))));
+        assertTrue(ex.getMessage().contains("FFI_READER"), ex.getMessage());
+
+        op.close();
+    }
+
     // =====================================================================
     // Construction helpers
     // =====================================================================
@@ -592,6 +669,16 @@ public class FlinkAuronCalcOperatorTest {
     // =====================================================================
     // Plan construction helpers
     // =====================================================================
+
+    /** Builds an FFIReader-placeholder that reads {@code rowType}. */
+    private static PhysicalPlanNode buildFfiReaderPlan(RowType rowType) {
+        return PhysicalPlanNode.newBuilder()
+                .setFfiReader(FFIReaderExecNode.newBuilder()
+                        .setNumPartitions(1)
+                        .setSchema(SchemaConverters.convertToAuronSchema(rowType, false))
+                        .setExportIterProviderResourceId("placeholder"))
+                .build();
+    }
 
     /** Builds Project[Filter[FFIReader-placeholder]]. */
     private static PhysicalPlanNode buildProjectFilterFfiReaderPlan(int numPartitions) {
@@ -806,6 +893,55 @@ public class FlinkAuronCalcOperatorTest {
     }
 
     /**
+     * Runs a {@code Project[FFIReader]} plan of plain column references the way the native engine does:
+     * imports the exported batch with the plan's schema, resolves the projected columns by name, and
+     * closes the exporter at the end of the cycle.
+     */
+    static final class LoopbackNativeRuntime implements FlinkAuronCalcOperator.NativeRuntime {
+        private final BufferAllocator allocator;
+        private final PhysicalPlanNode plan;
+        private final FlinkArrowFFIExporter exporter;
+
+        LoopbackNativeRuntime(BufferAllocator allocator, PhysicalPlanNode plan) {
+            this.allocator = allocator;
+            this.plan = plan;
+            this.exporter = (FlinkArrowFFIExporter)
+                    JniBridge.getResource(descendToFfiReader(plan).getExportIterProviderResourceId());
+        }
+
+        @Override
+        public boolean loadNextBatch(Consumer<VectorSchemaRoot> consumer) {
+            List<RowType.RowField> inputFields = new ArrayList<>();
+            descendToFfiReader(plan)
+                    .getSchema()
+                    .getColumnsList()
+                    .forEach(column -> inputFields.add(new RowType.RowField(
+                            column.getName(),
+                            column.getArrowType().hasINT8() ? new TinyIntType(false) : new IntType())));
+            try (ArrowArray array = ArrowArray.allocateNew(allocator);
+                    CDataDictionaryProvider dictionaries = new CDataDictionaryProvider();
+                    VectorSchemaRoot in = VectorSchemaRoot.create(
+                            FlinkArrowUtils.toArrowSchema(new RowType(inputFields)), allocator)) {
+                if (!exporter.exportNextBatch(array.memoryAddress())) {
+                    exporter.close();
+                    return false;
+                }
+                Data.importIntoVectorSchemaRoot(allocator, array, in, dictionaries);
+                List<FieldVector> projected = new ArrayList<>();
+                plan.getProjection()
+                        .getExprList()
+                        .forEach(expr ->
+                                projected.add(in.getVector(expr.getColumn().getName())));
+                consumer.accept(new VectorSchemaRoot(projected));
+                return true;
+            }
+        }
+
+        @Override
+        public void close() {}
+    }
+
+    /**
      * Tracking subclass of {@link FlinkArrowFFIExporter} that records call counts. The Arrow
      * allocations are still set up by the parent constructor; {@code offer} is intercepted so
      * tests can observe rows without committing them to the writer (avoids row-type/schema
@@ -851,7 +987,11 @@ public class FlinkAuronCalcOperatorTest {
         }
     }
 
-    /** Fake {@link Output} recording every invocation in order. */
+    /**
+     * Fake {@link Output} recording every invocation in order. Collected rows are copied, because the
+     * operator reuses its row object; every test in this class emits a single INT field. The kind of
+     * the received row is then changed in place, as a chained operator may do.
+     */
     static final class FakeOutput implements Output<StreamRecord<RowData>> {
         final List<RowData> collected = new ArrayList<>();
         final List<Watermark> emittedWatermarks = new ArrayList<>();
@@ -859,7 +999,9 @@ public class FlinkAuronCalcOperatorTest {
 
         @Override
         public void collect(StreamRecord<RowData> record) {
-            collected.add(record.getValue());
+            RowData row = record.getValue();
+            collected.add(GenericRowData.ofKind(row.getRowKind(), row.getInt(0)));
+            row.setRowKind(RowKind.DELETE);
             if (eventsListener != null) {
                 eventsListener.add("collect");
             }
