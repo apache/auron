@@ -29,6 +29,7 @@ import org.apache.arrow.vector.dictionary.DictionaryProvider.MapDictionaryProvid
 import org.apache.spark.TaskContext
 import org.apache.spark.internal.Logging
 import org.apache.spark.sql.auron.NativeHelper
+import org.apache.spark.sql.auron.Shims
 import org.apache.spark.sql.auron.util.Using
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.execution.auron.arrowio.util.ArrowUtils
@@ -129,7 +130,8 @@ class ArrowFFIExporter(
         nativeCurrentUser.doAs(new PrivilegedExceptionAction[Unit] {
           override def run(): Unit = {
             try {
-              while (tc == null || (!tc.isCompleted() && !tc.isInterrupted())) {
+              while (!closed.get() &&
+                (tc == null || (!tc.isCompleted() && !tc.isInterrupted()))) {
                 if (!rowIter.hasNext) {
                   outputQueue.put(Finished(None))
                   return
@@ -141,22 +143,21 @@ class ArrowFFIExporter(
                       case Some(bind) => bind(root)
                       case None => ArrowWriter.create(root)
                     }
-                    while (rowIter.hasNext
+                    while (!closed.get() && rowIter.hasNext
                       && allocator.getAllocatedMemory < maxBatchMemorySize
                       && arrowWriter.currentCount < maxBatchNumRows) {
                       arrowWriter.write(rowIter.next())
                     }
-                    arrowWriter.finish()
-                    if (generatedWriter.isDefined) {
-                      codegenRows.foreach(_ += arrowWriter.currentCount.toLong)
+                    if (!closed.get()) {
+                      arrowWriter.finish()
+                      if (generatedWriter.isDefined) {
+                        codegenRows.foreach(_ += arrowWriter.currentCount.toLong)
+                      }
+
+                      currentRoot = root
+                      outputQueue.put(NextBatch)
+                      processingQueue.take()
                     }
-
-                    // export root
-                    currentRoot = root
-                    outputQueue.put(NextBatch)
-
-                    // wait for processing next batch
-                    processingQueue.take()
                   }
                 }
               }
@@ -176,7 +177,11 @@ class ArrowFFIExporter(
     })
 
     if (tc != null) {
-      tc.addTaskCompletionListener[Unit]((_: TaskContext) => close())
+      // The input iterator can register Spark cleanup callbacks lazily on this thread.
+      // Stop reading before those callbacks release the input's memory.
+      if (!Shims.get.addTaskPreCompletionListener(tc, () => stopBeforeTaskCleanup(thread))) {
+        tc.addTaskCompletionListener[Unit]((_: TaskContext) => close())
+      }
       tc.addTaskFailureListener((_, _) => close())
     }
 
@@ -190,6 +195,20 @@ class ArrowFFIExporter(
     })
     thread.start()
     thread
+  }
+
+  private def stopBeforeTaskCleanup(thread: Thread): Unit = {
+    closed.set(true)
+    thread.interrupt()
+    var interrupted = false
+    try {
+      while (thread.isAlive) {
+        try thread.join()
+        catch { case _: InterruptedException => interrupted = true }
+      }
+    } finally {
+      if (interrupted) Thread.currentThread().interrupt()
+    }
   }
 
   override def close(): Unit = {

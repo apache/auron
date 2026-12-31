@@ -16,6 +16,8 @@
  */
 package org.apache.auron.spark.configuration;
 
+import java.math.BigDecimal;
+import java.math.RoundingMode;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Optional;
@@ -684,7 +686,13 @@ public class SparkAuronConfiguration extends AuronConfiguration {
         }
 
         if (getFromSparkType == GetFromSparkType.FROM_SPARK_ENV) {
-            return SparkEnv.get().conf().get((ConfigEntry<T>) configEntry);
+            Object value = SparkEnv.get().conf().get((ConfigEntry<?>) configEntry);
+            if (TASK_CPUS.key().equals(key) && valueClass == Integer.class && value instanceof scala.math.BigDecimal) {
+                // Spark 4.3 allows fractional CPUs. Use whole CPUs, with a minimum of one.
+                BigDecimal cpus = ((scala.math.BigDecimal) value).bigDecimal();
+                value = cpus.setScale(0, RoundingMode.DOWN).max(BigDecimal.ONE).intValueExact();
+            }
+            return (T) value;
 
         } else if (getFromSparkType == GetFromSparkType.FROM_SPARK_CONTEXT) {
             return SparkContext.getOrCreate().getConf().get((ConfigEntry<T>) configEntry);

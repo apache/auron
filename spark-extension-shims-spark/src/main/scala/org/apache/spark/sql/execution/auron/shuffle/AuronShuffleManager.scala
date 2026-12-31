@@ -26,9 +26,15 @@ import org.apache.spark.shuffle.sort.SortShuffleManager.canUseBatchFetch
 import org.apache.spark.sql.execution.auron.shuffle.AuronShuffleDependency.isArrowShuffle
 import org.apache.spark.util.collection.OpenHashSet
 
-import org.apache.auron.sparkver
+import org.apache.auron.{sparkver, sparkverExcludeParents}
 
-class AuronShuffleManager(conf: SparkConf) extends ShuffleManager with Logging {
+@sparkverExcludeParents(
+  "3.0 / 3.1 / 3.2 / 3.3 / 3.4 / 3.5 / 4.0 / 4.1 / 4.2",
+  "BlockingShuffleManager")
+class AuronShuffleManager(conf: SparkConf)
+    extends ShuffleManager
+    with BlockingShuffleManager
+    with Logging {
   val sortShuffleManager = new SortShuffleManager(conf)
 
   // disable other off-heap memory usages
@@ -57,7 +63,7 @@ class AuronShuffleManager(conf: SparkConf) extends ShuffleManager with Logging {
     sortShuffleManager.registerShuffle(shuffleId, dependency)
   }
 
-  @sparkver("3.2 / 3.3 / 3.4 / 3.5 / 4.0 / 4.1 / 4.2")
+  @sparkver("3.2 / 3.3 / 3.4 / 3.5 / 4.0 / 4.1 / 4.2 / 4.3")
   override def getReader[K, C](
       handle: ShuffleHandle,
       startMapIndex: Int,
@@ -93,7 +99,7 @@ class AuronShuffleManager(conf: SparkConf) extends ShuffleManager with Logging {
       @sparkver("3.2")
       def shuffleMergeAllowed: Boolean = baseShuffleHandle.dependency.shuffleMergeEnabled
 
-      @sparkver("3.3 / 3.4 / 3.5 / 4.0 / 4.1 / 4.2")
+      @sparkver("3.3 / 3.4 / 3.5 / 4.0 / 4.1 / 4.2 / 4.3")
       def shuffleMergeAllowed: Boolean = baseShuffleHandle.dependency.shuffleMergeAllowed
 
       val (blocksByAddress, canEnableBatchFetch) =

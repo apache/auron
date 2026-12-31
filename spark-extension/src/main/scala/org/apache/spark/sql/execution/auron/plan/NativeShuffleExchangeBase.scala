@@ -25,7 +25,7 @@ import scala.jdk.CollectionConverters._
 import scala.reflect.ClassTag
 import scala.util.hashing.byteswap32
 
-import org.apache.spark.{OneToOneDependency, Partition, Partitioner, RangePartitioner, ShuffleDependency, SparkEnv, TaskContext}
+import org.apache.spark.{OneToOneDependency, Partition, Partitioner, RangePartitioner, ShuffleDependency, TaskContext}
 import org.apache.spark.rdd.{PartitionPruningRDD, RDD}
 import org.apache.spark.serializer.Serializer
 import org.apache.spark.shuffle.ShuffleWriteProcessor
@@ -124,7 +124,8 @@ abstract class NativeShuffleExchangeBase(
   protected def doExecuteNonNative(): RDD[InternalRow]
 
   override def doExecuteNative(): NativeRDD = {
-    val shuffleHandle = shuffleDependency.shuffleHandle
+    val dependency = shuffleDependency
+    val shuffleHandle = dependency.shuffleHandle
     val rdd = doExecuteNonNative()
     val nativeSchema = this.nativeSchema
 
@@ -153,7 +154,8 @@ abstract class NativeShuffleExchangeBase(
 
         // store fetch iterator in jni resource before native compute
         val jniResourceId = s"NativeShuffleReadExec:${UUID.randomUUID().toString}"
-        val reader = SparkEnv.get.shuffleManager
+        val reader = Shims.get
+          .shuffleManagerFor(dependency)
           .getReader(
             shuffleHandle,
             partition.index,

@@ -23,7 +23,7 @@ import org.apache.spark._
 import org.apache.spark.rdd.{MapPartitionsRDD, RDD}
 import org.apache.spark.shuffle.ShuffleWriteMetricsReporter
 import org.apache.spark.shuffle.ShuffleWriteProcessor
-import org.apache.spark.sql.auron.{NativeHelper, NativeRDD}
+import org.apache.spark.sql.auron.{NativeHelper, NativeRDD, Shims}
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.plans.logical.Statistics
 import org.apache.spark.sql.catalyst.plans.physical._
@@ -136,7 +136,7 @@ case class NativeShuffleExchangeExec(
         internalWrite(rdd, dep, mapId, context, partition)
       }
 
-      @sparkver("4.0 / 4.1 / 4.2")
+      @sparkver("4.0 / 4.1 / 4.2 / 4.3")
       override def write(
           inputs: Iterator[_],
           dep: ShuffleDependency[_, _, _],
@@ -170,11 +170,9 @@ case class NativeShuffleExchangeExec(
         import org.apache.spark.sql.execution.auron.shuffle.AuronRssShuffleWriterBase
         import org.apache.spark.sql.execution.auron.shuffle.AuronShuffleWriterBase
 
-        val writer = SparkEnv.get.shuffleManager.getWriter(
-          dep.shuffleHandle,
-          mapId,
-          context,
-          createMetricsReporter(context))
+        val writer = Shims.get
+          .shuffleManagerFor(dep)
+          .getWriter(dep.shuffleHandle, mapId, context, createMetricsReporter(context))
 
         writer match {
           case writer: AuronRssShuffleWriterBase[_, _] =>
@@ -205,7 +203,7 @@ case class NativeShuffleExchangeExec(
       // Spark's built-in ShuffleWriteProcessor#write entirely (see internalWrite above), so
       // without this, ShuffleBlockPusher.initiateBlockPush is never triggered and push-based
       // shuffle silently falls back to plain fetch, even when enabled and otherwise eligible.
-      @sparkver("3.2 / 3.3 / 3.4 / 3.5 / 4.0 / 4.1 / 4.2")
+      @sparkver("3.2 / 3.3 / 3.4 / 3.5 / 4.0 / 4.1 / 4.2 / 4.3")
       private def maybeInitiateShufflePush(
           dep: ShuffleDependency[_, _, _],
           mapId: Long,
@@ -219,8 +217,8 @@ case class NativeShuffleExchangeExec(
         // converts the shuffle data file into multiple block push requests and delegates the
         // actual pushing to ShuffleBlockPusher.BLOCK_PUSHER_POOL.
         if (!dep.shuffleMergeFinalized) {
-          SparkEnv.get.shuffleManager.shuffleBlockResolver match {
-            case resolver: IndexShuffleBlockResolver =>
+          Shims.get.shuffleBlockResolver(dep) match {
+            case Some(resolver: IndexShuffleBlockResolver) =>
               val dataFile = resolver.getDataFile(dep.shuffleId, mapId)
               AuronShuffleBlockPusherBridge.initiateBlockPush(
                 SparkEnv.get.conf,
@@ -237,7 +235,7 @@ case class NativeShuffleExchangeExec(
       @scala.annotation.nowarn("cat=unused")
       private def maybeBackfillMergerLocs(dep: ShuffleDependency[_, _, _]): Unit = ()
 
-      @sparkver("3.3 / 3.4 / 3.5 / 4.0 / 4.1 / 4.2")
+      @sparkver("3.3 / 3.4 / 3.5 / 4.0 / 4.1 / 4.2 / 4.3")
       private def maybeBackfillMergerLocs(dep: ShuffleDependency[_, _, _]): Unit = {
         if (dep.shuffleMergeAllowed && dep.getMergerLocs.isEmpty) {
           val mergerLocs =
@@ -267,7 +265,7 @@ case class NativeShuffleExchangeExec(
   // for databricks testing
   val causedBroadcastJoinBuildOOM = false
 
-  @sparkver("3.5 / 4.0 / 4.1 / 4.2")
+  @sparkver("3.5 / 4.0 / 4.1 / 4.2 / 4.3")
   override def advisoryPartitionSize: Option[Long] = None
 
   // If users specify the num partitions via APIs like `repartition`, we shouldn't change it.
@@ -276,13 +274,13 @@ case class NativeShuffleExchangeExec(
   override def canChangeNumPartitions: Boolean =
     outputPartitioning != SinglePartition
 
-  @sparkver("3.1 / 3.2 / 3.3 / 3.4 / 3.5 / 4.0 / 4.1 / 4.2")
+  @sparkver("3.1 / 3.2 / 3.3 / 3.4 / 3.5 / 4.0 / 4.1 / 4.2 / 4.3")
   override def shuffleOrigin: org.apache.spark.sql.execution.exchange.ShuffleOrigin = {
     import org.apache.spark.sql.execution.exchange.ShuffleOrigin;
     _shuffleOrigin.get.asInstanceOf[ShuffleOrigin]
   }
 
-  @sparkver("3.2 / 3.3 / 3.4 / 3.5 / 4.0 / 4.1 / 4.2")
+  @sparkver("3.2 / 3.3 / 3.4 / 3.5 / 4.0 / 4.1 / 4.2 / 4.3")
   override protected def withNewChildInternal(newChild: SparkPlan): SparkPlan =
     copy(child = newChild)
 
@@ -290,7 +288,7 @@ case class NativeShuffleExchangeExec(
   override def withNewChildren(newChildren: Seq[SparkPlan]): SparkPlan =
     copy(child = newChildren.head)
 
-  @sparkver("4.0 / 4.1 / 4.2")
+  @sparkver("4.0 / 4.1 / 4.2 / 4.3")
   override def shuffleId: Int = {
     shuffleDependency.shuffleId
   }

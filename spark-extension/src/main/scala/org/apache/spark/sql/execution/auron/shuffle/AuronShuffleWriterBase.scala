@@ -19,7 +19,7 @@ package org.apache.spark.sql.execution.auron.shuffle
 import java.nio.{ByteBuffer, ByteOrder}
 import java.nio.file.{Files, Paths}
 
-import org.apache.spark.{Partition, ShuffleDependency, SparkEnv, TaskContext}
+import org.apache.spark.{Partition, ShuffleDependency, TaskContext}
 import org.apache.spark.internal.Logging
 import org.apache.spark.scheduler.MapStatus
 import org.apache.spark.shuffle.{IndexShuffleBlockResolver, ShuffleWriteMetricsReporter, ShuffleWriter}
@@ -43,8 +43,11 @@ abstract class AuronShuffleWriterBase[K, V](metrics: ShuffleWriteMetricsReporter
       context: TaskContext,
       partition: Partition): Unit = {
 
-    val shuffleBlockResolver =
-      SparkEnv.get.shuffleManager.shuffleBlockResolver.asInstanceOf[IndexShuffleBlockResolver]
+    val shuffleBlockResolver = Shims.get.shuffleBlockResolver(dep) match {
+      case Some(resolver: IndexShuffleBlockResolver) => resolver
+      case _ =>
+        throw new IllegalStateException("Native shuffle requires an index shuffle block resolver")
+    }
     val dataFile = shuffleBlockResolver.getDataFile(dep.shuffleId, mapId)
     val tempDataFilename = dataFile.getPath.replace(".data", ".data.tmp")
     val tempIndexFilename = dataFile.getPath.replace(".data", ".index.tmp")
