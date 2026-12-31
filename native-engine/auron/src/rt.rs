@@ -38,7 +38,7 @@ use auron_planner::{planner::PhysicalPlanner, protobuf::TaskDefinition};
 use datafusion::{
     common::Result,
     error::DataFusionError,
-    execution::context::TaskContext,
+    execution::{SendableRecordBatchStream, context::TaskContext},
     physical_plan::{
         ExecutionPlan, ExecutionPlanProperties, displayable, empty::EmptyExec,
         metrics::ExecutionPlanMetricsSet,
@@ -161,22 +161,7 @@ impl NativeExecutionRuntime {
                 .indent(true)
                 .to_string();
             log::info!("start executing plan:\n{displayable}");
-            let mut stream = materialize_optimized_stream(
-                exec_ctx_cloned
-                    .execute_optimized(&execution_plan_cloned, &ExecuteOptimizedProps::default())?,
-            );
-
-            // coalesce output stream if necessary. An unbounded plan never reaches the end of
-            // input that flushes the coalescer, so its last rows would be held back forever.
-            if !execution_plan_cloned.boundedness().is_unbounded()
-                && downcast_any_dyn!(execution_plan_cloned, EmptyExec).is_err()
-                && downcast_any_dyn!(execution_plan_cloned, OrcSinkExec).is_err()
-                && downcast_any_dyn!(execution_plan_cloned, ParquetSinkExec).is_err()
-                && downcast_any_dyn!(execution_plan_cloned, IpcWriterExec).is_err()
-                && downcast_any_dyn!(execution_plan_cloned, ShuffleWriterExec).is_err()
-            {
-                stream = exec_ctx_cloned.coalesce_with_default_batch_size(stream);
-            }
+            let mut stream = execute_plan(&exec_ctx_cloned, &execution_plan_cloned)?;
 
             // init ffi schema
             let ffi_schema = FFI_ArrowSchema::try_from(stream.schema().as_ref())?;
@@ -322,6 +307,29 @@ impl NativeExecutionRuntime {
     }
 }
 
+/// Executes `plan`, coalescing small output batches if necessary.
+fn execute_plan(
+    exec_ctx: &Arc<ExecutionContext>,
+    plan: &Arc<dyn ExecutionPlan>,
+) -> Result<SendableRecordBatchStream> {
+    let stream = materialize_optimized_stream(
+        exec_ctx.execute_optimized(plan, &ExecuteOptimizedProps::default())?,
+    );
+
+    // An unbounded plan never reaches the end of input that flushes the coalescer,
+    // so its last rows would be held back forever.
+    if !plan.boundedness().is_unbounded()
+        && downcast_any_dyn!(plan, EmptyExec).is_err()
+        && downcast_any_dyn!(plan, OrcSinkExec).is_err()
+        && downcast_any_dyn!(plan, ParquetSinkExec).is_err()
+        && downcast_any_dyn!(plan, IpcWriterExec).is_err()
+        && downcast_any_dyn!(plan, ShuffleWriterExec).is_err()
+    {
+        return Ok(exec_ctx.coalesce_with_default_batch_size(stream));
+    }
+    Ok(stream)
+}
+
 fn receive_batch(
     receiver: &Receiver<Result<Option<RecordBatch>>>,
     mut task_running: impl FnMut() -> bool,
@@ -358,7 +366,83 @@ fn set_error(native_wrapper: &GlobalRef, message: &str, cause: Option<JObject>) 
 
 #[cfg(test)]
 mod tests {
+    use arrow::{
+        array::Int32Array,
+        datatypes::{DataType, Field, Schema, SchemaRef},
+    };
+    use datafusion::physical_plan::{
+        stream::RecordBatchStreamAdapter,
+        streaming::{PartitionStream, StreamingTableExec},
+    };
+
     use super::*;
+
+    /// Yields two single-row batches, then stays pending if `infinite`.
+    #[derive(Debug)]
+    struct TwoSmallBatches {
+        schema: SchemaRef,
+        infinite: bool,
+    }
+
+    impl PartitionStream for TwoSmallBatches {
+        fn schema(&self) -> &SchemaRef {
+            &self.schema
+        }
+
+        fn execute(&self, _ctx: Arc<TaskContext>) -> SendableRecordBatchStream {
+            let schema = self.schema.clone();
+            let batches = futures::stream::iter([1, 2]).map(move |value| {
+                let column = Arc::new(Int32Array::from(vec![value]));
+                Ok(RecordBatch::try_new(schema.clone(), vec![column])?)
+            });
+            let stream = if self.infinite {
+                batches.chain(futures::stream::pending()).boxed()
+            } else {
+                batches.boxed()
+            };
+            Box::pin(RecordBatchStreamAdapter::new(self.schema.clone(), stream))
+        }
+    }
+
+    async fn first_batch_num_rows(infinite: bool) -> Result<usize> {
+        let schema = Arc::new(Schema::new(vec![Field::new("v", DataType::Int32, false)]));
+        let source = Arc::new(TwoSmallBatches {
+            schema: schema.clone(),
+            infinite,
+        });
+        let plan: Arc<dyn ExecutionPlan> = Arc::new(StreamingTableExec::try_new(
+            schema.clone(),
+            vec![source],
+            None,
+            vec![],
+            infinite,
+            None,
+        )?);
+        let exec_ctx = ExecutionContext::new(
+            Arc::new(TaskContext::default()),
+            0,
+            schema,
+            &ExecutionPlanMetricsSet::new(),
+        );
+        let mut stream = execute_plan(&exec_ctx, &plan)?;
+        let batch = tokio::time::timeout(Duration::from_secs(10), stream.next())
+            .await
+            .expect("batch must not be held back")
+            .expect("stream must not be empty")?;
+        Ok(batch.num_rows())
+    }
+
+    #[tokio::test]
+    async fn execute_plan_does_not_hold_back_unbounded_output() -> Result<()> {
+        assert_eq!(first_batch_num_rows(true).await?, 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn execute_plan_coalesces_bounded_output() -> Result<()> {
+        assert_eq!(first_batch_num_rows(false).await?, 2);
+        Ok(())
+    }
 
     #[test]
     fn receive_batch_rechecks_task_status_with_sender_still_connected() {
