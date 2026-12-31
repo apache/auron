@@ -26,6 +26,9 @@ class AuronSparkTestSettings extends SparkTestSettings {
   }
 
   enableSuite[AuronMathFunctionsSuite]
+    // On x86 Linux, native acosh returns NaN with the sign bit set, unlike Spark's NaN,
+    // and the test compares NaN values by their raw bits.
+    .exclude("acosh")
 
   enableSuite[AuronMiscFunctionsSuite]
 
