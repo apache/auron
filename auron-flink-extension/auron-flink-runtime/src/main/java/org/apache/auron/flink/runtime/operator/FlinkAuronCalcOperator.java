@@ -22,6 +22,7 @@ import java.util.List;
 import java.util.UUID;
 import java.util.function.Consumer;
 import org.apache.arrow.memory.BufferAllocator;
+import org.apache.arrow.vector.TinyIntVector;
 import org.apache.arrow.vector.VectorSchemaRoot;
 import org.apache.auron.flink.arrow.FlinkArrowFFIExporter;
 import org.apache.auron.flink.arrow.FlinkArrowReader;
@@ -379,13 +380,13 @@ public class FlinkAuronCalcOperator extends TableStreamOperator<RowData>
      */
     private void emitArrowBatch(VectorSchemaRoot root) {
         FlinkArrowReader reader = FlinkArrowReader.create(root, nativeOutputRowType, carriesRowKinds ? 1 : 0);
+        TinyIntVector rowKinds = carriesRowKinds ? (TinyIntVector) root.getVector(0) : null;
         int n = reader.getRowCount();
         for (int i = 0; i < n; i++) {
             RowData row = reader.read(i);
             // Set on every row, because the reader reuses the row and a chained operator may have
-            // changed its kind. The hidden column precedes the first data column, so it reads back at
-            // index -1.
-            row.setRowKind(carriesRowKinds ? RowKind.fromByteValue(row.getByte(-1)) : RowKind.INSERT);
+            // changed its kind.
+            row.setRowKind(rowKinds == null ? RowKind.INSERT : RowKind.fromByteValue(rowKinds.get(i)));
             output.collect(outputRecord.replace(row));
         }
     }
