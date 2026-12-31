@@ -24,10 +24,13 @@ import java.util.concurrent.TimeUnit
 import scala.collection.JavaConverters._
 import scala.util.control.NonFatal
 
+import org.apache.commons.lang3.reflect.MethodUtils
 import org.apache.hadoop.fs.Path
 import org.apache.iceberg.{AddedRowsScanTask, ChangelogScanTask, DataFiles, DeletedDataFileScanTask, FileFormat, FileScanTask, MetadataColumns, PartitionData, ScanTask, Table, TableProperties}
 import org.apache.iceberg.data.{GenericAppenderFactory, GenericRecord, Record}
 import org.apache.iceberg.deletes.PositionDelete
+import org.apache.iceberg.expressions.{And => IcebergAnd, Expression => IcebergExpression}
+import org.apache.iceberg.expressions.Expression.Operation
 import org.apache.iceberg.mapping.{MappingUtil, NameMappingParser}
 import org.apache.iceberg.spark.Spark3Util
 import org.apache.iceberg.spark.source.CountingSparkBatchQueryScan
@@ -38,6 +41,7 @@ import org.apache.parquet.hadoop.example.ExampleParquetWriter
 import org.apache.parquet.hadoop.util.HadoopInputFile
 import org.apache.parquet.io.api.Binary
 import org.apache.parquet.schema.MessageTypeParser
+import org.apache.spark.SparkEnv
 import org.apache.spark.scheduler.{SparkListener, SparkListenerEvent}
 import org.apache.spark.sql.{DataFrame, Row}
 import org.apache.spark.sql.auron.{AuronColumnarOverrides, AuronConvertStrategy, AuronPlanDiagnostics}
@@ -48,7 +52,7 @@ import org.apache.spark.sql.catalyst.trees.TreeNodeTag
 import org.apache.spark.sql.execution.{FilterExec, FormattedMode, ProjectExec, SparkPlan}
 import org.apache.spark.sql.execution.ExplainUtils.collectFirst
 import org.apache.spark.sql.execution.adaptive.{AdaptiveSparkPlanExec, QueryStageExec}
-import org.apache.spark.sql.execution.auron.plan.NativeIcebergTableScanExec
+import org.apache.spark.sql.execution.auron.plan.{NativeFilterBase, NativeIcebergTableScanExec}
 import org.apache.spark.sql.execution.datasources.v2.BatchScanExec
 import org.apache.spark.sql.execution.ui.SparkListenerDriverAccumUpdates
 import org.apache.spark.sql.types.{DecimalType, DoubleType, FloatType, IntegerType, LongType, StringType}
@@ -1045,6 +1049,8 @@ class AuronIcebergIntegrationSuite
             checkSparkAnswerAndOperator(
               s"SELECT * FROM local.db.t_decimal_pruning WHERE d IN (${decimalLiteral(100)}, ${decimalLiteral(500)})")
             checkSparkAnswerAndOperator(
+              s"SELECT * FROM local.db.t_decimal_pruning WHERE d NOT IN (${decimalLiteral(100)}, ${decimalLiteral(500)})")
+            checkSparkAnswerAndOperator(
               s"SELECT * FROM local.db.t_decimal_pruning WHERE d = ${decimalLiteral(100)} OR id < 10")
             checkSparkAnswerAndOperator(
               s"SELECT * FROM local.db.t_decimal_pruning.changes WHERE d = ${decimalLiteral(100)}")
@@ -1127,6 +1133,166 @@ class AuronIcebergIntegrationSuite
       val plan = df.queryExecution.executedPlan.toString()
       assert(plan.contains("NativeIcebergTableScan"))
       assert(plan.contains("NativeFilter"))
+    }
+  }
+
+  test("iceberg string NOT IN prunes all-null Parquet row groups") {
+    val tableName = "local.db.t_not_in_pruning"
+    withTable(tableName) {
+      sql(s"CREATE TABLE $tableName (id INT, v STRING) USING iceberg")
+      val table = Spark3Util.loadIcebergTable(spark, tableName)
+      val path = new Path(table.locationProvider().newDataLocation("not-in.parquet"))
+      val schema = MessageTypeParser.parseMessageType("""
+        |message not_in {
+        |  required int32 id = 1;
+        |  optional binary v (UTF8) = 2;
+        |}
+        |""".stripMargin)
+      val groups = new SimpleGroupFactory(schema)
+      val conf = spark.sessionState.newHadoopConf()
+      val writer = ExampleParquetWriter
+        .builder(path)
+        .withConf(conf)
+        .withType(schema)
+        .withDictionaryEncoding(false)
+        .withRowGroupSize(1024L)
+        .withMinRowCountForPageSizeCheck(100)
+        .withMaxRowCountForPageSizeCheck(100)
+        .build()
+      val values = Seq(None, Some("x"), Some("y"), Some("keep"))
+      val rowsPerValue = 500
+      try {
+        values.zipWithIndex.foreach { case (value, index) =>
+          (0 until rowsPerValue).foreach { offset =>
+            val group = groups.newGroup().append("id", index * rowsPerValue + offset)
+            value.foreach(v => group.append("v", v))
+            writer.write(group)
+          }
+        }
+      } finally {
+        writer.close()
+      }
+      val reader = ParquetFileReader.open(HadoopInputFile.fromPath(path, conf))
+      val blocks =
+        try reader.getFooter.getBlocks.asScala.toSeq
+        finally reader.close()
+      val nullBlocks = blocks.filter { block =>
+        val column = block.getColumns.get(1)
+        column.getStatistics.isNumNullsSet && column.getStatistics.getNumNulls == block.getRowCount
+      }
+      assert(nullBlocks.contains(blocks.head) && nullBlocks.size < blocks.size)
+      // id < 1999 drops one row without excluding the last row group.
+      assert(blocks.last.getRowCount > 1)
+      val rowCount = values.size * rowsPerValue
+      val file = DataFiles
+        .builder(table.spec())
+        .withInputFile(table.io().newInputFile(path.toString))
+        .withRecordCount(rowCount)
+        .build()
+      table.newAppend().appendFile(file).commit()
+
+      withSQLConf("spark.sql.adaptive.enabled" -> "false") {
+        def scanWhere(
+            condition: String,
+            expectedRows: Int = rowsPerValue): NativeIcebergTableScanExec = {
+          val df = checkSparkAnswerAndOperator(s"SELECT id, v FROM $tableName WHERE $condition")
+          val filteredRows = df.queryExecution.executedPlan.collectFirst {
+            case filter: NativeFilterBase => filter.metrics("output_rows").value
+          }
+          assert(filteredRows.contains(expectedRows.toLong), df.queryExecution.executedPlan)
+          val scan = executedNativeIcebergTableScanExec(df)
+          assert(scan.staticPlan.scanTasks.size == 1)
+          scan
+        }
+
+        val condition = "v NOT IN ('x', 'y')"
+        val groupRows = rowCount - nullBlocks.map(_.getRowCount).sum
+        for (pageFiltering <- Seq(false, true)) {
+          withParquetPageFiltering(pageFiltering) {
+            val original = scanWhere(condition)
+            val explicit = scanWhere(s"$condition AND v IS NOT NULL")
+            val ranged = scanWhere(s"$condition AND id < 1999", rowsPerValue - 1)
+            val filters = MethodUtils
+              .invokeMethod(original.basedScan.scan, true, "filterExpressions")
+              .asInstanceOf[java.util.List[IcebergExpression]]
+              .asScala
+            assert(filters.size == 1 && filters.head.isInstanceOf[IcebergAnd], filters)
+            val and = filters.head.asInstanceOf[IcebergAnd]
+            assert(and.left().op() == Operation.NOT_NULL && and.right().op() == Operation.NOT_IN)
+            assert(original.staticPlan.pruningPredicates.isEmpty)
+            val pruning = original.staticPlan.rowGroupOnlyPredicates
+            assert(
+              pruning.size == 1 && pruning.head.getIsNotNullExpr.getExpr.getColumn.getName == "v")
+            assert(ranged.staticPlan.rowGroupOnlyPredicates == pruning)
+            assert(explicit.staticPlan.rowGroupOnlyPredicates.isEmpty)
+            Seq(explicit, original, ranged).foreach { scan =>
+              assert(scan.metrics("row_groups_pruned_statistics").value == nullBlocks.size)
+              assert(
+                scan
+                  .metrics("row_groups_matched_statistics")
+                  .value == blocks.size - nullBlocks.size)
+            }
+            assert(original.metrics("output_rows").value == groupRows)
+            assert(
+              ranged.metrics("output_rows").value == groupRows - (if (pageFiltering) 1L else 0L))
+            // The explicit predicate can still filter individual rows in a mixed group.
+            val explicitRows =
+              if (pageFiltering) values.count(_.isDefined) * rowsPerValue else groupRows
+            assert(explicit.metrics("output_rows").value == explicitRows)
+
+            // A null row can still match the other branch of the OR.
+            val disjunction = scanWhere(s"$condition OR id = 0", rowsPerValue + 1)
+            assert(disjunction.metrics("row_groups_pruned_statistics").value == 0)
+            scanWhere("NOT (id >= 100 AND v = 'x')", 100 + 2 * rowsPerValue)
+
+            // Like Spark, skip the all-null group containing id = 0 before evaluating abs.
+            withSQLConf("spark.sql.ansi.enabled" -> "true") {
+              scanWhere(s"abs(id + (-2147483648)) > 0 AND $condition")
+            }
+          }
+        }
+      }
+    }
+  }
+
+  test("iceberg NOT IN preserves ANSI overflow before Parquet filtering") {
+    val tableName = "local.db.t_not_in_overflow"
+    withTable(tableName) {
+      sql(s"CREATE TABLE $tableName (id INT, v STRING) USING iceberg")
+      sql(s"""INSERT INTO $tableName
+             |SELECT /*+ COALESCE(1) */ * FROM VALUES (-2147483648, NULL), (1, 'keep')
+             |""".stripMargin)
+      val table = Spark3Util.loadIcebergTable(spark, tableName)
+      val files = table.currentSnapshot().addedDataFiles(table.io()).asScala.toSeq
+      assert(files.size == 1)
+      val path = new Path(files.head.location().toString)
+      val reader =
+        ParquetFileReader.open(HadoopInputFile.fromPath(path, spark.sessionState.newHadoopConf()))
+      try {
+        assert(reader.getFooter.getBlocks.asScala.map(_.getRowCount).toList == List(2L))
+      } finally {
+        reader.close()
+      }
+
+      val query = s"SELECT * FROM $tableName WHERE abs(id) > 0 AND v NOT IN ('x', 'y')"
+      withSQLConf(
+        "spark.sql.adaptive.enabled" -> "false",
+        "spark.sql.ansi.enabled" -> "true",
+        "spark.auron.enable.iceberg.scan" -> "true") {
+        for (pageFiltering <- Seq(false, true); auron <- Seq(false, true)) {
+          withParquetPageFiltering(pageFiltering) {
+            withSQLConf("spark.auron.enabled" -> auron.toString) {
+              withClue(s"pageFiltering=$pageFiltering, auron=$auron: ") {
+                val df = sql(query)
+                val plan = df.queryExecution.executedPlan.toString
+                assert(plan.contains("NativeIcebergTableScan") == auron, plan)
+                val error = intercept[Exception](df.collect())
+                assert(error.getMessage.contains("ARITHMETIC_OVERFLOW"), error)
+              }
+            }
+          }
+        }
+      }
     }
   }
 
@@ -2476,6 +2642,22 @@ class AuronIcebergIntegrationSuite
 
   private def currentSnapshotId(tableName: String): Long =
     Spark3Util.loadIcebergTable(spark, tableName).currentSnapshot().snapshotId()
+
+  private def withParquetPageFiltering(enabled: Boolean)(f: => Unit): Unit = {
+    // The native reader gets this option from SparkEnv, not the session SQLConf.
+    val conf = SparkEnv.get.conf
+    val key = "spark.auron.parquet.enable.pageFiltering"
+    val previous = conf.getOption(key)
+    try {
+      conf.set(key, enabled.toString)
+      f
+    } finally {
+      previous match {
+        case Some(value) => conf.set(key, value)
+        case None => conf.remove(key)
+      }
+    }
+  }
 
   private def checkSparkAnswerAndOperator(
       sqlText: String,

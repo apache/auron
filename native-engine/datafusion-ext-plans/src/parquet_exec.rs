@@ -85,6 +85,7 @@ pub struct ParquetExec {
     projected_schema: SchemaRef,
     metrics: ExecutionPlanMetricsSet,
     predicate: Option<PhysicalExprRef>,
+    row_group_only_predicate: Option<PhysicalExprRef>,
     props: OnceCell<Arc<PlanProperties>>,
 }
 
@@ -113,8 +114,14 @@ impl ParquetExec {
             projected_statistics,
             metrics,
             predicate,
+            row_group_only_predicate: None,
             props: OnceCell::new(),
         }
+    }
+
+    pub fn with_row_group_only_predicate(mut self, predicate: Option<PhysicalExprRef>) -> Self {
+        self.row_group_only_predicate = predicate;
+        self
     }
 }
 
@@ -166,11 +173,14 @@ impl DisplayAs for ParquetExec {
             .collect();
         let pred = FmtPredicate(&self.predicate);
 
-        f.debug_struct("ParquetExec")
-            .field("limit", &limit)
+        let mut plan = f.debug_struct("ParquetExec");
+        plan.field("limit", &limit)
             .field("file_groups", &file_groups)
-            .field("predicate", &pred)
-            .finish()
+            .field("predicate", &pred);
+        if let Some(predicate) = &self.row_group_only_predicate {
+            plan.field("row_group_only_predicate", &format_args!("{predicate}"));
+        }
+        plan.finish()
     }
 }
 
@@ -270,6 +280,7 @@ impl ExecutionPlan for ParquetExec {
         let page_filtering_enabled = conf::PARQUET_ENABLE_PAGE_FILTERING.value()?;
         let bloom_filter_enabled = conf::PARQUET_ENABLE_BLOOM_FILTER.value()?;
         let predicate = self.predicate.clone();
+        let row_group_only_predicate = self.row_group_only_predicate.clone();
         let metrics = self.metrics.clone();
         let base_config = self.base_config.clone();
 
@@ -297,6 +308,7 @@ impl ExecutionPlan for ParquetExec {
             };
             PartitionSplicingOpener {
                 inner,
+                row_group_only_predicate: row_group_only_predicate.clone(),
                 full_projection: full_projection.clone(),
                 num_file_schema_fields,
                 output_schema: output_schema.clone(),
@@ -325,6 +337,7 @@ impl ExecutionPlan for ParquetExec {
 /// can't reuse).
 struct PartitionSplicingOpener {
     inner: ParquetOpener,
+    row_group_only_predicate: Option<PhysicalExprRef>,
     full_projection: Arc<[usize]>,
     num_file_schema_fields: usize,
     output_schema: SchemaRef,
@@ -336,7 +349,10 @@ impl FileOpener for PartitionSplicingOpener {
         let full_projection = self.full_projection.clone();
         let num_file_schema_fields = self.num_file_schema_fields;
         let output_schema = self.output_schema.clone();
-        let fut = self.inner.open(partitioned_file)?;
+        let fut = self.inner.open_with_row_group_predicate(
+            partitioned_file,
+            self.row_group_only_predicate.clone(),
+        )?;
 
         Ok(Box::pin(async move {
             let stream = fut.await?;

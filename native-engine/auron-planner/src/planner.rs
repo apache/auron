@@ -37,7 +37,7 @@ use datafusion::{
     },
     logical_expr::{Operator, ScalarUDF},
     physical_expr::{
-        PhysicalExprRef, ScalarFunctionExpr,
+        PhysicalExprRef, ScalarFunctionExpr, conjunction, conjunction_opt,
         expressions::{LikeExpr, SCAndExpr, SCOrExpr, in_list},
     },
     physical_plan::{
@@ -170,21 +170,16 @@ impl PhysicalPlanner {
                     .as_ref()
                     .expect("base_conf must be set for ParquetScan")
                     .try_into()?;
-                let predicate = scan
-                    .pruning_predicates
-                    .iter()
-                    .filter_map(|predicate| {
-                        self.try_parse_physical_expr(predicate, conf.file_schema())
-                            .ok()
-                    })
-                    .fold(phys_expr::lit(true), |a, b| {
-                        Arc::new(BinaryExpr::new(a, Operator::And, b))
-                    });
-                Ok(Arc::new(ParquetExec::new(
-                    conf,
-                    scan.fs_resource_id.clone(),
-                    Some(predicate),
-                )))
+                let parse = |p: &protobuf::PhysicalExprNode| {
+                    self.try_parse_physical_expr(p, conf.file_schema()).ok()
+                };
+                let predicate = conjunction(scan.pruning_predicates.iter().filter_map(parse));
+                let row_group_only =
+                    conjunction_opt(scan.row_group_only_predicates.iter().filter_map(parse));
+                Ok(Arc::new(
+                    ParquetExec::new(conf, scan.fs_resource_id.clone(), Some(predicate))
+                        .with_row_group_only_predicate(row_group_only),
+                ))
             }
             PhysicalPlanType::OrcScan(scan) => {
                 let conf: FileScanConfig = scan

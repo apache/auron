@@ -224,6 +224,7 @@ case class NativeIcebergTableScanExec(
             .setBaseConf(nativeFileScanConf)
             .setFsResourceId(resourceId)
             .addAllPruningPredicates(pruningPredicates.asJava)
+            .addAllRowGroupOnlyPredicates(plan.rowGroupOnlyPredicates.asJava)
 
           pb.PhysicalPlanNode
             .newBuilder()
