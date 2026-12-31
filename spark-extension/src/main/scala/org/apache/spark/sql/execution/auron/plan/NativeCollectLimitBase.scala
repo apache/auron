@@ -34,10 +34,15 @@ import org.apache.spark.sql.execution.metric.{SQLMetric, SQLMetrics}
 import org.apache.auron.metric.SparkMetricNode
 import org.apache.auron.protobuf.{LimitExecNode, PhysicalPlanNode}
 
-abstract class NativeCollectLimitBase(limit: Int, offset: Int, override val child: SparkPlan)
+abstract class NativeCollectLimitBase(rawLimit: Int, offset: Int, override val child: SparkPlan)
     extends UnaryExecNode
     with NativeSupports {
+  private val limit = if (rawLimit == -1) Int.MaxValue else rawLimit
+
   override def output: Seq[Attribute] = child.output
+
+  override def runtimeSize: Option[BigInt] =
+    NativeSupports.limitRuntimeSize(rawLimit, offset, output, child)
 
   override lazy val metrics: Map[String, SQLMetric] =
     (mutable.LinkedHashMap[String, SQLMetric]() ++

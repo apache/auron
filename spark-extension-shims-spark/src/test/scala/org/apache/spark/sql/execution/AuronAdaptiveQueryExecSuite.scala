@@ -79,6 +79,52 @@ class AuronAdaptiveQueryExecSuite
     }
   }
 
+  test("runtime filter estimates keep unknown predicates under negation") {
+    import org.apache.spark.sql.auron.NativeSupports.filterSelectivity
+    import org.apache.spark.sql.catalyst.expressions.{And, AttributeReference, EqualTo, Literal, Not, Or, StartsWith}
+    import org.apache.spark.sql.types.StringType
+
+    val name = AttributeReference("name", StringType)()
+    val unknown = StartsWith(name, Literal("rare"))
+    val known = EqualTo(name, Literal("common"))
+    assert(filterSelectivity(Not(unknown)) == 1.0)
+    assert(filterSelectivity(Not(And(known, unknown))) == 1.0)
+    assert(filterSelectivity(Not(Or(known, unknown))) == filterSelectivity(Not(known)))
+    assert(filterSelectivity(Not(known)) == 1 - filterSelectivity(known))
+  }
+
+  test("runtime limit estimates use output rows after the offset") {
+    import org.apache.spark.sql.auron.{NativeRDD, NativeSupports}
+    import org.apache.spark.sql.catalyst.expressions.{Ascending, Attribute, AttributeReference, SortOrder}
+    import org.apache.spark.sql.catalyst.plans.logical.statsEstimation.EstimationUtils
+    import org.apache.spark.sql.execution.auron.plan.{NativeCollectLimitExec, NativeGlobalLimitExec, NativeTakeOrderedExec}
+    import org.apache.spark.sql.types.LongType
+
+    val output = Seq(AttributeReference("id", LongType)())
+    val childSize = EstimationUtils.getOutputSize(output, BigInt(Int.MaxValue) + 1)
+    case class SizedInput(override val output: Seq[Attribute])
+        extends LeafExecNode
+        with NativeSupports {
+      override def runtimeSize: Option[BigInt] = Some(childSize)
+      override protected def doExecuteNative(): NativeRDD =
+        throw new UnsupportedOperationException
+    }
+    val child = SizedInput(output)
+    val ordering = Seq(SortOrder(output.head, Ascending))
+    val offset = 100000
+    val expectedSize = EstimationUtils.getOutputSize(output, 10)
+    val plans = Seq(
+      GlobalLimitExec(offset + 10, child, offset),
+      CollectLimitExec(offset + 10, child, offset),
+      TakeOrderedAndProjectExec(offset + 10, ordering, output, child, offset),
+      NativeGlobalLimitExec(offset + 10, offset, child),
+      NativeCollectLimitExec(offset + 10, offset, child),
+      NativeTakeOrderedExec(offset + 10, offset, ordering, child))
+    plans.foreach(plan => assert(NativeSupports.runtimeSizeOf(plan).contains(expectedSize)))
+    assert(NativeSupports.runtimeSizeOf(GlobalLimitExec(-1, child, offset)).contains(childSize))
+    assert(NativeGlobalLimitExec(-1, offset, child).runtimeSize.contains(childSize))
+  }
+
   test("forced shuffled hash join reads runtime sizes through native shuffle wrappers") {
     import org.apache.spark.sql.Row
     import org.apache.spark.sql.auron.AuronConverters.ForceNativeExecutionWrapperBase
