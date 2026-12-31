@@ -17,6 +17,7 @@
 package org.apache.auron.exec
 
 import org.apache.spark.sql.AuronQueryTest
+import org.apache.spark.sql.catalyst.expressions.{Ascending, AttributeReference}
 import org.apache.spark.sql.catalyst.expressions.Alias
 import org.apache.spark.sql.catalyst.expressions.PercentRank
 import org.apache.spark.sql.catalyst.expressions.SortOrder
@@ -25,11 +26,35 @@ import org.apache.spark.sql.catalyst.expressions.WindowSpecDefinition
 import org.apache.spark.sql.execution.auron.plan.{NativeCollectLimitExec, NativeGlobalLimitExec, NativeLocalLimitExec, NativeTakeOrderedExec}
 import org.apache.spark.sql.execution.auron.plan.NativeWindowExec
 import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.types.{ArrayType, DoubleType, FloatType, IntegerType, MapType, StringType, StructField, StructType}
 
 import org.apache.auron.BaseAuronSQLSuite
 import org.apache.auron.util.AuronTestUtils
 
 class AuronExecSuite extends AuronQueryTest with BaseAuronSQLSuite {
+
+  test("native windows reject floating-point partition and ordering keys") {
+    val child = spark.range(1).queryExecution.executedPlan
+    val types = Seq(
+      FloatType,
+      DoubleType,
+      ArrayType(DoubleType),
+      StructType(Seq(StructField("nested", FloatType))),
+      MapType(StringType, DoubleType))
+    types.foreach { dataType =>
+      val key = AttributeReference("key", dataType)()
+      val partitionError = intercept[IllegalArgumentException] {
+        NativeWindowExec(Seq.empty, Seq(key), Seq.empty, None, child)
+      }
+      assert(partitionError.getMessage.contains("floating-point partition or ordering keys"))
+      val orderError = intercept[IllegalArgumentException] {
+        NativeWindowExec(Seq.empty, Seq.empty, Seq(SortOrder(key, Ascending)), Some(2), child)
+      }
+      assert(orderError.getMessage.contains("floating-point partition or ordering keys"))
+    }
+    val intKey = AttributeReference("key", IntegerType)()
+    NativeWindowExec(Seq.empty, Seq(intKey), Seq.empty, None, child)
+  }
 
   test("CollectLimit") {
     withTable("t1") {

@@ -82,9 +82,7 @@ class AuronSparkTestSettings extends SparkTestSettings {
     // These tests fail due to Auron native execution differences
     .exclude("SPARK-28067: Aggregate sum should not return wrong results for decimal overflow")
     .exclude("SPARK-35955: Aggregate avg should not return wrong results for decimal overflow")
-    .exclude("NaN is greater than all other non-NaN numeric values")
     .exclude("SPARK-20897: cached self-join should not fail")
-    .exclude("SPARK-32764: -0.0 and 0.0 should be equal")
 
   enableSuite[AuronParquetAvroCompatibilitySuite]
   enableSuite[AuronParquetCompatibilityTest]
@@ -113,7 +111,8 @@ class AuronSparkTestSettings extends SparkTestSettings {
   enableSuite[AuronParquetQuerySuite]
     .exclude("SPARK-10634 timestamp written and read as INT64 - truncation")
     .exclude("Enabling/disabling ignoreCorruptFiles")
-    .exclude("SPARK-26677: negated null-safe equality comparison should not filter matched row groups")
+    .exclude(
+      "SPARK-26677: negated null-safe equality comparison should not filter matched row groups")
     .exclude("Migration from INT96 to TIMESTAMP_MICROS timestamp type")
     .exclude("SPARK-34212 Parquet should read decimals correctly")
   enableSuite[AuronParquetSchemaInferenceSuite]
@@ -134,13 +133,17 @@ class AuronSparkTestSettings extends SparkTestSettings {
     .exclude("SPARK-25207: exception when duplicate fields in case-insensitive mode")
   enableSuite[AuronParquetV1PartitionDiscoverySuite]
     .exclude("read partitioned table - partition key included in Parquet file")
-    .exclude("read partitioned table - with nulls and partition keys are included in Parquet file")
-    .exclude("SPARK-18108 Parquet reader fails when data column types conflict with partition ones")
-    .exclude("SPARK-21463: MetadataLogFileIndex should respect userSpecifiedSchema for partition cols")
+    .exclude(
+      "read partitioned table - with nulls and partition keys are included in Parquet file")
+    .exclude(
+      "SPARK-18108 Parquet reader fails when data column types conflict with partition ones")
+    .exclude(
+      "SPARK-21463: MetadataLogFileIndex should respect userSpecifiedSchema for partition cols")
   enableSuite[AuronParquetV1QuerySuite]
     .exclude("SPARK-10634 timestamp written and read as INT64 - truncation")
     .exclude("Enabling/disabling ignoreCorruptFiles")
-    .exclude("SPARK-26677: negated null-safe equality comparison should not filter matched row groups")
+    .exclude(
+      "SPARK-26677: negated null-safe equality comparison should not filter matched row groups")
     .exclude("Migration from INT96 to TIMESTAMP_MICROS timestamp type")
     .exclude("SPARK-34212 Parquet should read decimals correctly")
     .exclude("returning batch for wide table")
@@ -154,7 +157,8 @@ class AuronSparkTestSettings extends SparkTestSettings {
   enableSuite[AuronParquetV2PartitionDiscoverySuite]
   enableSuite[AuronParquetV2QuerySuite]
     .exclude("SPARK-10634 timestamp written and read as INT64 - truncation")
-    .exclude("SPARK-26677: negated null-safe equality comparison should not filter matched row groups")
+    .exclude(
+      "SPARK-26677: negated null-safe equality comparison should not filter matched row groups")
     .exclude("Migration from INT96 to TIMESTAMP_MICROS timestamp type")
     .exclude("returning batch for wide table")
   enableSuite[AuronParquetV2SchemaPruningSuite]

@@ -23,7 +23,6 @@ use arrow::{
     array::ArrayRef,
     compute::SortOptions,
     datatypes::{DataType, Field, FieldRef, SchemaRef},
-    row::{RowConverter, SortField},
 };
 use base64::{Engine, prelude::BASE64_URL_SAFE_NO_PAD};
 use datafusion::{
@@ -95,7 +94,6 @@ use datafusion_ext_plans::{
     window_exec::WindowExec,
 };
 use object_store::{ObjectMeta, ObjectStore, path::Path};
-use parking_lot::Mutex as SyncMutex;
 
 use crate::{
     Schema, convert_box_required, convert_required,
@@ -1274,18 +1272,6 @@ impl PhysicalPlanner {
                             .map(|v| v.try_into())
                             .collect::<Result<Vec<_>, _>>()?;
 
-                        let sort_row_converter = Arc::new(SyncMutex::new(RowConverter::new(
-                            exprs
-                                .iter()
-                                .map(|expr: &PhysicalSortExpr| {
-                                    Ok(SortField::new_with_options(
-                                        expr.expr.data_type(&input.schema())?,
-                                        expr.options,
-                                    ))
-                                })
-                                .collect::<Result<Vec<SortField>>>()?,
-                        )?));
-
                         let bound_cols: Vec<ArrayRef> = value_list
                             .iter()
                             .map(|x| {
@@ -1297,15 +1283,15 @@ impl PhysicalPlanner {
                             })
                             .collect::<Vec<ArrayRef>>();
 
-                        let bound_rows = sort_row_converter.lock().convert_columns(&bound_cols)?;
-                        Ok(Some(Partitioning::RangePartitioning(
+                        Ok(Some(Partitioning::try_new_range_partitioning(
                             exprs,
                             range_part
                                 .partition_count
                                 .try_into()
                                 .expect("Invalid partition_count type"),
-                            Arc::new(bound_rows),
-                        )))
+                            &input.schema(),
+                            &bound_cols,
+                        )?))
                     }
                 }
             }

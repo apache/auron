@@ -57,6 +57,7 @@ use datafusion_ext_commons::{
     arrow::{
         array_size::BatchSize,
         selection::{BatchInterleaver, create_batch_interleaver, take_batch},
+        sort_key_normalizer::{contains_floating_point, normalize_sort_columns},
     },
     compute_suggested_batch_size_for_kway_merge, compute_suggested_batch_size_for_output,
     downcast_any,
@@ -1218,8 +1219,13 @@ impl PruneSortKeysFromBatch {
 
         let mut relation = vec![];
         for (expr_idx, expr) in exprs.iter().enumerate() {
-            if let Some(col) = expr.expr.downcast_ref::<Column>() {
+            if let Some(col) = expr.expr.downcast_ref::<Column>()
+                && !contains_floating_point(&expr.expr.data_type(&input_schema)?)
+            {
                 // Relation indices are consumed against the projected schema below.
+                // Floating-point keys are normalized in `prune` so `-0.0` and `NaN`
+                // order like Spark; keep their original columns in the pruned batch
+                // so output rows preserve raw `-0.0` and `NaN` bit patterns.
                 relation.extend(input_projection.iter().enumerate().filter_map(
                     |(projected_idx, &input_idx)| {
                         (input_idx == col.index()).then_some((expr_idx, projected_idx))
@@ -1324,6 +1330,7 @@ impl PruneSortKeysFromBatch {
                     .and_then(|cv| cv.into_array(batch.num_rows()))
             })
             .collect::<Result<_>>()?;
+        let key_cols = normalize_sort_columns(&key_cols)?;
         let key_rows = self.sort_row_converter.convert_columns(&key_cols)?;
 
         let retained_cols = batch
@@ -1778,6 +1785,184 @@ mod test {
             "+---+---+---+",
         ];
         assert_batches_eq!(expected, &batches);
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_sort_float_signed_zero_and_nan_preserves_bits() -> Result<()> {
+        use arrow::{
+            array::{Float64Array, Int64Array, ListArray, StructArray},
+            compute::concat_batches,
+            datatypes::{Field, Fields, Float64Type},
+        };
+        use datafusion_ext_commons::downcast_any;
+
+        MemManager::init(100);
+        let session_ctx = SessionContext::new();
+        let task_ctx = session_ctx.task_ctx();
+
+        let neg_nan = f64::from_bits(0xfff8_0000_0000_0000);
+        let pos_nan = f64::from_bits(0x7ff8_0000_0000_0001);
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("d", DataType::Float64, true),
+        ]));
+        // Split across two batches to exercise k-way merge as well as in-batch sort.
+        let batch1 = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int64Array::from(vec![0, 1, 2, 3])),
+                Arc::new(Float64Array::from(vec![
+                    Some(0.0),
+                    Some(-0.0),
+                    Some(neg_nan),
+                    Some(f64::NEG_INFINITY),
+                ])),
+            ],
+        )?;
+        let batch2 = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int64Array::from(vec![4, 5, 6, 7])),
+                Arc::new(Float64Array::from(vec![
+                    None,
+                    Some(-0.0),
+                    Some(pos_nan),
+                    Some(f64::INFINITY),
+                ])),
+            ],
+        )?;
+        let input = Arc::new(TestMemoryExec::try_new(
+            &[vec![batch1.clone(), batch2.clone()]],
+            schema.clone(),
+            None,
+        )?);
+        let sort_exprs = vec![
+            PhysicalSortExpr {
+                expr: Arc::new(Column::new("d", 1)),
+                options: SortOptions {
+                    descending: false,
+                    nulls_first: true,
+                },
+            },
+            PhysicalSortExpr {
+                expr: Arc::new(Column::new("id", 0)),
+                options: SortOptions {
+                    descending: false,
+                    nulls_first: true,
+                },
+            },
+        ];
+        let sort = SortExec::new(input, sort_exprs, None, 0);
+        let batches = common::collect(sort.execute(0, task_ctx.clone())?).await?;
+        let out = concat_batches(&schema, &batches)?;
+        let ids = downcast_any!(out.column(0), Int64Array)?;
+        let ds = downcast_any!(out.column(1), Float64Array)?;
+        // Expected order: null(4), -Inf(3), 0.0(0), -0.0(1), -0.0(5), +Inf(7), -NaN(2), +NaN(6)
+        assert_eq!(ids.values().as_ref(), &[4, 3, 0, 1, 5, 7, 2, 6]);
+        // Raw -0.0 and NaN bits must be preserved in output rows.
+        assert_eq!(ds.value(2).to_bits(), 0.0f64.to_bits());
+        assert_eq!(ds.value(3).to_bits(), (-0.0f64).to_bits());
+        assert_eq!(ds.value(4).to_bits(), (-0.0f64).to_bits());
+        assert_eq!(ds.value(6).to_bits(), neg_nan.to_bits());
+        assert_eq!(ds.value(7).to_bits(), pos_nan.to_bits());
+
+        // Single-column float sort must also preserve raw -0.0 bits (not pruned into RowConverter).
+        let single_schema = Arc::new(Schema::new(vec![Field::new("d", DataType::Float64, true)]));
+        let single_batch = RecordBatch::try_new(
+            single_schema.clone(),
+            vec![Arc::new(Float64Array::from(vec![
+                Some(neg_nan),
+                Some(-0.0),
+                Some(f64::NEG_INFINITY),
+            ]))],
+        )?;
+        let single_input = Arc::new(TestMemoryExec::try_new(
+            &[vec![single_batch]],
+            single_schema.clone(),
+            None,
+        )?);
+        let single_sort = SortExec::new(
+            single_input,
+            vec![PhysicalSortExpr {
+                expr: Arc::new(Column::new("d", 0)),
+                options: SortOptions::default(),
+            }],
+            None,
+            0,
+        );
+        let single_out = concat_batches(
+            &single_schema,
+            &common::collect(single_sort.execute(0, task_ctx.clone())?).await?,
+        )?;
+        let single_ds = downcast_any!(single_out.column(0), Float64Array)?;
+        assert_eq!(single_ds.value(0), f64::NEG_INFINITY);
+        assert_eq!(single_ds.value(1).to_bits(), (-0.0f64).to_bits());
+        assert_eq!(single_ds.value(2).to_bits(), neg_nan.to_bits());
+
+        // Nested struct<d: f64> and list<f64> sort keys order like Spark and preserve raw bits.
+        let struct_fields = Fields::from(vec![Field::new("d", DataType::Float64, true)]);
+        let nested_schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("s", DataType::Struct(struct_fields.clone()), false),
+            Field::new(
+                "l",
+                DataType::List(Arc::new(Field::new_list_field(DataType::Float64, true))),
+                false,
+            ),
+        ]));
+        let nested_batch = RecordBatch::try_new(
+            nested_schema.clone(),
+            vec![
+                Arc::new(Int64Array::from(vec![0, 1, 2])),
+                Arc::new(StructArray::try_new(
+                    struct_fields,
+                    vec![Arc::new(Float64Array::from(vec![
+                        Some(0.0),
+                        Some(-0.0),
+                        Some(neg_nan),
+                    ]))],
+                    None,
+                )?),
+                Arc::new(ListArray::from_iter_primitive::<Float64Type, _, _>(vec![
+                    Some(vec![Some(0.0)]),
+                    Some(vec![Some(-0.0)]),
+                    Some(vec![Some(neg_nan)]),
+                ])),
+            ],
+        )?;
+        let nested_input = Arc::new(TestMemoryExec::try_new(
+            &[vec![nested_batch]],
+            nested_schema.clone(),
+            None,
+        )?);
+        let nested_sort = SortExec::new(
+            nested_input,
+            vec![
+                PhysicalSortExpr {
+                    expr: Arc::new(Column::new("s", 1)),
+                    options: SortOptions::default(),
+                },
+                PhysicalSortExpr {
+                    expr: Arc::new(Column::new("id", 0)),
+                    options: SortOptions::default(),
+                },
+            ],
+            None,
+            0,
+        );
+        let nested_out = concat_batches(
+            &nested_schema,
+            &common::collect(nested_sort.execute(0, task_ctx)?).await?,
+        )?;
+        let nested_ids = downcast_any!(nested_out.column(0), Int64Array)?;
+        // id=0 (0.0) ties with id=1 (-0.0) so id=0 stays before id=1; -NaN (id=2) sorts last.
+        assert_eq!(nested_ids.values().as_ref(), &[0, 1, 2]);
+        let nested_s = downcast_any!(nested_out.column(1), StructArray)?;
+        let nested_d = downcast_any!(nested_s.column(0), Float64Array)?;
+        assert_eq!(nested_d.value(1).to_bits(), (-0.0f64).to_bits());
+        assert_eq!(nested_d.value(2).to_bits(), neg_nan.to_bits());
 
         Ok(())
     }

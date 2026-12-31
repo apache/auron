@@ -27,6 +27,7 @@ use std::{
 
 use arrow::{
     array::{Array, ArrayRef, Int32Array},
+    datatypes::SchemaRef,
     row::{Row, RowConverter, Rows, SortField},
 };
 use async_trait::async_trait;
@@ -37,7 +38,10 @@ use datafusion::{
     physical_expr::{PhysicalExprRef, PhysicalSortExpr, ScalarFunctionExpr, expressions::Literal},
     physical_plan::SendableRecordBatchStream,
 };
-use datafusion_ext_commons::{df_execution_err, spark_hash::create_murmur3_hashes};
+use datafusion_ext_commons::{
+    arrow::sort_key_normalizer::normalize_sort_columns, df_execution_err,
+    spark_hash::create_murmur3_hashes,
+};
 use futures::StreamExt;
 use parking_lot::Mutex as SyncMutex;
 
@@ -137,6 +141,35 @@ pub enum Partitioning {
 }
 
 impl Partitioning {
+    /// Constructs a [`Partitioning::RangePartitioning`] by encoding `bound_cols`
+    /// with Spark-normalized floating-point sort keys so bounds match the keys
+    /// produced by [`evaluate_range_partition_ids`].
+    pub fn try_new_range_partitioning(
+        sort_exprs: Vec<PhysicalSortExpr>,
+        partition_count: usize,
+        input_schema: &SchemaRef,
+        bound_cols: &[ArrayRef],
+    ) -> Result<Self> {
+        let sort_row_converter = RowConverter::new(
+            sort_exprs
+                .iter()
+                .map(|expr: &PhysicalSortExpr| {
+                    Ok(SortField::new_with_options(
+                        expr.expr.data_type(input_schema)?,
+                        expr.options,
+                    ))
+                })
+                .collect::<Result<Vec<SortField>>>()?,
+        )?;
+        let bound_cols = normalize_sort_columns(bound_cols)?;
+        let bound_rows = sort_row_converter.convert_columns(&bound_cols)?;
+        Ok(Partitioning::RangePartitioning(
+            sort_exprs,
+            partition_count,
+            Arc::new(bound_rows),
+        ))
+    }
+
     /// Returns the number of partitions in this partitioning scheme
     pub fn partition_count(&self) -> usize {
         use Partitioning::*;
@@ -268,6 +301,7 @@ fn evaluate_range_partition_ids(
             .map(|expr| expr.expr.clone())
             .collect::<Vec<_>>(),
     )?;
+    let key_cols = normalize_sort_columns(&key_cols)?;
     let key_rows = sort_row_converter.lock().convert_columns(&key_cols)?;
     let mut vec_u32 = Vec::with_capacity(num_rows);
     for key_row in key_rows.iter() {
@@ -372,6 +406,46 @@ mod tests {
             evaluate_partition_ids(&expr, &batch, 3)?,
             evaluate_partition_ids(&expr, &batch, 4)?,
         );
+        Ok(())
+    }
+
+    #[test]
+    fn range_partition_ids_normalize_signed_zero_and_nan() -> Result<()> {
+        use arrow::{array::Float64Array, compute::SortOptions};
+
+        let neg_nan = f64::from_bits(0xfff8_0000_0000_0000);
+        let pos_nan = f64::from_bits(0x7ff8_0000_0000_0001);
+        let schema = Arc::new(Schema::new(vec![Field::new("d", DataType::Float64, true)]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(Float64Array::from(vec![
+                None,
+                Some(f64::NEG_INFINITY),
+                Some(-0.0),
+                Some(0.0),
+                Some(f64::INFINITY),
+                Some(neg_nan),
+                Some(pos_nan),
+            ]))],
+        )?;
+        let sort_exprs = vec![PhysicalSortExpr {
+            expr: Arc::new(Column::new("d", 0)),
+            options: SortOptions {
+                descending: false,
+                nulls_first: true,
+            },
+        }];
+        // Bounds use -0.0 and +Inf; -0.0 and +0.0 must both fall in partition 0,
+        // and both -NaN and +NaN must fall in partition 2 (after +Inf).
+        let bound_cols: Vec<ArrayRef> =
+            vec![Arc::new(Float64Array::from(vec![-0.0, f64::INFINITY]))];
+        let Partitioning::RangePartitioning(_, _, bound_rows) =
+            Partitioning::try_new_range_partitioning(sort_exprs.clone(), 3, &schema, &bound_cols)?
+        else {
+            unreachable!()
+        };
+        let ids = evaluate_range_partition_ids(&batch, &sort_exprs, &bound_rows)?;
+        assert_eq!(ids, vec![0, 0, 0, 0, 1, 2, 2]);
         Ok(())
     }
 }

@@ -42,7 +42,10 @@ use datafusion::{
     },
 };
 use datafusion_ext_commons::{
-    arrow::{array_size::BatchSize, coalesce::BatchCoalescer},
+    arrow::{
+        array_size::BatchSize, coalesce::BatchCoalescer,
+        sort_key_normalizer::normalize_sort_columns,
+    },
     batch_size, df_execution_err, downcast_any, downcast_any_dyn, suggested_batch_mem_size,
 };
 use futures::{Stream, StreamExt};
@@ -291,6 +294,7 @@ impl ExecutionContext {
                                     }
                                     rows
                                 } else {
+                                    let columns = normalize_sort_columns(&columns)?;
                                     converter.convert_columns(&columns)?
                                 };
                                 Ok::<_, DataFusionError>(KeyRows {
@@ -1152,6 +1156,53 @@ mod tests {
         .try_collect()
         .await?;
         assert_eq!(output, vec![batch.project(&[])?]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn execute_optimized_normalizes_floating_key_rows_without_changing_output_bits()
+    -> Result<()> {
+        use arrow::{array::Float64Array, compute::SortOptions};
+        use datafusion::physical_expr::expressions::Column;
+
+        let negative_nan = f64::from_bits(0xfff8_0000_0000_0000);
+        let batch = RecordBatch::try_from_iter([(
+            "d",
+            Arc::new(Float64Array::from(vec![
+                Some(-0.0),
+                Some(0.0),
+                Some(f64::INFINITY),
+                Some(negative_nan),
+                Some(f64::NAN),
+            ])) as ArrayRef,
+        )])?;
+        let plan = optimized_test_plan(batch.clone())?;
+        let ctx = ExecutionContext::new(
+            SessionContext::new().task_ctx(),
+            0,
+            batch.schema(),
+            &ExecutionPlanMetricsSet::new(),
+        );
+        let keys = vec![PhysicalSortExpr::new(
+            Arc::new(Column::new("d", 0)),
+            SortOptions::default(),
+        )];
+        let output: Vec<_> = ctx
+            .execute_optimized(&plan, &ExecuteOptimizedProps::default().with_key_rows(keys))?
+            .try_collect()
+            .await?;
+
+        let key_rows = output[0]
+            .key_rows()
+            .expect("optimized fallback should produce key rows");
+        assert_eq!(key_rows.rows.row(0), key_rows.rows.row(1));
+        assert!(key_rows.rows.row(2) < key_rows.rows.row(3));
+        assert_eq!(key_rows.rows.row(3), key_rows.rows.row(4));
+
+        let materialized = output[0].as_lazy_batch().materialize()?;
+        let values = downcast_any!(materialized.column(0), Float64Array)?;
+        assert_eq!(values.value(0).to_bits(), (-0.0f64).to_bits());
+        assert_eq!(values.value(3).to_bits(), negative_nan.to_bits());
         Ok(())
     }
 
