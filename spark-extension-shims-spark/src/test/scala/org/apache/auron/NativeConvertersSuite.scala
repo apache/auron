@@ -18,7 +18,7 @@ package org.apache.auron
 
 import org.apache.spark.sql.AuronQueryTest
 import org.apache.spark.sql.auron.NativeConverters
-import org.apache.spark.sql.catalyst.expressions.{Add, AttributeReference, Cast, Expression, FromUnixTime, GreaterThan, Literal, Upper}
+import org.apache.spark.sql.catalyst.expressions.{Add, And, AttributeReference, Cast, Expression, FromUnixTime, GreaterThan, Literal, Or, Rand, Randn, Upper}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.{BooleanType, DataType, DoubleType, FloatType, IntegerType, StringType, StructType}
 
@@ -30,6 +30,22 @@ class NativeConvertersSuite
     extends AuronQueryTest
     with BaseAuronSQLSuite
     with AuronSQLTestHelper {
+
+  test("boolean conversion short-circuits nondeterministic right operands") {
+    val lhs = AttributeReference("lhs", BooleanType)()
+    val predicates = Seq(Rand(Literal(42L)), Randn(Literal(42L))).map { random =>
+      GreaterThan(Add(random, Literal(1.0)), Literal(0.0))
+    }
+    withSQLConf("spark.auron.forceShortCircuitAndOr" -> "false") {
+      predicates.foreach { rhs =>
+        assert(NativeConverters.convertExpr(And(lhs, rhs)).hasScAndExpr)
+        assert(NativeConverters.convertExpr(Or(lhs, rhs)).hasScOrExpr)
+      }
+      val rhs = AttributeReference("rhs", BooleanType)()
+      assert(NativeConverters.convertExpr(And(lhs, rhs)).hasBinaryExpr)
+      assert(NativeConverters.convertExpr(Or(lhs, rhs)).hasBinaryExpr)
+    }
+  }
 
   @sparkver("3.0 / 3.1 / 3.2 / 3.3 / 3.4 / 3.5")
   private def checkCollationAwareHashConversion(): Unit = {}
