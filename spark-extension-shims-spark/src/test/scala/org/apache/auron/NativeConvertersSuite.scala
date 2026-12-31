@@ -147,7 +147,7 @@ class NativeConvertersSuite
       "spark.auron.udf.singleChildFallback.enabled" -> "true",
       "spark.auron.datetime.extract.enabled" -> "true") {
       dateTimeExpressions.foreach { expr =>
-        assert(NativeConverters.convertExpr(expr).hasSparkUdfWrapperExpr)
+        assert(NativeConverters.convertExpr(expr).hasUdfWrapperExpr)
       }
     }
   }
@@ -192,7 +192,7 @@ class NativeConvertersSuite
       dateTimeExpressions
         .filter(e => Seq("Hour", "Minute", "Second").contains(e.getClass.getSimpleName))
         .foreach { expr =>
-          assert(NativeConverters.convertExpr(expr).hasSparkUdfWrapperExpr)
+          assert(NativeConverters.convertExpr(expr).hasUdfWrapperExpr)
         }
     }
   }
@@ -225,7 +225,7 @@ class NativeConvertersSuite
           assert(guarded.hasCase)
           val native = guarded.getCase.getWhenThenExpr(1).getThenExpr
           assert(native.getScalarFunction.getName == "Spark_FromUnixTime")
-          assert(guarded.getCase.getElseExpr.hasSparkUdfWrapperExpr)
+          assert(guarded.getCase.getElseExpr.hasUdfWrapperExpr)
           val constant =
             NativeConverters.convertExpr(fromUnixTimeExpression(s"from_unixtime(-1L, '$format')"))
           assert(constant.getScalarFunction.getName == "Spark_FromUnixTime")
@@ -250,14 +250,14 @@ class NativeConvertersSuite
         "from_unixtime(9223372036854775807L)",
         "from_unixtime(-9223372036854775808L)")
       calls.foreach { call =>
-        assert(NativeConverters.convertExpr(fromUnixTimeExpression(call)).hasSparkUdfWrapperExpr)
+        assert(NativeConverters.convertExpr(fromUnixTimeExpression(call)).hasUdfWrapperExpr)
       }
       for (zone <- Seq("Asia/Shanghai", "America/Los_Angeles", "PST")) {
         withSQLConf(SQLConf.SESSION_LOCAL_TIMEZONE.key -> zone) {
           assert(
             NativeConverters
               .convertExpr(fromUnixTimeExpression("from_unixtime(id)"))
-              .hasSparkUdfWrapperExpr)
+              .hasUdfWrapperExpr)
         }
       }
       for (policy <- Seq("LEGACY", "legacy")) {
@@ -265,7 +265,7 @@ class NativeConvertersSuite
           assert(
             NativeConverters
               .convertExpr(fromUnixTimeExpression("from_unixtime(id)"))
-              .hasSparkUdfWrapperExpr)
+              .hasUdfWrapperExpr)
         }
       }
     }
@@ -280,13 +280,13 @@ class NativeConvertersSuite
           "from_unixtime(cast(cast(id as string) as bigint))",
           "concat(from_unixtime(cast(cast(id as string) as bigint)), 'suffix')")) {
         val converted = NativeConverters.convertExpr(fromUnixTimeExpression(call))
-        val fallback = if (converted.hasSparkUdfWrapperExpr) {
+        val fallback = if (converted.hasUdfWrapperExpr) {
           converted
         } else {
           converted.getScalarFunction.getArgs(0)
         }
-        assert(fallback.hasSparkUdfWrapperExpr)
-        val wrapper = fallback.getSparkUdfWrapperExpr
+        assert(fallback.hasUdfWrapperExpr)
+        val wrapper = fallback.getUdfWrapperExpr
         val (bound, _) = NativeConverters.deserializeExpression[Expression, StructType](
           wrapper.getSerialized.toByteArray)
         assert(bound.find(_.isInstanceOf[Cast]).isDefined)
@@ -306,8 +306,8 @@ class NativeConvertersSuite
           |  format_string('%s %s', from_unixtime(id + 1L, upper(payload)), sha2(payload, 256))
           |from (select id, cast(id as string) as payload from range(1)) t""".stripMargin).queryExecution.analyzed.expressions.head.children.head
       val converted = NativeConverters.convertExpr(expr)
-      assert(converted.hasSparkUdfWrapperExpr)
-      val wrapper = converted.getSparkUdfWrapperExpr
+      assert(converted.hasUdfWrapperExpr)
+      val wrapper = converted.getUdfWrapperExpr
       val (bound, _) = NativeConverters.deserializeExpression[Expression, StructType](
         wrapper.getSerialized.toByteArray)
       assert(bound.collect { case e: FromUnixTime => e }.exists { e =>

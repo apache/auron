@@ -325,7 +325,7 @@ class FallbackEvaluatorSuite extends SparkFunSuite with SharedSparkSession {
     SQLConf.withExistingConf(conf) {
       val x = AttributeReference("x", LongType, nullable = true)()
       def wrapper(child: Expression) =
-        NativeConverters.convertExpr(InterpretedAddOne(child)).getSparkUdfWrapperExpr
+        NativeConverters.convertExpr(InterpretedAddOne(child)).getUdfWrapperExpr
 
       assert(wrapper(x).getFusionMaxFields == 0)
       conf.setConfString("spark.auron.udf.fallback.evalMode", "grouped_fused")
@@ -343,8 +343,8 @@ class FallbackEvaluatorSuite extends SparkFunSuite with SharedSparkSession {
       assert(bound.deterministic && randomInput.getParamsCount == 1)
       assert(randomInput.getFusionMaxFields == 0)
       val dateCast = Cast(InterpretedAddOne(random), TimestampType, Some("UTC"))
-      val nested = NativeConverters.convertExpr(dateCast).getSparkUdfWrapperExpr
-      assert(nested.getParams(0).hasSparkUdfWrapperExpr && nested.getFusionMaxFields == 0)
+      val nested = NativeConverters.convertExpr(dateCast).getUdfWrapperExpr
+      assert(nested.getParams(0).hasUdfWrapperExpr && nested.getFusionMaxFields == 0)
 
       conf.setConfString("spark.sql.codegen.maxFields", "1")
       assert(wrapper(x).getFusionMaxFields == 0)

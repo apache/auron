@@ -62,7 +62,7 @@ struct FusedMember {
     input_ordinals: Vec<i32>,
 }
 
-pub struct SparkUDFWrapperExpr {
+pub struct UDFWrapperExpr {
     callback: Callback,
     fusion_options: Option<(u32, bool)>,
     pub return_type: DataType,
@@ -74,7 +74,7 @@ pub struct SparkUDFWrapperExpr {
     expr_string: String,
 }
 
-impl PartialEq for SparkUDFWrapperExpr {
+impl PartialEq for UDFWrapperExpr {
     fn eq(&self, other: &Self) -> bool {
         physical_exprs_equal(&self.params, &other.params)
             && self.callback == other.callback
@@ -84,9 +84,9 @@ impl PartialEq for SparkUDFWrapperExpr {
     }
 }
 
-impl Eq for SparkUDFWrapperExpr {}
+impl Eq for UDFWrapperExpr {}
 
-impl SparkUDFWrapperExpr {
+impl UDFWrapperExpr {
     pub fn try_new(
         serialized: Vec<u8>,
         return_type: DataType,
@@ -245,19 +245,19 @@ fn grouped_context(
     })
 }
 
-impl Display for SparkUDFWrapperExpr {
+impl Display for UDFWrapperExpr {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         Debug::fmt(self, f)
     }
 }
 
-impl Debug for SparkUDFWrapperExpr {
+impl Debug for UDFWrapperExpr {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         write!(f, "UDFWrapper({})", self.expr_string)
     }
 }
 
-impl Hash for SparkUDFWrapperExpr {
+impl Hash for UDFWrapperExpr {
     fn hash<H: Hasher>(&self, state: &mut H) {
         self.params.hash(state);
         self.callback.hash(state);
@@ -265,7 +265,7 @@ impl Hash for SparkUDFWrapperExpr {
     }
 }
 
-impl PhysicalExpr for SparkUDFWrapperExpr {
+impl PhysicalExpr for UDFWrapperExpr {
     fn data_type(&self, _input_schema: &Schema) -> Result<DataType> {
         Ok(self.return_type.clone())
     }
@@ -276,7 +276,7 @@ impl PhysicalExpr for SparkUDFWrapperExpr {
 
     fn evaluate(&self, batch: &RecordBatch) -> Result<ColumnarValue> {
         if !is_task_running() {
-            df_execution_err!("SparkUDFWrapper: is_task_running=false")?;
+            df_execution_err!("UDFWrapper: is_task_running=false")?;
         }
 
         let batch_schema = batch.schema();
@@ -386,28 +386,24 @@ mod tests {
 
     use super::*;
 
-    fn scalar(id: u8, params: &[usize], max_fields: u32) -> Result<SparkUDFWrapperExpr> {
+    fn scalar(id: u8, params: &[usize], max_fields: u32) -> Result<UDFWrapperExpr> {
         let params = params
             .iter()
             .map(|&index| Arc::new(Column::new(&format!("x{index}"), index)) as PhysicalExprRef)
             .collect();
-        Ok(SparkUDFWrapperExpr::try_new(
-            vec![id],
-            DataType::Int32,
-            id == 1,
-            params,
-            format!("f{id}"),
-        )?
-        .with_fusion_options(max_fields, true))
+        Ok(
+            UDFWrapperExpr::try_new(vec![id], DataType::Int32, id == 1, params, format!("f{id}"))?
+                .with_fusion_options(max_fields, true),
+        )
     }
 
     #[test]
     fn fusion_deduplicates_inputs_and_preserves_member_bindings() -> Result<()> {
         let a = scalar(0, &[1, 0], 4)?;
         let b = scalar(1, &[0, 1], 4)?;
-        let fused = SparkUDFWrapperExpr::fuse(&[&a, &b]).expect("compatible fallbacks should fuse");
+        let fused = UDFWrapperExpr::fuse(&[&a, &b]).expect("compatible fallbacks should fuse");
         let wrapper = fused
-            .downcast_ref::<SparkUDFWrapperExpr>()
+            .downcast_ref::<UDFWrapperExpr>()
             .expect("grouped fallback");
         assert!(wrapper.fusion_options().is_none());
         assert_eq!(wrapper.params, a.params);
@@ -422,7 +418,7 @@ mod tests {
 
         let remapped = fused.clone().with_new_children(b.params.clone())?;
         let rebound = remapped
-            .downcast_ref::<SparkUDFWrapperExpr>()
+            .downcast_ref::<UDFWrapperExpr>()
             .expect("rebound fallback");
         assert_eq!(rebound.params, b.params);
         assert_ne!(wrapper, rebound);
@@ -434,15 +430,15 @@ mod tests {
     fn fusion_requires_compatible_driver_options_and_combined_field_budget() -> Result<()> {
         let a = scalar(0, &[0], 3)?;
         let b = scalar(1, &[1], 3)?;
-        assert!(SparkUDFWrapperExpr::fuse(&[&a, &b]).is_none());
-        assert!(SparkUDFWrapperExpr::fuse(&[&a]).is_none());
+        assert!(UDFWrapperExpr::fuse(&[&a, &b]).is_none());
+        assert!(UDFWrapperExpr::fuse(&[&a]).is_none());
 
         let same_input = scalar(1, &[0], 3)?;
-        assert!(SparkUDFWrapperExpr::fuse(&[&a, &same_input]).is_some());
+        assert!(UDFWrapperExpr::fuse(&[&a, &same_input]).is_some());
         let incompatible = same_input.with_fusion_options(3, false);
-        assert!(SparkUDFWrapperExpr::fuse(&[&a, &incompatible]).is_none());
+        assert!(UDFWrapperExpr::fuse(&[&a, &incompatible]).is_none());
         let disabled = incompatible.with_fusion_options(0, false);
-        assert!(SparkUDFWrapperExpr::fuse(&[&a, &disabled]).is_none());
+        assert!(UDFWrapperExpr::fuse(&[&a, &disabled]).is_none());
         Ok(())
     }
 
@@ -450,9 +446,8 @@ mod tests {
     fn equality_respects_parameter_order() -> Result<()> {
         let a: PhysicalExprRef = Arc::new(Column::new("a", 0));
         let b: PhysicalExprRef = Arc::new(Column::new("b", 1));
-        let wrapper = |params| {
-            SparkUDFWrapperExpr::try_new(vec![0], DataType::Utf8, true, params, String::new())
-        };
+        let wrapper =
+            |params| UDFWrapperExpr::try_new(vec![0], DataType::Utf8, true, params, String::new());
         let ab = wrapper(vec![a.clone(), b.clone()])?;
 
         assert_eq!(ab, wrapper(vec![a.clone(), b.clone()])?);

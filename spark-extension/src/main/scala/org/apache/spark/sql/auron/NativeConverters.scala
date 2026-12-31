@@ -305,7 +305,7 @@ object NativeConverters extends Logging {
     }
   }
 
-  private def buildSparkUdfWrapperExpr(
+  private def buildUdfWrapperExpr(
       sparkExpr: Expression,
       fallback: Expression => pb.PhysicalExprNode): pb.PhysicalExprNode = {
     // update subquery result if needed
@@ -364,7 +364,7 @@ object NativeConverters extends Logging {
       bound.asInstanceOf[Expression with Serializable],
       FallbackExpressionPayload(paramsSchema, scalarMode))
 
-    val wrapper = pb.PhysicalSparkUDFWrapperExprNode
+    val wrapper = pb.PhysicalUDFWrapperExprNode
       .newBuilder()
       .setSerialized(ByteString.copyFrom(serialized))
       .setReturnType(convertDataType(bound.dataType))
@@ -378,7 +378,7 @@ object NativeConverters extends Logging {
       wrapper.setFusionMaxFields(SQLConf.get.wholeStageMaxNumFields)
       wrapper.setFusionSubexpressionElimination(SQLConf.get.subexpressionEliminationEnabled)
     }
-    pb.PhysicalExprNode.newBuilder().setSparkUdfWrapperExpr(wrapper).build()
+    pb.PhysicalExprNode.newBuilder().setUdfWrapperExpr(wrapper).build()
   }
 
   def convertExpr(sparkExpr: Expression): pb.PhysicalExprNode = {
@@ -428,11 +428,11 @@ object NativeConverters extends Logging {
           val converted =
             convertExprWithFallback(childrenConverted, isPruningExpr = false, fallbackToError)
           // The synthetic children above no longer expose the original child's determinism.
-          if (converted.hasSparkUdfWrapperExpr &&
-            converted.getSparkUdfWrapperExpr.getFusionMaxFields > 0 &&
+          if (converted.hasUdfWrapperExpr &&
+            converted.getUdfWrapperExpr.getFusionMaxFields > 0 &&
             !sparkExpr.deterministic) {
             val scalar = converted.toBuilder
-            scalar.getSparkUdfWrapperExprBuilder
+            scalar.getUdfWrapperExprBuilder
               .clearFusionMaxFields()
               .clearFusionSubexpressionElimination()
             scalar.build()
@@ -444,7 +444,7 @@ object NativeConverters extends Logging {
     } catch {
       case e: NotImplementedError =>
         logWarning(s"Falling back expression: $e")
-        buildSparkUdfWrapperExpr(sparkExpr, fallbackToError)
+        buildUdfWrapperExpr(sparkExpr, fallbackToError)
     }
   }
 
@@ -581,7 +581,7 @@ object NativeConverters extends Logging {
         if (involvesDateOrTimestamp) {
           // Keep timestamp/date casts executable in native projects by wrapping
           // the Spark expression, since native cast does not support these types directly.
-          buildSparkUdfWrapperExpr(cast, fallback)
+          buildUdfWrapperExpr(cast, fallback)
         } else {
           val castChild =
             if (cast.child.dataType == StringType &&
@@ -1684,7 +1684,7 @@ object NativeConverters extends Logging {
         inRange -> Shims.get.createNativeExprWrapper(native, expr.dataType, nullable = true)),
       Some(
         Shims.get.createNativeExprWrapper(
-          buildSparkUdfWrapperExpr(expr, fallback),
+          buildUdfWrapperExpr(expr, fallback),
           expr.dataType,
           nullable = true)))
     convertExprWithFallback(guarded, isPruningExpr, fallback)

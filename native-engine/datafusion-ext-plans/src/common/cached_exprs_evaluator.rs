@@ -49,7 +49,7 @@ use datafusion::{
 use datafusion_ext_commons::{
     arrow::cast::cast, downcast_any, downcast_any_dyn, uda::UserDefinedArray,
 };
-use datafusion_ext_exprs::spark_udf_wrapper::SparkUDFWrapperExpr;
+use datafusion_ext_exprs::udf_wrapper::UDFWrapperExpr;
 use datafusion_ext_functions::spark_get_json_object::SparkParseJson;
 use itertools::Itertools;
 use parking_lot::Mutex;
@@ -348,8 +348,8 @@ fn fuse_projection_fallbacks(
     let mut copied_until = 0;
     let mut end = 0;
     let options = |expr: &PhysicalExprRef| {
-        expr.downcast_ref::<SparkUDFWrapperExpr>()
-            .and_then(SparkUDFWrapperExpr::fusion_options)
+        expr.downcast_ref::<UDFWrapperExpr>()
+            .and_then(UDFWrapperExpr::fusion_options)
     };
     for run in exprs.chunk_by(|a, b| options(a) == options(b)) {
         let start = end;
@@ -381,7 +381,7 @@ fn fuse_run(run: &[PhysicalExprRef], max_fields: u32) -> Option<(PhysicalExprRef
     let mut indices = HashMap::new();
     let mut ordinals = Vec::new();
     for expr in run {
-        let wrapper = expr.downcast_ref::<SparkUDFWrapperExpr>()?;
+        let wrapper = expr.downcast_ref::<UDFWrapperExpr>()?;
         let index = indices.entry(expr).or_insert_with(|| {
             wrappers.push(wrapper);
             wrappers.len() - 1
@@ -391,7 +391,7 @@ fn fuse_run(run: &[PhysicalExprRef], max_fields: u32) -> Option<(PhysicalExprRef
         }
         ordinals.push(*index);
     }
-    Some((SparkUDFWrapperExpr::fuse(&wrappers)?, ordinals))
+    Some((UDFWrapperExpr::fuse(&wrappers)?, ordinals))
 }
 
 fn transform_to_cached_exprs(exprs: &[PhysicalExprRef]) -> Result<(Vec<PhysicalExprRef>, Cache)> {
@@ -1376,7 +1376,7 @@ mod tests {
 
     fn fallback(id: u8, field_budget: u32) -> PhysicalExprRef {
         Arc::new(
-            SparkUDFWrapperExpr::try_new(
+            UDFWrapperExpr::try_new(
                 vec![id],
                 DataType::Int64,
                 false,
@@ -1414,7 +1414,7 @@ mod tests {
             DataType::Struct(_)
         ));
         assert!(outputs[1].0.as_ref().eq(scalar_only.as_ref()));
-        assert!(outputs[2].0.downcast_ref::<SparkUDFWrapperExpr>().is_some());
+        assert!(outputs[2].0.downcast_ref::<UDFWrapperExpr>().is_some());
         Ok(())
     }
 }

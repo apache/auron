@@ -321,7 +321,7 @@ class AuronFunctionSuite extends AuronQueryTest with BaseAuronSQLSuite with Auro
             val project = collectFirst(plan) { case p: NativeProjectBase => p }.get
             val expression = project.expressions.collectFirst { case a: Alias => a.child }.get
             val nativeExpr = NativeConverters.convertExpr(expression)
-            assert(nativeExpr.hasSparkUdfWrapperExpr)
+            assert(nativeExpr.hasUdfWrapperExpr)
           } else {
             assert(collectFirst(plan) { case _: ProjectExec => true }.contains(true))
           }
@@ -455,7 +455,7 @@ class AuronFunctionSuite extends AuronQueryTest with BaseAuronSQLSuite with Auro
             val expressions = project.expressions.collect { case a: Alias => a.child }
             assert(expressions.size == 2)
             expressions.foreach { expression =>
-              assert(NativeConverters.convertExpr(expression).hasSparkUdfWrapperExpr)
+              assert(NativeConverters.convertExpr(expression).hasUdfWrapperExpr)
             }
           } else {
             assert(collectFirst(plan) { case _: ProjectExec => true }.contains(true))
@@ -546,7 +546,7 @@ class AuronFunctionSuite extends AuronQueryTest with BaseAuronSQLSuite with Auro
     exprs.foreach { expr =>
       val converted = NativeConverters.convertExpr(expr).toString
       assert(converted.contains("get_indexed_field_expr"))
-      assert(!converted.contains("spark_udf_wrapper_expr"))
+      assert(!converted.contains("udf_wrapper_expr"))
     }
   }
 
@@ -929,7 +929,7 @@ class AuronFunctionSuite extends AuronQueryTest with BaseAuronSQLSuite with Auro
           val expr = sql(query).queryExecution.analyzed.expressions.collectFirst {
             case Alias(child, _) => child
           }.get
-          assert(NativeConverters.convertExpr(expr).hasSparkUdfWrapperExpr)
+          assert(NativeConverters.convertExpr(expr).hasUdfWrapperExpr)
           checkSparkAnswerAndOperator(query)
         }
       }
@@ -1054,7 +1054,7 @@ class AuronFunctionSuite extends AuronQueryTest with BaseAuronSQLSuite with Auro
           val expr = sql(query).queryExecution.analyzed.expressions.collectFirst {
             case Alias(child, _) => child
           }.get
-          assert(NativeConverters.convertExpr(expr).hasSparkUdfWrapperExpr)
+          assert(NativeConverters.convertExpr(expr).hasUdfWrapperExpr)
           checkSparkAnswerAndOperator(query)
         }
       }
@@ -1128,7 +1128,7 @@ class AuronFunctionSuite extends AuronQueryTest with BaseAuronSQLSuite with Auro
                 .getThenExpr
                 .getScalarFunction
                 .getName == "Spark_FromUnixTime")
-            assert(converted.getCase.getElseExpr.hasSparkUdfWrapperExpr)
+            assert(converted.getCase.getElseExpr.hasUdfWrapperExpr)
           }
         }
       }
@@ -1162,7 +1162,7 @@ class AuronFunctionSuite extends AuronQueryTest with BaseAuronSQLSuite with Auro
           val dynamic = df.queryExecution.analyzed.expressions
             .flatMap(_.collect { case e: FromUnixTime if !e.format.foldable => e })
             .head
-          assert(NativeConverters.convertExpr(dynamic).hasSparkUdfWrapperExpr)
+          assert(NativeConverters.convertExpr(dynamic).hasUdfWrapperExpr)
         }
       }
     }
