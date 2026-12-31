@@ -26,7 +26,7 @@ import org.apache.spark.sql.auron.NativeHelper
 import org.apache.spark.sql.auron.NativePartition
 import org.apache.spark.sql.auron.NativeRDD
 import org.apache.spark.sql.auron.NativeSupports
-import org.apache.spark.sql.catalyst.expressions.{Attribute, Cast, Expression, SortOrder}
+import org.apache.spark.sql.catalyst.expressions.{Attribute, Expression, SortOrder}
 import org.apache.spark.sql.catalyst.plans.physical.Partitioning
 import org.apache.spark.sql.catalyst.plans.physical.UnknownPartitioning
 import org.apache.spark.sql.execution.SparkPlan
@@ -44,6 +44,8 @@ abstract class NativeExpandBase(
     override val child: SparkPlan)
     extends UnaryExecNode
     with NativeSupports {
+
+  final def branchProjections: Seq[Seq[Expression]] = projections
 
   override lazy val metrics: Map[String, SQLMetric] = SortedMap[String, SQLMetric]() ++ Map(
     NativeHelper
@@ -63,9 +65,9 @@ abstract class NativeExpandBase(
 
   private def nativeSchema = Util.getNativeSchema(output)
   private def nativeProjections = projections.map { projection =>
-    projection
-      .zip(Util.getSchema(output).fields.map(_.dataType))
-      .map(e => NativeConverters.convertExpr(Cast(e._1, e._2)))
+    projection.zip(output).map { case (expr, attr) =>
+      NativeConverters.convertExpr(NativeConverters.castIfNecessary(expr, attr.dataType))
+    }
   }
 
   // check whether native converting is supported
