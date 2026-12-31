@@ -130,6 +130,11 @@ the table's files already contain field IDs. The reason is recorded in
 `auron.never.convert.reason`; tables without name mapping remain eligible for
 native scans.
 
+Native Iceberg Parquet snapshot scans without delete files honor supported top-level
+scalar `initial-default` values when a field ID is absent from a file. For files with
+neither field IDs nor a name mapping, the reader uses Iceberg's positional field IDs.
+A NULL stored in the file is preserved.
+
 The Auron tab and driver logs explain when a selected data file has associated
 delete files that prevent a native Iceberg snapshot scan. Auron checks for
 delete files before checking for mixed data file formats. When mixed formats
