@@ -17,6 +17,7 @@
 package org.apache.auron.flink.arrow;
 
 import org.apache.arrow.vector.FieldVector;
+import org.apache.arrow.vector.TinyIntVector;
 import org.apache.arrow.vector.VectorSchemaRoot;
 import org.apache.auron.flink.arrow.writers.ArrowFieldWriter;
 import org.apache.flink.table.data.RowData;
@@ -51,14 +52,30 @@ public final class FlinkArrowWriter {
      * @param rowType the Flink row type describing the schema
      * @return a new writer instance
      */
-    @SuppressWarnings("unchecked")
     public static FlinkArrowWriter create(VectorSchemaRoot root, RowType rowType) {
+        return create(root, rowType, false);
+    }
+
+    /**
+     * Creates a writer whose last column can hold each row's change type instead of a row field.
+     *
+     * @param root the Arrow vector schema root to write into
+     * @param rowType the Flink row type describing the schema, including the change type column if
+     *     there is one
+     * @param lastColumnIsRowKind whether the last column, which must be a TINYINT, is written from
+     *     {@link RowData#getRowKind()}
+     * @return a new writer instance
+     */
+    @SuppressWarnings("unchecked")
+    public static FlinkArrowWriter create(VectorSchemaRoot root, RowType rowType, boolean lastColumnIsRowKind) {
         ArrowFieldWriter<RowData>[] fieldWriters =
                 new ArrowFieldWriter[root.getFieldVectors().size()];
         for (int i = 0; i < fieldWriters.length; i++) {
             FieldVector vector = root.getFieldVectors().get(i);
             vector.allocateNew();
-            fieldWriters[i] = FlinkArrowUtils.createArrowFieldWriterForRow(vector, rowType.getTypeAt(i));
+            fieldWriters[i] = lastColumnIsRowKind && i == fieldWriters.length - 1
+                    ? new RowKindWriter((TinyIntVector) vector)
+                    : FlinkArrowUtils.createArrowFieldWriterForRow(vector, rowType.getTypeAt(i));
         }
         return new FlinkArrowWriter(root, fieldWriters);
     }
@@ -93,5 +110,19 @@ public final class FlinkArrowWriter {
     /** Returns the underlying {@link VectorSchemaRoot}. */
     public VectorSchemaRoot getRoot() {
         return root;
+    }
+
+    /** Writes the change type of the row itself; the ordinal does not refer to a field of the row. */
+    private static final class RowKindWriter extends ArrowFieldWriter<RowData> {
+
+        private RowKindWriter(TinyIntVector vector) {
+            super(vector);
+        }
+
+        @Override
+        public void doWrite(RowData row, int ordinal) {
+            ((TinyIntVector) getValueVector())
+                    .setSafe(getCount(), row.getRowKind().toByteValue());
+        }
     }
 }
