@@ -268,12 +268,9 @@ object AuronConverters extends Logging {
       }.canonicalized
     }
 
-    val broadcasts = plan.collect { case exchange: NativeBroadcastExchangeBase =>
+    lazy val broadcasts = plan.collect { case exchange: NativeBroadcastExchangeBase =>
       sparkBroadcastKey(BroadcastExchangeExec(exchange.broadcastMode, exchange.child))
     }.toSet
-    if (broadcasts.isEmpty) {
-      return plan
-    }
 
     plan.transformAllExpressions { case pruning @ DynamicPruningExpression(in: InSubqueryExec) =>
       in.plan match {
