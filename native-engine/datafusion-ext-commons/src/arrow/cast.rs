@@ -52,6 +52,15 @@ pub fn cast_impl(
             return try_cast_string_array_to_date(array);
         }
 
+        // spark compatible str to boolean
+        (&DataType::Utf8, &DataType::Boolean) => Arc::new(
+            array
+                .as_string::<i32>()
+                .iter()
+                .map(|s| s.and_then(to_boolean))
+                .collect::<BooleanArray>(),
+        ),
+
         // float to int
         // use unchecked casting, which is compatible with spark
         (&DataType::Float32, &DataType::Int8) => {
@@ -403,6 +412,20 @@ fn try_cast_string_array_to_date(array: &dyn Array) -> Result<ArrayRef> {
         converted_values.push(s.and_then(to_date));
     }
     Ok(Arc::new(Date32Array::from(converted_values)))
+}
+
+// Matches spark StringUtils.isTrueString/isFalseString. Trimming is omitted here
+// since Auron’s NativeConverters will handle trimming.
+fn to_boolean(s: &str) -> Option<bool> {
+    const TRUE_STRINGS: [&str; 5] = ["t", "true", "y", "yes", "1"];
+    const FALSE_STRINGS: [&str; 5] = ["f", "false", "n", "no", "0"];
+    if TRUE_STRINGS.iter().any(|t| s.eq_ignore_ascii_case(t)) {
+        Some(true)
+    } else if FALSE_STRINGS.iter().any(|f| s.eq_ignore_ascii_case(f)) {
+        Some(false)
+    } else {
+        None
+    }
 }
 
 // this implementation is original copied from spark UTF8String.scala
@@ -800,6 +823,79 @@ mod test {
                 Some("2001-04-05"),
                 Some("2001-04-01"),
                 Some("2002-01-01"),
+                None,
+                None,
+                None,
+                None,
+            ])
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_string_to_boolean() -> Result<()> {
+        let string_array: ArrayRef = Arc::new(StringArray::from_iter(vec![
+            None,
+            Some("t"),
+            Some("TRUE"),
+            Some("tRuE"),
+            Some("y"),
+            Some("Yes"),
+            Some("1"),
+            Some("F"),
+            Some("false"),
+            Some("FaLsE"),
+            Some("n"),
+            Some("NO"),
+            Some("0"),
+            Some("on"),
+            Some("off"),
+            Some("of"),
+            Some("tr"),
+            Some("tru"),
+            Some("ye"),
+            Some("fa"),
+            Some("fal"),
+            Some("fals"),
+            Some(""),
+            Some("2"),
+            Some("truee"),
+            Some(" true"),
+            Some("false\t"),
+            Some("\u{1c}on"),
+            Some("\u{a0}true"),
+            Some("\u{1c}\u{a0}true"),
+        ]));
+        let casted = cast(&string_array, &DataType::Boolean)?;
+        assert_eq!(
+            casted.as_boolean(),
+            &BooleanArray::from_iter(vec![
+                None,
+                Some(true),
+                Some(true),
+                Some(true),
+                Some(true),
+                Some(true),
+                Some(true),
+                Some(false),
+                Some(false),
+                Some(false),
+                Some(false),
+                Some(false),
+                Some(false),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
                 None,
                 None,
                 None,
