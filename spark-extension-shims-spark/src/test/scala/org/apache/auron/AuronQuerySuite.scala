@@ -134,6 +134,34 @@ class AuronQuerySuite extends AuronQueryTest with BaseAuronSQLSuite with AuronSQ
     }
   }
 
+  test("parquet scan reads 128-bit decimals natively") {
+    withTempPath { path =>
+      withSQLConf("spark.auron.enabled" -> "false") {
+        spark
+          .sql("""select 1 as id, cast(12345678901234567890.1234567890 as decimal(30, 10)) as d
+              |union all select 2, cast(-1.0000000001 as decimal(30, 10))
+              |union all select 3, cast(null as decimal(30, 10))""".stripMargin)
+          .coalesce(1)
+          .write
+          .parquet(path.getCanonicalPath)
+      }
+      val df = spark.read.parquet(path.getCanonicalPath)
+      val nativeRows = df.collect().toSeq.sortBy(_.getInt(0))
+      // A single decimal(30, 10) column used to make the whole scan fall back to Spark.
+      assertPlanIsNative(df)
+      assert(
+        collectFirst(df.queryExecution.executedPlan) { case _: NativeParquetScanBase => true }
+          .contains(true))
+      val expectedValues = Seq("12345678901234567890.1234567890", "-1.0000000001", null)
+      assert(nativeRows.map(r => Option(r.get(1)).map(_.toString).orNull) == expectedValues)
+      var sparkRows: Seq[Row] = Nil
+      withSQLConf("spark.auron.enabled" -> "false") {
+        sparkRows = spark.read.parquet(path.getCanonicalPath).collect().toSeq.sortBy(_.getInt(0))
+      }
+      assert(nativeRows == sparkRows)
+    }
+  }
+
   test("test partition path has url encoded character") {
     withTable("t1") {
       sql(
