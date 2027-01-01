@@ -1494,8 +1494,9 @@ class AuronQuerySuite extends AuronQueryTest with BaseAuronSQLSuite with AuronSQ
 
       withTempPath { reordered =>
         Files.write(reordered.toPath, out.toByteArray)
-        val df = checkSparkAnswerAndOperator(() =>
-          spark.read.parquet(reordered.getCanonicalPath).select("a", "b", "c"))
+        def scan = spark.read.parquet(reordered.getCanonicalPath).select("a", "b", "c")
+        checkAnswer(scan, (0L until 4L).map(i => Row(i, i + 10, i + 20)))
+        val df = checkSparkAnswerAndOperator(() => scan)
         assert(collectFirst(df.queryExecution.executedPlan) { case _: NativeParquetScanBase =>
           true
         }.contains(true))
