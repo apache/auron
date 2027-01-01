@@ -308,11 +308,11 @@ object NativeConverters extends Logging {
   private def buildSparkUdfWrapperExpr(
       sparkExpr: Expression,
       fallback: Expression => pb.PhysicalExprNode): pb.PhysicalExprNode = {
-    // update subquery result if needed
     sparkExpr.foreach {
       case subquery: ExecSubqueryExpression =>
         prepareExecSubquery(subquery)
-      case _ =>
+      // Casts can enter the wrapper directly through convertExprWithFallback.
+      case expr => checkNativeExpressionNode(expr)
     }
     val exprString = sparkExpr.toString()
     val fromUnixTimes = sparkExpr.collect { case expr: FromUnixTime => expr }
@@ -381,7 +381,19 @@ object NativeConverters extends Logging {
     pb.PhysicalExprNode.newBuilder().setSparkUdfWrapperExpr(wrapper).build()
   }
 
+  // Probing children can serialize an unsupported interval literal or move a cast outside TRY.
+  private[auron] def checkNativeExpression(expr: Expression): Unit =
+    expr.foreach(checkNativeExpressionNode)
+
+  private def checkNativeExpressionNode(expr: Expression): Unit = {
+    if (Shims.get.isTimestampDayTimeInterval(expr)) {
+      throw new UnsupportedOperationException("timestamp arithmetic with a day-time interval")
+    }
+  }
+
   def convertExpr(sparkExpr: Expression): pb.PhysicalExprNode = {
+    checkNativeExpression(sparkExpr)
+
     def fallbackToError: Expression => pb.PhysicalExprNode = { e =>
       throw new NotImplementedError(s"unsupported expression: (${e.getClass}) $e")
     }
@@ -449,17 +461,16 @@ object NativeConverters extends Logging {
   }
 
   def convertScanPruningExpr(sparkExpr: Expression): pb.PhysicalExprNode = {
-    convertExprWithFallback(
-      sparkExpr,
-      isPruningExpr = true,
-      { _ =>
-        buildExprNode(
-          _.setColumn(
-            pb.PhysicalColumn
-              .newBuilder()
-              .setName("!__unsupported_pruning_expr__")
-              .setIndex(Int.MaxValue)))
-      })
+    def unsupported: pb.PhysicalExprNode =
+      buildExprNode(
+        _.setColumn(
+          pb.PhysicalColumn
+            .newBuilder()
+            .setName("!__unsupported_pruning_expr__")
+            .setIndex(Int.MaxValue)))
+
+    if (sparkExpr.find(Shims.get.isTimestampDayTimeInterval).isDefined) unsupported
+    else convertExprWithFallback(sparkExpr, isPruningExpr = true, _ => unsupported)
   }
 
   def buildExprNode(buildFn: pb.PhysicalExprNode.Builder => pb.PhysicalExprNode.Builder)
