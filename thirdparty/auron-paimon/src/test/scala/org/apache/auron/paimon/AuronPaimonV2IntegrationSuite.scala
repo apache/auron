@@ -176,6 +176,36 @@ class AuronPaimonV2IntegrationSuite
     }
   }
 
+  test("paimon v2 native scan counts one file split into multiple ranges once") {
+    withTable("paimon.db.t_split_file_metrics") {
+      sql("""
+            |create table paimon.db.t_split_file_metrics (id int, v string)
+            |using paimon
+            |tblproperties ('bucket' = '1', 'bucket-key' = 'id', 'file.format' = 'parquet')
+            |""".stripMargin)
+      sql("insert into paimon.db.t_split_file_metrics values (1, 'a'), (2, 'b')")
+
+      val query = "select id, v from paimon.db.t_split_file_metrics"
+      withSQLConf(
+        "spark.sql.adaptive.enabled" -> "false",
+        "spark.sql.files.maxPartitionBytes" -> "256",
+        "spark.sql.files.openCostInBytes" -> "1") {
+        var expected: Seq[Row] = Nil
+        withSQLConf("spark.auron.enable.paimon.scan" -> "false") {
+          expected = sql(query).collect().toSeq
+        }
+        assert(expected.toSet == Set(Row(1, "a"), Row(2, "b")))
+
+        val df = sql(query)
+        val scan = executedNativeScan(df)
+        assert(scan.plan.files.size == 1)
+        checkAnswer(df, expected)
+        assert(scan.metrics("numPartitions").value > 1L)
+        assert(scan.metrics("numFiles").value == 1L)
+      }
+    }
+  }
+
   test("paimon v2 scan exposes file scan driver metrics") {
     withTable("paimon.db.t_metrics") {
       sql("create table paimon.db.t_metrics (id int, v string) using paimon")
@@ -463,6 +493,8 @@ class AuronPaimonV2IntegrationSuite
         withSQLConf(
           "spark.sql.adaptive.enabled" -> aqe.toString,
           "spark.sql.exchange.reuse" -> "true",
+          "spark.sql.files.maxPartitionBytes" -> "256",
+          "spark.sql.files.openCostInBytes" -> "1",
           "spark.sql.optimizer.dynamicPartitionPruning.enabled" -> "true",
           "spark.sql.optimizer.dynamicPartitionPruning.reuseBroadcastOnly" -> "true") {
           def query(key: Int): DataFrame = sql(s"""
@@ -495,6 +527,11 @@ class AuronPaimonV2IntegrationSuite
             }.get
             assert(scan.runtimeFilters.nonEmpty)
             assert(scan.metrics("numFiles").value == fileCount)
+            if (fileCount == 1L) {
+              assert(scan.metrics("numPartitions").value > 1L)
+            } else {
+              assert(scan.metrics("numPartitions").value == 0L)
+            }
             if (verifyBroadcastReuse) {
               val plan = df.queryExecution.executedPlan
               val pruningBroadcasts = scan.runtimeFilters

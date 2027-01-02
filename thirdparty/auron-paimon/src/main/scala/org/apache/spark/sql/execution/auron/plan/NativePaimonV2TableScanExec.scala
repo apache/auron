@@ -225,7 +225,8 @@ case class NativePaimonV2TableScanExec(
   private def postDriverMetrics(filePartitions: Array[FilePartition]): Unit = {
     val numPartitions = filePartitions.length
     metrics("numPartitions").add(numPartitions)
-    val numFiles = filePartitions.foldLeft(0L)(_ + _.files.length)
+    // A physical file may appear in multiple read ranges.
+    val numFiles = filePartitions.iterator.flatMap(_.files.iterator).map(_.filePath).toSet.size
     metrics("numFiles").add(numFiles)
     val executionId = sparkContext.getLocalProperty(SQLExecution.EXECUTION_ID_KEY)
     SQLMetrics.postDriverMetricUpdates(
