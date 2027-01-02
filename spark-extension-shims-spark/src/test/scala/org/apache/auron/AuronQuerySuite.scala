@@ -16,6 +16,11 @@
  */
 package org.apache.auron
 
+import java.io.{ByteArrayInputStream, ByteArrayOutputStream}
+import java.nio.{ByteBuffer, ByteOrder}
+import java.nio.file.Files
+
+import org.apache.parquet.format.Util
 import org.apache.spark.sql.{AuronQueryTest, Row}
 import org.apache.spark.sql.auron.NativeRDD
 import org.apache.spark.sql.auron.NativeSupports
@@ -1431,6 +1436,74 @@ class AuronQuerySuite extends AuronQueryTest with BaseAuronSQLSuite with AuronSQ
       // OR drops the b-branch -> pushes only `id = 5` -> row groups without id=5 are skipped,
       // losing the row where b='900000'
       checkSparkAnswerAndOperator("select * from orc_or where id = 5 or b = 900000")
+    }
+  }
+
+  test("parquet scan with column chunks stored out of schema order") {
+    withTempPath { dir =>
+      withSQLConf("spark.auron.enabled" -> "false") {
+        spark
+          .range(4)
+          .coalesce(1)
+          .selectExpr("id AS a", "id + 10L AS b", "id + 20L AS c")
+          .write
+          .option("compression", "uncompressed")
+          .option("parquet.enable.dictionary", "false")
+          .parquet(dir.getCanonicalPath)
+      }
+
+      val source = dir.listFiles().find(_.getName.endsWith(".parquet")).get
+      val bytes = Files.readAllBytes(source.toPath)
+      val footerLength =
+        ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN).getInt(bytes.length - 8)
+      val footer = Util.readFileMetaData(
+        new ByteArrayInputStream(bytes, bytes.length - 8 - footerLength, footerLength))
+      assert(footer.getRow_groups.size == 1)
+      val columns = footer.getRow_groups.get(0).getColumns
+
+      // Equal lengths make misplaced chunks decode as wrong values instead of failing.
+      assert(
+        (0 until 3).map(columns.get(_).getMeta_data.getTotal_compressed_size).distinct.size == 1)
+
+      val out = new ByteArrayOutputStream()
+      out.write(bytes, 0, 4)
+      Seq(2, 0, 1).foreach { i =>
+        val column = columns.get(i)
+        val metadata = column.getMeta_data
+        assert(!metadata.isSetDictionary_page_offset)
+        val offset = out.size()
+        out.write(
+          bytes,
+          metadata.getData_page_offset.toInt,
+          metadata.getTotal_compressed_size.toInt)
+        metadata.setData_page_offset(offset)
+        if (column.getFile_offset > 0) {
+          column.setFile_offset(offset)
+        }
+        column.unsetOffset_index_offset()
+        column.unsetOffset_index_length()
+        column.unsetColumn_index_offset()
+        column.unsetColumn_index_length()
+      }
+      val footerStart = out.size()
+      Util.writeFileMetaData(footer, out)
+      out.write(
+        ByteBuffer
+          .allocate(4)
+          .order(ByteOrder.LITTLE_ENDIAN)
+          .putInt(out.size() - footerStart)
+          .array())
+      out.write(bytes, 0, 4)
+
+      withTempPath { reordered =>
+        Files.write(reordered.toPath, out.toByteArray)
+        def scan = spark.read.parquet(reordered.getCanonicalPath).select("a", "b", "c")
+        checkAnswer(scan, (0L until 4L).map(i => Row(i, i + 10, i + 20)))
+        val df = checkSparkAnswerAndOperator(() => scan)
+        assert(collectFirst(df.queryExecution.executedPlan) { case _: NativeParquetScanBase =>
+          true
+        }.contains(true))
+      }
     }
   }
 
