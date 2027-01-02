@@ -63,15 +63,20 @@ pub enum SemiMode {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct JoinerParams {
     probe_side: ProbeSide,
-    probe_is_join_side: bool,
+    /// Whether the probe side is the outer side of this semi/anti/existence join.
+    ///
+    /// For a left semi, left anti, or existence join the left side is the outer
+    /// side, so this is true when the probe side is also left. For a right
+    /// semi or right anti join the right side is the outer side.
+    is_probe_on_outer_side: bool,
     mode: SemiMode,
 }
 
 impl JoinerParams {
-    const fn new(probe_side: ProbeSide, probe_is_join_side: bool, mode: SemiMode) -> Self {
+    const fn new(probe_side: ProbeSide, is_probe_on_outer_side: bool, mode: SemiMode) -> Self {
         Self {
             probe_side,
-            probe_is_join_side,
+            is_probe_on_outer_side,
             mode,
         }
     }
@@ -185,7 +190,7 @@ impl<const P: i32> SemiJoiner<P> {
             }
         };
         for i in matched {
-            if get_joiner(P).probe_is_join_side {
+            if get_joiner(P).is_probe_on_outer_side {
                 probed_joined.set(probe_indices[i as usize] as usize, true);
             } else {
                 map_joined.set(build_indices[i as usize] as usize, true);
@@ -209,19 +214,19 @@ impl<const P: i32> SemiJoiner<P> {
         map_joined: &mut BitVec,
     ) -> Result<()> {
         let has_filter = self.join_params.residual_filter.is_some();
-        // With a residual filter and build-side output (probe is not the join
-        // side), a build row's match bit is monotonic (false -> true) and its
-        // output is decided at its first match: semi joins emit it, anti joins
-        // drop it. Later probe candidates for such a row can be skipped before
-        // key comparison and filter evaluation. Rows whose filter evaluated
-        // false/null are not marked and stay eligible for later probe rows.
-        // Skipping only drops evaluations whose result cannot change any
+        // With a residual filter and build-side output (probe is not on the
+        // outer side), a build row's match bit is monotonic (false -> true) and
+        // its output is decided at its first match: semi joins emit it, anti
+        // joins drop it. Later probe candidates for such a row can be skipped
+        // before key comparison and filter evaluation. Rows whose filter
+        // evaluated false/null are not marked and stay eligible for later probe
+        // rows. Skipping only drops evaluations whose result cannot change any
         // output row, so the output set is unchanged even for non-deterministic
         // filters; only side effects or error propagation of the skipped
         // evaluations can differ, consistent with the existing probe-side
         // early stop below.
         let skip_joined_build_rows =
-            !get_joiner(P).probe_is_join_side && matches!(get_joiner(P).mode, Semi | Anti);
+            !get_joiner(P).is_probe_on_outer_side && matches!(get_joiner(P).mode, Semi | Anti);
         let batch_size = self.join_params.batch_size.max(1);
         let (mut probe_indices, mut build_indices): (Vec<u32>, Vec<u32>) = (vec![], vec![]);
 
@@ -231,7 +236,7 @@ impl<const P: i32> SemiJoiner<P> {
                 .map(|nb| nb.is_valid(row_idx))
                 .unwrap_or(true);
             if get_joiner(P).mode == Anti
-                && get_joiner(P).probe_is_join_side
+                && get_joiner(P).is_probe_on_outer_side
                 && !map_is_empty
                 && (!key_is_valid || map_has_null_keys)
                 && self.join_params.is_null_aware_anti_join
@@ -252,7 +257,7 @@ impl<const P: i32> SemiJoiner<P> {
                         &[]
                     };
                     for &map_idx in candidates {
-                        if get_joiner(P).probe_is_join_side && probed_joined[row_idx] {
+                        if get_joiner(P).is_probe_on_outer_side && probed_joined[row_idx] {
                             break;
                         }
                         if skip_joined_build_rows && map_joined[map_idx as usize] {
@@ -291,7 +296,7 @@ impl<const P: i32> SemiJoiner<P> {
                                     .eq(row_idx, map_idx as usize)
                             )
                         {
-                            if get_joiner(P).probe_is_join_side {
+                            if get_joiner(P).is_probe_on_outer_side {
                                 probed_joined.set(row_idx, true);
                             } else {
                                 map_joined.set(map_idx as usize, true);
@@ -309,7 +314,7 @@ impl<const P: i32> SemiJoiner<P> {
                         });
 
                         if let Some(&map_idx) = eqs.next() {
-                            if get_joiner(P).probe_is_join_side {
+                            if get_joiner(P).is_probe_on_outer_side {
                                 probed_joined.set(row_idx, true);
                             } else if !map_joined[map_idx as usize] {
                                 map_joined.set(map_idx as usize, true);
@@ -357,7 +362,8 @@ impl<const P: i32> Joiner for SemiJoiner<P> {
         probed_side_compare_time: &Time,
         build_output_time: &Time,
     ) -> Result<()> {
-        if get_joiner(P).mode == Anti && get_joiner(P).probe_is_join_side && self.map.is_empty() {
+        if get_joiner(P).mode == Anti && get_joiner(P).is_probe_on_outer_side && self.map.is_empty()
+        {
             let _build_output_timer = build_output_time.timer();
             let pprojected = match get_joiner(P).probe_side {
                 L => &self.join_params.projection.left,
@@ -433,7 +439,7 @@ impl<const P: i32> Joiner for SemiJoiner<P> {
             )?;
         }
 
-        if get_joiner(P).probe_is_join_side {
+        if get_joiner(P).is_probe_on_outer_side {
             probed_side_compare_time
                 .exclude_timer_async(async {
                     let _build_output_timer = build_output_time.timer();
@@ -482,7 +488,7 @@ impl<const P: i32> Joiner for SemiJoiner<P> {
     }
 
     async fn finish(mut self: Pin<&mut Self>, build_output_time: &Time) -> Result<()> {
-        if !get_joiner(P).probe_is_join_side {
+        if !get_joiner(P).is_probe_on_outer_side {
             let _build_output_timer = build_output_time.timer();
             let map_joined = std::mem::take(&mut self.map_joined);
             let bcol_indices = match get_joiner(P).probe_side {
@@ -529,13 +535,13 @@ impl<const P: i32> Joiner for SemiJoiner<P> {
     fn can_early_stop(&self) -> bool {
         if self.join_params.is_null_aware_anti_join
             && get_joiner(P).mode == Anti
-            && get_joiner(P).probe_is_join_side
+            && get_joiner(P).is_probe_on_outer_side
             && self.map.has_null_keys()
         {
             return true;
         }
-        if !get_joiner(P).probe_is_join_side && self.map_joined.all() {
-            // semi join: map is join side and all items are joined
+        if !get_joiner(P).is_probe_on_outer_side && self.map_joined.all() {
+            // semi join: the hash map is the outer side and all items are joined
             return true;
         }
         false
