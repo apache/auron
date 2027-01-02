@@ -20,7 +20,7 @@ use std::{
     fmt::Formatter,
     fs,
     sync::Arc,
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use arrow::array::{
@@ -268,6 +268,38 @@ fn normalize_projection(
 // A type alias with your custom consumer can be created for convenience.
 type LoggingConsumer = StreamConsumer<CustomContext>;
 
+/// How long a record may wait for its batch to fill up. Matches the default of
+/// Flink's `execution.buffer-timeout.interval`.
+const BATCH_FLUSH_INTERVAL: Duration = Duration::from_millis(100);
+
+/// Passes received items to `append` until there are `max_len` of them, or
+/// until `flush_interval` has passed since the first one. Waits for the first
+/// item without a time limit. `recv` returns `None` for anything that does not
+/// belong in the batch, and must be cancellation safe.
+async fn fill_batch<T, Fut: Future<Output = Option<T>>>(
+    max_len: usize,
+    flush_interval: Duration,
+    mut recv: impl FnMut() -> Fut,
+    mut append: impl FnMut(T),
+) {
+    let mut len = 0;
+    let mut flush_at = None;
+    while len < max_len && flush_at.is_none_or(|flush_at| Instant::now() < flush_at) {
+        let received = match flush_at {
+            None => recv().await,
+            Some(flush_at) => match tokio::time::timeout_at(flush_at.into(), recv()).await {
+                Ok(received) => received,
+                Err(_) => break,
+            },
+        };
+        if let Some(item) = received {
+            append(item);
+            len += 1;
+            flush_at.get_or_insert_with(|| Instant::now() + flush_interval);
+        }
+    }
+}
+
 fn read_serialized_records_from_kafka(
     exec_ctx: Arc<ExecutionContext>,
     kafka_topic: String,
@@ -395,24 +427,33 @@ fn read_serialized_records_from_kafka(
 
             let mut last_partition_check = Instant::now();
             let partition_check_interval =
-                std::time::Duration::from_millis(partition_discovery_interval_ms.max(0) as u64);
+                Duration::from_millis(partition_discovery_interval_ms.max(0) as u64);
 
             loop {
-                while serialized_pb_records_builder.len() < batch_size {
-                    match consumer.recv().await {
-                        Err(e) => log::warn!("Kafka error: {e}"),
-                        Ok(msg) => {
-                            if let Some(payload) = msg.payload() {
-                                serialized_kafka_records_partition_builder
-                                    .append_value(msg.partition());
-                                serialized_kafka_records_offset_builder.append_value(msg.offset());
-                                serialized_kafka_records_timestamp_builder
-                                    .append_option(msg.timestamp().to_millis());
-                                serialized_pb_records_builder.append_value(payload);
+                fill_batch(
+                    batch_size,
+                    BATCH_FLUSH_INTERVAL,
+                    || async {
+                        match consumer.recv().await {
+                            Err(e) => {
+                                log::warn!("Kafka error: {e}");
+                                None
                             }
+                            Ok(msg) => msg.payload().is_some().then_some(msg),
                         }
-                    }
-                }
+                    },
+                    |msg| {
+                        if let Some(payload) = msg.payload() {
+                            serialized_kafka_records_partition_builder
+                                .append_value(msg.partition());
+                            serialized_kafka_records_offset_builder.append_value(msg.offset());
+                            serialized_kafka_records_timestamp_builder
+                                .append_option(msg.timestamp().to_millis());
+                            serialized_pb_records_builder.append_value(payload);
+                        }
+                    },
+                )
+                .await;
                 let batch = RecordBatch::try_new(
                     output_schema.clone(),
                     vec![
@@ -619,6 +660,7 @@ fn parse_records(
 #[cfg(test)]
 mod tests {
     use arrow::array::{ArrayRef, StringArray};
+    use datafusion::physical_expr::expressions::lit;
     use prost::Message as ProstMessage;
     use prost_reflect::prost_types::{
         DescriptorProto, FieldDescriptorProto, FileDescriptorProto, FileDescriptorSet,
@@ -626,6 +668,7 @@ mod tests {
     };
 
     use super::*;
+    use crate::{filter_exec::FilterExec, project_exec::ProjectExec};
 
     fn test_schema() -> SchemaRef {
         Arc::new(Schema::new_with_metadata(
@@ -846,6 +889,84 @@ mod tests {
             assert_eq!(output, expected.project(&projection)?);
             assert_eq!(output.num_rows(), 1);
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_fill_batch_flushes_partial_batch() {
+        let mut items = [Some(1), None, Some(2)].into_iter();
+        let mut batch = vec![];
+        let fill = fill_batch(
+            10,
+            Duration::from_millis(20),
+            || {
+                let item = items.next();
+                async move {
+                    match item {
+                        Some(item) => item,
+                        None => std::future::pending().await,
+                    }
+                }
+            },
+            |item| batch.push(item),
+        );
+        tokio::time::timeout(Duration::from_secs(10), fill)
+            .await
+            .expect("a partial batch must not wait for more records");
+        assert_eq!(batch, vec![1, 2]);
+    }
+
+    #[tokio::test]
+    async fn test_fill_batch_flushes_despite_skipped_items() {
+        let mut items = std::iter::once(Some(1)).chain(std::iter::repeat(None));
+        let mut skipped = 0;
+        let mut batch = vec![];
+        fill_batch(
+            10,
+            Duration::from_millis(20),
+            || {
+                skipped += 1;
+                assert!(
+                    skipped < 100_000_000,
+                    "skipped items must not delay the flush"
+                );
+                std::future::ready(items.next().flatten())
+            },
+            |item| batch.push(item),
+        )
+        .await;
+        assert_eq!(batch, vec![1]);
+    }
+
+    #[tokio::test]
+    async fn test_fill_batch_stops_when_full() {
+        let mut items = 1..;
+        let mut batch = vec![];
+        fill_batch(
+            3,
+            Duration::from_secs(3600),
+            || std::future::ready(items.next()),
+            |item| batch.push(item),
+        )
+        .await;
+        assert_eq!(batch, vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn test_calc_over_kafka_scan_is_unbounded() -> Result<()> {
+        let scan = Arc::new(KafkaScanExec::new(
+            "topic".to_owned(),
+            "{}".to_owned(),
+            test_schema(),
+            1,
+            0,
+            "operator".to_owned(),
+            0,
+            "{}".to_owned(),
+        ));
+        let filter = Arc::new(FilterExec::try_new(vec![lit(true)], scan)?);
+        let project = ProjectExec::try_new(vec![(lit(1), "one".to_owned())], filter)?;
+        assert!(project.properties().boundedness.is_unbounded());
         Ok(())
     }
 }

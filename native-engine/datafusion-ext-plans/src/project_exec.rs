@@ -25,7 +25,7 @@ use datafusion::{
     physical_plan::{
         DisplayAs, DisplayFormatType, ExecutionPlan, ExecutionPlanProperties, PlanProperties,
         SendableRecordBatchStream,
-        execution_plan::{Boundedness, EmissionType},
+        execution_plan::EmissionType,
         metrics::{ExecutionPlanMetricsSet, MetricsSet},
     },
 };
@@ -182,7 +182,7 @@ impl ExecutionPlan for ProjectExec {
                 EquivalenceProperties::new(self.schema()),
                 self.input.output_partitioning().clone(),
                 EmissionType::Both,
-                Boundedness::Bounded,
+                self.input.boundedness(),
             ))
         })
     }
