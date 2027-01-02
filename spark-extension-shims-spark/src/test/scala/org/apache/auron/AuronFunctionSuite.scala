@@ -23,7 +23,7 @@ import scala.util.Try
 import org.apache.spark.SparkConf
 import org.apache.spark.sql.{AuronQueryTest, DataFrame, Encoders, Row}
 import org.apache.spark.sql.auron.NativeConverters
-import org.apache.spark.sql.catalyst.expressions.{Alias, Explode, FromUnixTime, GetArrayStructFields, GetJsonObject, Literal}
+import org.apache.spark.sql.catalyst.expressions.{Alias, ArrayContains, Explode, FromUnixTime, GetArrayStructFields, GetJsonObject, Literal, MapKeys, MapValues}
 import org.apache.spark.sql.execution.ProjectExec
 import org.apache.spark.sql.execution.auron.plan.{NativeFilterBase, NativeGenerateBase, NativeProjectBase}
 import org.apache.spark.sql.functions.{col, split}
@@ -1989,6 +1989,146 @@ class AuronFunctionSuite extends AuronQueryTest with BaseAuronSQLSuite with Auro
           |  (null, map('x', 10), map('f', 20))
           |""".stripMargin)
       checkSparkAnswerAndOperator("select map_concat(c1, c2, c3) from t1")
+    }
+  }
+
+  private def assertNativeMapExtractions(
+      df: DataFrame,
+      expectedCount: Int,
+      expectedNames: Seq[String]): Unit = {
+    val exprs = collect(df.queryExecution.executedPlan) {
+      case p @ (_: NativeProjectBase | _: NativeFilterBase) => p.expressions
+    }.flatten
+      .map {
+        case Alias(child, _) => child
+        case expr => expr
+      }
+      .filter(_.find(e => e.isInstanceOf[MapKeys] || e.isInstanceOf[MapValues]).isDefined)
+    assert(exprs.size == expectedCount)
+    val converted = exprs.map(NativeConverters.convertExpr(_).toString)
+    converted.foreach(s => assert(!s.contains("spark_udf_wrapper_expr"), s))
+    expectedNames.foreach(name => assert(converted.exists(_.contains(name)), s"missing $name"))
+  }
+
+  test("map_keys and map_values functions") {
+    withTable("t1") {
+      sql("""create table t1(
+          |  id int,
+          |  m map<string, int>,
+          |  m_bin map<string, binary>,
+          |  m_bin_key map<binary, int>,
+          |  m_nested map<struct<k: int, tag: string>, array<struct<v: int, note: string>>>,
+          |  m_map map<string, map<string, int>>
+          |) using parquet""".stripMargin)
+      sql("""insert into t1 values
+          |  (1,
+          |   map('a', 1, 'b', null),
+          |   map('x', X'01', 'y', null),
+          |   map(X'01', 10, X'02', null),
+          |   map(
+          |     named_struct('k', 1, 'tag', 't1'),
+          |     array(named_struct('v', 10, 'note', 'n1'), null),
+          |     named_struct('k', 2, 'tag', cast(null as string)),
+          |     null),
+          |   map('outer', map('inner', 1), 'empty', cast(map() as map<string, int>))),
+          |  (2,
+          |   cast(map() as map<string, int>),
+          |   cast(map() as map<string, binary>),
+          |   cast(map() as map<binary, int>),
+          |   cast(map() as map<struct<k: int, tag: string>, array<struct<v: int, note: string>>>),
+          |   cast(map() as map<string, map<string, int>>)),
+          |  (3, null, null, null, null, null),
+          |  (4,
+          |   map('c', 3),
+          |   map('z', X'03'),
+          |   map(X'03', 30),
+          |   map(named_struct('k', 3, 'tag', 't3'), array()),
+          |   map('null_inner', null))
+          |""".stripMargin)
+
+      val basicDf = checkSparkAnswerAndOperator("select id, map_keys(m), map_values(m) from t1")
+      assertNativeMapExtractions(basicDf, 2, Seq("Spark_MapKeys", "Spark_MapValues"))
+
+      val binaryDf = checkSparkAnswerAndOperator(
+        "select id, map_keys(m_bin), map_values(m_bin), map_keys(m_bin_key), map_values(m_bin_key) from t1")
+      assertNativeMapExtractions(binaryDf, 4, Seq("Spark_MapKeys", "Spark_MapValues"))
+
+      val nestedDf = checkSparkAnswerAndOperator(
+        "select id, map_keys(m_nested), map_values(m_nested), map_keys(m_map), map_values(m_map) from t1")
+      assertNativeMapExtractions(nestedDf, 4, Seq("Spark_MapKeys", "Spark_MapValues"))
+
+      // Non-nullable map values still return a nullable-element array type in Spark.
+      val nonNullValuesDf = checkSparkAnswerAndOperator(
+        "select id, map_keys(map_from_arrays(array('a', 'b'), array(coalesce(id, 0), 1))), " +
+          "map_values(map_from_arrays(array('a', 'b'), array(coalesce(id, 0), 1))) from t1")
+      assertNativeMapExtractions(nonNullValuesDf, 2, Seq("Spark_MapKeys", "Spark_MapValues"))
+
+      checkSparkAnswerAndOperator("""select id,
+          |  map_keys(cast(null as map<string, int>)),
+          |  map_values(cast(null as map<string, int>)),
+          |  map_keys(if(id = 1, m, null)),
+          |  map_values(if(id = 1, m, null)),
+          |  size(map_keys(m)),
+          |  array_contains(map_values(m), 1)
+          |from t1
+          |""".stripMargin)
+    }
+  }
+
+  test("map_contains_key function") {
+    if (SparkVersionUtil.SPARK_RUNTIME_VERSION >= "3.3") {
+      withTable("t1") {
+        sql("""create table t1(
+            |  id int,
+            |  k string,
+            |  m map<string, int>,
+            |  dk double,
+            |  m_dbl map<double, string>,
+            |  m_struct map<struct<a: int>, int>
+            |) using parquet""".stripMargin)
+        sql("""insert into t1 values
+            |  (1, 'country', map('country', 1, 'lang', null),
+            |   cast('NaN' as double), map(cast('NaN' as double), 'nan'),
+            |   map(named_struct('a', 1), 10)),
+            |  (2, 'lang', map('country', null, 'lang', 2),
+            |   cast('-0.0' as double), map(cast('0.0' as double), 'zero'),
+            |   map(named_struct('a', 2), 20)),
+            |  (3, 'missing', map('other', 3),
+            |   1.0, map(2.0, 'two'),
+            |   cast(map() as map<struct<a: int>, int>)),
+            |  (4, 'country', cast(map() as map<string, int>),
+            |   1.0, cast(map() as map<double, string>),
+            |   null),
+            |  (5, 'country', null,
+            |   1.0, null,
+            |   null),
+            |  (6, null, map('country', 1),
+            |   null, map(1.0, 'one'),
+            |   null)
+            |""".stripMargin)
+
+        val df = checkSparkAnswerAndOperator(
+          "select id, map_contains_key(m, 'country'), map_contains_key(m, k), map_contains_key(m_dbl, dk) from t1")
+        assertNativeMapExtractions(df, 3, Seq("Spark_ArrayContains", "Spark_MapKeys"))
+
+        val project = collectFirst(df.queryExecution.executedPlan) { case p: NativeProjectBase =>
+          p
+        }.get
+        assert(project.expressions.exists(_.find(_.isInstanceOf[ArrayContains]).isDefined))
+
+        val filterQuery = "select id from t1 where map_contains_key(m, 'country')"
+        assertNativeMapExtractions(
+          checkSparkAnswerAndOperator(filterQuery),
+          1,
+          Seq("Spark_MapKeys"))
+
+        withSparkConf("spark.auron.parquet.enable.pageFiltering" -> "true") {
+          checkSparkAnswerAndOperator(filterQuery)
+        }
+
+        // Complex key types still fall back for ArrayContains while producing Spark's answer.
+        checkSparkAnswer("select id, map_contains_key(m_struct, named_struct('a', 1)) from t1")
+      }
     }
   }
 

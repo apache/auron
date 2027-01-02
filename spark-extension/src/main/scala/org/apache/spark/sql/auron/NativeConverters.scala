@@ -1318,6 +1318,8 @@ object NativeConverters extends Logging {
               StringType) :: Nil,
           e.dataType)
       case e: MapConcat => buildExtScalarFunction("Spark_MapConcat", e.children, e.dataType)
+      case e: MapKeys => buildExtScalarFunction("Spark_MapKeys", e.children, e.dataType)
+      case e: MapValues => buildExtScalarFunction("Spark_MapValues", e.children, e.dataType)
 
       case e: CreateNamedStruct =>
         buildExprNode {
