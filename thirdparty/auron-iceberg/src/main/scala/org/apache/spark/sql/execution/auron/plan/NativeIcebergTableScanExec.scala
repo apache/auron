@@ -62,7 +62,10 @@ case class NativeIcebergTableScanExec(
   override lazy val metrics: Map[String, SQLMetric] =
     NativeHelper.getNativeFileScanMetrics(sparkContext) ++ Seq(
       "numPartitions" -> SQLMetrics.createMetric(sparkContext, "Native.partitions_read"),
-      "numFiles" -> SQLMetrics.createMetric(sparkContext, "Native.files_read"))
+      "numFiles" -> SQLMetrics.createMetric(sparkContext, "Native.files_read"),
+      "plannedScanRangeBytes" -> SQLMetrics.createSizeMetric(
+        sparkContext,
+        "Native.planned_scan_range_bytes"))
 
   override val output = basedScan.output
   override val outputPartitioning = basedScan.outputPartitioning
@@ -91,9 +94,12 @@ case class NativeIcebergTableScanExec(
   private lazy val scanTasks: Seq[IcebergNativeScanTask] = plan.scanTasks
   private lazy val pruningPredicates: Seq[pb.PhysicalExprNode] = plan.pruningPredicates
 
+  @transient private var plannedMetrics = Seq.empty[(SQLMetric, Long)]
+
   private lazy val partitions: Array[FilePartition] = {
     val filePartitions = buildFilePartitions()
-    postDriverMetrics(filePartitions)
+    plannedMetrics = scanMetrics(filePartitions)
+    postDriverMetrics()
     filePartitions
   }
   private lazy val fileSizes: Map[String, Long] = buildFileSizes()
@@ -267,9 +273,7 @@ case class NativeIcebergTableScanExec(
       .map { case (location, files) => location -> files.head._2 }
   }
 
-  private def postDriverMetrics(filePartitions: Array[FilePartition]): Unit = {
-    val numPartitions = filePartitions.length
-    metrics("numPartitions").add(numPartitions)
+  private def scanMetrics(filePartitions: Array[FilePartition]): Seq[(SQLMetric, Long)] = {
     // Count planned snapshot files, while preserving changelog event/range counting.
     val numFiles =
       if (AuronIcebergSourceUtil.getClassOfSparkBatchQueryScan.isInstance(basedScan.scan)) {
@@ -277,12 +281,26 @@ case class NativeIcebergTableScanExec(
       } else {
         filePartitions.foldLeft(0L)(_ + _.files.length)
       }
-    metrics("numFiles").add(numFiles)
+    // Count each retained range before reader pruning, excluding the scheduling open cost.
+    val plannedBytes = scanTasks.foldLeft(0L)(_ + _.length)
+    Seq(
+      metrics("numPartitions") -> filePartitions.length.toLong,
+      metrics("numFiles") -> numFiles,
+      metrics("plannedScanRangeBytes") -> plannedBytes)
+  }
+
+  override def resetMetrics(): Unit = {
+    super.resetMetrics()
+    // Spark resets metrics between actions but can reuse the already planned scan RDD.
+    if (plannedMetrics.nonEmpty) {
+      postDriverMetrics()
+    }
+  }
+
+  private def postDriverMetrics(): Unit = {
+    plannedMetrics.foreach { case (metric, value) => metric.set(value) }
     val executionId = sparkContext.getLocalProperty(SQLExecution.EXECUTION_ID_KEY)
-    SQLMetrics.postDriverMetricUpdates(
-      sparkContext,
-      executionId,
-      Seq(metrics("numPartitions"), metrics("numFiles")))
+    SQLMetrics.postDriverMetricUpdates(sparkContext, executionId, plannedMetrics.map(_._1))
   }
 
   private def buildFilePartitions(): Array[FilePartition] = {
