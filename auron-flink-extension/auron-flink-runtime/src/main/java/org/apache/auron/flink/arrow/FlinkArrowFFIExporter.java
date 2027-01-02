@@ -62,6 +62,7 @@ public class FlinkArrowFFIExporter extends AuronArrowFFIExporter {
     private final RowType inputRowType;
     private final Schema arrowSchema;
     private final int batchRowsLimit;
+    private final boolean lastColumnIsRowKind;
 
     private VectorSchemaRoot currentRoot;
     private FlinkArrowWriter writer;
@@ -77,17 +78,36 @@ public class FlinkArrowFFIExporter extends AuronArrowFFIExporter {
      *     {@code true}; the operator decides whether to flush early on this signal
      */
     public FlinkArrowFFIExporter(BufferAllocator allocator, RowType inputRowType, int batchRowsLimit) {
+        this(allocator, inputRowType, batchRowsLimit, false);
+    }
+
+    /**
+     * Creates a new exporter whose last column can hold each row's change type instead of a row field.
+     *
+     * @param allocator the Arrow allocator used for the buffered {@link VectorSchemaRoot} and for
+     *     any FFI exports; the caller retains ownership and must outlive this exporter
+     * @param inputRowType the Flink row type whose schema this exporter exposes to native code,
+     *     including the change type column if there is one
+     * @param batchRowsLimit the soft row count after which {@link #isBatchFull()} returns
+     *     {@code true}
+     * @param lastColumnIsRowKind whether the last column, which must be a TINYINT, is written from
+     *     {@link RowData#getRowKind()}; offered rows then have one field less than {@code inputRowType}
+     */
+    public FlinkArrowFFIExporter(
+            BufferAllocator allocator, RowType inputRowType, int batchRowsLimit, boolean lastColumnIsRowKind) {
         this.allocator = allocator;
         this.inputRowType = inputRowType;
         this.arrowSchema = FlinkArrowUtils.toArrowSchema(inputRowType);
         this.batchRowsLimit = batchRowsLimit;
+        this.lastColumnIsRowKind = lastColumnIsRowKind;
         rotateRoot();
     }
 
     /**
      * Appends a single row to the current batch buffer.
      *
-     * @param row the row to write; must conform to the {@link RowType} passed to the constructor
+     * @param row the row to write; must conform to the {@link RowType} passed to the constructor,
+     *     without its last column if that one holds the change type
      */
     public void offer(RowData row) {
         writer.write(row);
@@ -186,7 +206,7 @@ public class FlinkArrowFFIExporter extends AuronArrowFFIExporter {
     public void reset() {
         if (currentRoot == null) {
             this.currentRoot = VectorSchemaRoot.create(arrowSchema, allocator);
-            this.writer = FlinkArrowWriter.create(currentRoot, inputRowType);
+            this.writer = FlinkArrowWriter.create(currentRoot, inputRowType, lastColumnIsRowKind);
         }
         this.rowCount = 0;
     }
@@ -200,7 +220,7 @@ public class FlinkArrowFFIExporter extends AuronArrowFFIExporter {
             currentRoot.close();
         }
         this.currentRoot = VectorSchemaRoot.create(arrowSchema, allocator);
-        this.writer = FlinkArrowWriter.create(currentRoot, inputRowType);
+        this.writer = FlinkArrowWriter.create(currentRoot, inputRowType, lastColumnIsRowKind);
         this.rowCount = 0;
     }
 }

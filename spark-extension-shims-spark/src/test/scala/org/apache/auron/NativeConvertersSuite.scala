@@ -34,7 +34,7 @@ class NativeConvertersSuite
   @sparkver("3.0 / 3.1 / 3.2 / 3.3 / 3.4 / 3.5")
   private def checkCollationAwareHashConversion(): Unit = {}
 
-  @sparkver("4.0 / 4.1 / 4.2")
+  @sparkver("4.0 / 4.1 / 4.2 / 4.3")
   private def checkCollationAwareHashConversion(): Unit = {
     import org.apache.spark.sql.catalyst.expressions.CollationAwareMurmur3Hash
     import org.apache.spark.sql.types.{ArrayType, MapType, StructField, StructType}
@@ -72,6 +72,43 @@ class NativeConvertersSuite
   test("collation-aware hash conversion preserves binary equality and fallback") {
     checkCollationAwareHashConversion()
   }
+
+  @sparkver("4.3")
+  private def testNanosecondTimestampFallback(): Unit = {
+    import org.apache.spark.sql.Row
+    import org.apache.spark.sql.execution.ProjectExec
+    import org.apache.spark.sql.types.{TimestampLTZNanosType, TimestampNTZNanosType}
+
+    test("nanosecond timestamps stay on Spark without losing precision") {
+      withSQLConf(
+        "spark.sql.timestampNanosTypes.enabled" -> "true",
+        SQLConf.SESSION_LOCAL_TIMEZONE.key -> "UTC") {
+        val timestamp = "2026-01-02 03:04:05.123456789"
+        for ((sqlType, dataType) <- Seq(
+            "TIMESTAMP_NTZ(9)" -> TimestampNTZNanosType(9),
+            "TIMESTAMP_LTZ(9)" -> TimestampLTZNanosType(9))) {
+          assert(!NativeConverters.isTypeSupported(dataType))
+          val query =
+            s"SELECT IF(id = 0, NULL, CAST('$timestamp' AS $sqlType)) AS ts FROM range(2)"
+          val df = checkSparkAnswer(query)
+          assert(df.schema("ts").dataType == dataType)
+          val plan = stripAQEPlan(df.queryExecution.executedPlan)
+          assert(
+            plan.exists {
+              case project: ProjectExec => project.output.exists(_.dataType == dataType)
+              case _ => false
+            },
+            plan.toString())
+          checkAnswer(df.selectExpr("CAST(ts AS STRING)"), Seq(Row(null), Row(timestamp)))
+        }
+      }
+    }
+  }
+
+  @sparkver("3.0 / 3.1 / 3.2 / 3.3 / 3.4 / 3.5 / 4.0 / 4.1 / 4.2")
+  private def testNanosecondTimestampFallback(): Unit = ()
+
+  testNanosecondTimestampFallback()
 
   private def dateTimeExpressions: Seq[Expression] = {
     val functions = Seq(

@@ -42,7 +42,7 @@ class BuildInfoInSparkUISuite
   @sparkver("3.0")
   private def buildLeft = org.apache.spark.sql.execution.joins.BuildLeft
 
-  @sparkver("3.1 / 3.2 / 3.3 / 3.4 / 3.5 / 4.0 / 4.1 / 4.2")
+  @sparkver("3.1 / 3.2 / 3.3 / 3.4 / 3.5 / 4.0 / 4.1 / 4.2 / 4.3")
   private def buildLeft = org.apache.spark.sql.catalyst.optimizer.BuildLeft
 
   override protected def sparkConf: SparkConf = {
