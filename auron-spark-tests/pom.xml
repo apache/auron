@@ -152,6 +152,12 @@
       </modules>
     </profile>
     <profile>
+      <id>spark-4.2</id>
+      <modules>
+        <module>spark42</module>
+      </modules>
+    </profile>
+    <profile>
       <id>spark-4.3</id>
       <modules>
         <module>spark43</module>
