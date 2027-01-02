@@ -41,6 +41,35 @@ class AuronCheckConvertShuffleExchangeSuite extends AuronQueryTest with BaseAuro
     }
   }
 
+  @sparkver("4.3")
+  private def testSpark43TaskCpus(): Unit = {
+    import org.apache.spark.SparkEnv
+
+    import org.apache.auron.jni.JniBridge
+
+    test("Spark 4.3 task CPUs are converted to whole native worker allocations") {
+      val conf = SparkEnv.get.conf
+      val key = "spark.task.cpus"
+      val original = conf.getOption(key)
+      try {
+        for ((cpus, expected) <- Seq("0.5" -> 1, "1" -> 1, "2" -> 2, "2.5" -> 2)) {
+          conf.set(key, cpus)
+          assert(JniBridge.intConf("TASK_CPUS") == expected)
+        }
+      } finally {
+        original match {
+          case Some(value) => conf.set(key, value)
+          case None => conf.remove(key)
+        }
+      }
+    }
+  }
+
+  @sparkver("3.0 / 3.1 / 3.2 / 3.3 / 3.4 / 3.5 / 4.0 / 4.1 / 4.2")
+  private def testSpark43TaskCpus(): Unit = ()
+
+  testSpark43TaskCpus()
+
   test("fails when non-Auron shuffle manager with set spark.auron.enable is true") {
     withSQLConf("spark.shuffle.manager" -> "org.apache.spark.shuffle.sort.SortShuffleManager") {
       val emptyExec =

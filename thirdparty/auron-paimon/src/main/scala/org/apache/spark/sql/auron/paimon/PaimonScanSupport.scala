@@ -30,7 +30,7 @@ import org.apache.paimon.table.source.{DataSplit, Split}
 import org.apache.paimon.types.RowType
 import org.apache.paimon.utils.RowDataToObjectArrayConverter
 import org.apache.spark.internal.Logging
-import org.apache.spark.sql.auron.NativeConverters
+import org.apache.spark.sql.auron.{NativeConverters, RuntimeFilteredPartitions}
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.trees.TreeNodeTag
 import org.apache.spark.sql.connector.read.InputPartition
@@ -81,7 +81,15 @@ object PaimonScanSupport extends Logging {
     }
   }
 
-  private def computePlan(exec: BatchScanExec): Option[PaimonScanPlan] = {
+  private def computePlan(exec: BatchScanExec): Option[PaimonScanPlan] =
+    computePlan(exec, inputPartitions(exec))
+
+  def runtimePlan(exec: BatchScanExec): Option[PaimonScanPlan] =
+    RuntimeFilteredPartitions.read(exec).flatMap(parts => computePlan(exec, Some(parts)))
+
+  private def computePlan(
+      exec: BatchScanExec,
+      planned: => Option[Seq[InputPartition]]): Option[PaimonScanPlan] = {
     val scan = exec.scan
     if (!isPaimonScan(scan)) {
       return None
@@ -139,7 +147,7 @@ object PaimonScanSupport extends Logging {
     val partitionSchema = StructType(partitionFields)
     val fileSchema = StructType(fileFields)
 
-    val partitions = inputPartitions(exec) match {
+    val partitions = planned match {
       case Some(p) => p
       case None =>
         logDebug("Skip native Paimon scan: failed to obtain input partitions.")

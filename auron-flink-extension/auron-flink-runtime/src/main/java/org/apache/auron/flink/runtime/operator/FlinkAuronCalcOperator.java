@@ -16,23 +16,30 @@
  */
 package org.apache.auron.flink.runtime.operator;
 
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.UUID;
 import java.util.function.Consumer;
 import org.apache.arrow.memory.BufferAllocator;
+import org.apache.arrow.vector.TinyIntVector;
 import org.apache.arrow.vector.VectorSchemaRoot;
 import org.apache.auron.flink.arrow.FlinkArrowFFIExporter;
 import org.apache.auron.flink.arrow.FlinkArrowReader;
 import org.apache.auron.flink.arrow.FlinkArrowUtils;
 import org.apache.auron.flink.configuration.FlinkAuronConfiguration;
 import org.apache.auron.flink.metric.FlinkMetricNode;
+import org.apache.auron.flink.utils.SchemaConverters;
 import org.apache.auron.jni.AuronAdaptor;
 import org.apache.auron.jni.AuronCallNativeWrapper;
 import org.apache.auron.jni.JniBridge;
 import org.apache.auron.metric.MetricNode;
 import org.apache.auron.protobuf.FFIReaderExecNode;
+import org.apache.auron.protobuf.Field;
+import org.apache.auron.protobuf.PhysicalColumn;
+import org.apache.auron.protobuf.PhysicalExprNode;
 import org.apache.auron.protobuf.PhysicalPlanNode;
+import org.apache.auron.protobuf.ProjectionExecNode;
 import org.apache.flink.annotation.VisibleForTesting;
 import org.apache.flink.streaming.api.operators.OneInputStreamOperator;
 import org.apache.flink.streaming.api.operators.StreamingRuntimeContext;
@@ -41,6 +48,8 @@ import org.apache.flink.streaming.runtime.streamrecord.StreamRecord;
 import org.apache.flink.table.data.RowData;
 import org.apache.flink.table.runtime.operators.TableStreamOperator;
 import org.apache.flink.table.types.logical.RowType;
+import org.apache.flink.table.types.logical.TinyIntType;
+import org.apache.flink.types.RowKind;
 
 /**
  * Flink {@link TableStreamOperator} that executes a pre-composed native Calc plan of shape
@@ -59,6 +68,11 @@ import org.apache.flink.table.types.logical.RowType;
  *   <li>Output bridge: {@link FlinkArrowReader} wraps each native output batch as Flink
  *       {@link RowData}; rows are forwarded via the inherited {@code output} collector.
  * </ul>
+ *
+ * <p>Change types: native output rows are inserts until the first input row with another {@link
+ * RowKind}. From then on a hidden TINYINT column carries the change type of each row through the
+ * native plan, as the last input column and the first output column. Insert-only input never pays for
+ * that column.
  *
  * <p>Resource ID convention: {@code FlinkAuronCalc-<flinkOpUniqueId>-<subtaskIndex>:<UUID>}. The
  * Flink operator unique ID and subtask index keep the key unique per subtask so native-side
@@ -97,6 +111,11 @@ public class FlinkAuronCalcOperator extends TableStreamOperator<RowData>
      */
     private static final int BATCH_ROW_LIMIT = 8192;
 
+    private static final String ROW_KIND_COLUMN = "__auron_row_kind";
+
+    private static final String UNEXPECTED_SHAPE = "FlinkAuronCalcOperator expects Project[Filter[FFIReader]] / "
+            + "Project[FFIReader] / Filter[FFIReader] / FFIReader shape; got: ";
+
     private final PhysicalPlanNode plan;
     private final RowType inputRowType;
     private final RowType outputRowType;
@@ -111,6 +130,9 @@ public class FlinkAuronCalcOperator extends TableStreamOperator<RowData>
     private transient NativeRuntime nativeRuntime;
     private transient PhysicalPlanNode runtimePlan;
     private transient StreamRecord<RowData> outputRecord;
+    private transient boolean carriesRowKinds;
+    // Output type of runtimePlan, including the change type column when there is one.
+    private transient RowType nativeOutputRowType;
     // Cached so reinitExporterAndRuntime() can reuse the value resolved once in open().
     private transient long nativeMemory;
     // Set in close() before the final drain so drainNative() skips its post-loop reinit.
@@ -161,6 +183,7 @@ public class FlinkAuronCalcOperator extends TableStreamOperator<RowData>
         JniBridge.putResource(resourceId, exporter);
 
         this.runtimePlan = injectFfiReaderLeaf(plan, resourceId);
+        this.nativeOutputRowType = outputRowType;
 
         this.nativeMemory =
                 AuronAdaptor.getInstance().getAuronConfiguration().getLong(FlinkAuronConfiguration.NATIVE_MEMORY_SIZE);
@@ -174,7 +197,11 @@ public class FlinkAuronCalcOperator extends TableStreamOperator<RowData>
 
     @Override
     public void processElement(StreamRecord<RowData> element) throws Exception {
-        exporter.offer(element.getValue());
+        RowData row = element.getValue();
+        if (!carriesRowKinds && row.getRowKind() != RowKind.INSERT) {
+            startCarryingRowKinds();
+        }
+        exporter.offer(row);
         if (exporter.isBatchFull()) {
             drainNative();
         }
@@ -281,14 +308,86 @@ public class FlinkAuronCalcOperator extends TableStreamOperator<RowData>
     }
 
     /**
+     * Switches the exporter and the native plan to the ones that carry the change type column. Rows
+     * buffered so far are all inserts and do not have the column, so they are drained first.
+     */
+    private void startCarryingRowKinds() {
+        drainNative();
+
+        RowType.RowField rowKindField = rowKindField();
+        PhysicalPlanNode rowKindPlan = addRowKindColumn(runtimePlan, rowKindField, inputRowType.getFieldCount());
+        List<RowType.RowField> nativeInputFields = new ArrayList<>(inputRowType.getFields());
+        nativeInputFields.add(rowKindField);
+        List<RowType.RowField> nativeOutputFields = new ArrayList<>(outputRowType.getFields());
+        nativeOutputFields.add(0, rowKindField);
+
+        exporter.close();
+        exporter = new FlinkArrowFFIExporter(childAllocator, new RowType(nativeInputFields), BATCH_ROW_LIMIT, true);
+        JniBridge.putResource(resourceId, exporter);
+        runtimePlan = rowKindPlan;
+        nativeOutputRowType = new RowType(nativeOutputFields);
+        carriesRowKinds = true;
+    }
+
+    /**
+     * Returns the hidden change type column. The native engine resolves columns by name, so the name is
+     * one that neither the input nor the output uses.
+     */
+    private RowType.RowField rowKindField() {
+        String name = ROW_KIND_COLUMN;
+        while (inputRowType.getFieldNames().contains(name)
+                || outputRowType.getFieldNames().contains(name)) {
+            name += "_";
+        }
+        return new RowType.RowField(name, new TinyIntType(false));
+    }
+
+    /** Adds the change type column to {@code plan}, as the last input and the first projection. */
+    private static PhysicalPlanNode addRowKindColumn(
+            PhysicalPlanNode plan, RowType.RowField rowKindField, int inputIndex) {
+        if (!plan.hasProjection()) {
+            throw new IllegalStateException("Only a native Calc plan with a projection at its root can emit rows "
+                    + "other than inserts; got: " + plan.getPhysicalPlanTypeCase());
+        }
+        Field column = SchemaConverters.convertField(rowKindField, false);
+        ProjectionExecNode projection = AuronPlanTreeRewriter.rewriteFfiReaderLeaf(
+                        plan,
+                        leaf -> {
+                            PhysicalPlanNode.Builder builder = leaf.toBuilder();
+                            builder.getFfiReaderBuilder().getSchemaBuilder().addColumns(column);
+                            return builder.build();
+                        },
+                        UNEXPECTED_SHAPE)
+                .getProjection();
+        return PhysicalPlanNode.newBuilder()
+                .setProjection(projection.toBuilder()
+                        .addExpr(
+                                0,
+                                PhysicalExprNode.newBuilder()
+                                        .setColumn(PhysicalColumn.newBuilder()
+                                                .setName(column.getName())
+                                                .setIndex(inputIndex)))
+                        .clearExprName()
+                        .addExprName(column.getName())
+                        .addAllExprName(projection.getExprNameList())
+                        .addDataType(0, column.getArrowType()))
+                .build();
+    }
+
+    /**
      * Wraps the Arrow batch as a Flink {@link FlinkArrowReader} and emits each row downstream
      * through the inherited {@code output} collector.
      */
     private void emitArrowBatch(VectorSchemaRoot root) {
-        FlinkArrowReader reader = FlinkArrowReader.create(root, outputRowType);
+        FlinkArrowReader reader = FlinkArrowReader.create(root, nativeOutputRowType, carriesRowKinds ? 1 : 0);
+        TinyIntVector rowKinds = carriesRowKinds ? (TinyIntVector) root.getVector(0) : null;
         int n = reader.getRowCount();
         for (int i = 0; i < n; i++) {
-            output.collect(outputRecord.replace(reader.read(i)));
+            RowData row = reader.read(i);
+            // Set on every row, because the reader reuses the row and a chained operator may have
+            // changed its kind.
+            row.setRowKind(rowKinds == null ? RowKind.INSERT : RowKind.fromByteValue(rowKinds.get(i)));
+            output.collect(outputRecord.replace(row));
         }
     }
 
@@ -314,8 +413,7 @@ public class FlinkAuronCalcOperator extends TableStreamOperator<RowData>
                                 .setExportIterProviderResourceId(resourceId)
                                 .build())
                         .build(),
-                "FlinkAuronCalcOperator expects Project[Filter[FFIReader]] / "
-                        + "Project[FFIReader] / Filter[FFIReader] / FFIReader shape; got: ");
+                UNEXPECTED_SHAPE);
     }
 
     /**

@@ -39,7 +39,7 @@ private[ui] class AuronAllExecutionsPage(parent: AuronSQLTab) extends WebUIPage(
       parent)
   }
 
-  @sparkver("4.0 / 4.1 / 4.2")
+  @sparkver("4.0 / 4.1 / 4.2 / 4.3")
   override def render(request: jakarta.servlet.http.HttpServletRequest): Seq[Node] = {
     UIUtils.headerSparkPage(
       request,

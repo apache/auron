@@ -194,7 +194,7 @@ private case class CountSharedEvaluation(child: Expression, counter: AtomicInteg
     counter.incrementAndGet()
     input
   }
-  @sparkver("3.2 / 3.3 / 3.4 / 3.5 / 4.0 / 4.1 / 4.2")
+  @sparkver("3.2 / 3.3 / 3.4 / 3.5 / 4.0 / 4.1 / 4.2 / 4.3")
   override protected def withNewChildInternal(newChild: Expression): Expression =
     copy(child = newChild)
 }

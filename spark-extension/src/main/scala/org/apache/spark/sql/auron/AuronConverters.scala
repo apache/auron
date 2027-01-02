@@ -39,6 +39,7 @@ import org.apache.spark.sql.catalyst.expressions.Alias
 import org.apache.spark.sql.catalyst.expressions.Ascending
 import org.apache.spark.sql.catalyst.expressions.Attribute
 import org.apache.spark.sql.catalyst.expressions.AttributeReference
+import org.apache.spark.sql.catalyst.expressions.DynamicPruningExpression
 import org.apache.spark.sql.catalyst.expressions.Expression
 import org.apache.spark.sql.catalyst.expressions.Literal
 import org.apache.spark.sql.catalyst.expressions.NamedExpression
@@ -211,7 +212,14 @@ object AuronConverters extends Logging {
         .foreach(newExec.setTagValue(requiredReservedOrderTag, _))
 
       if (!isNeverConvert(newExec)) {
-        newExec = convertSparkPlan(newExec)
+        val convertedExec = convertSparkPlan(newExec)
+        newExec = if (convertedExec.eq(newExec)) {
+          convertedExec
+        } else {
+          // A converted node is built from scratch, so Spark's logical link does not travel
+          // with it. AQE searches a query stage's subtree for a link and asserts it finds one.
+          Shims.get.setLogicalLink(convertedExec, exec)
+        }
       }
       if (exec.isInstanceOf[SortMergeJoinExec] &&
         newExec.isInstanceOf[NativeShuffledHashJoinBase]) {
@@ -249,6 +257,46 @@ object AuronConverters extends Logging {
       danglingConverted = newDanglingConverted :+ newExec
     }
     danglingConverted.head
+  }
+
+  private[auron] def reuseDynamicPruningBroadcasts(plan: SparkPlan): SparkPlan = {
+    val conf = SQLConf.get
+    if (conf.adaptiveExecutionEnabled || !conf.exchangeReuseEnabled ||
+      !conf.dynamicPartitionPruningEnabled) {
+      return plan
+    }
+
+    // Spark has already prepared the subquery's codegen stages. Ignore the stage
+    // wrappers when matching its broadcast to the main plan before codegen.
+    def sparkBroadcastKey(exchange: BroadcastExchangeExec): SparkPlan = {
+      exchange.transformUp {
+        case stage: WholeStageCodegenExec => stage.child
+        case adapter: InputAdapter => adapter.child
+      }.canonicalized
+    }
+
+    lazy val broadcasts = plan.collect { case exchange: NativeBroadcastExchangeBase =>
+      sparkBroadcastKey(BroadcastExchangeExec(exchange.broadcastMode, exchange.child))
+    }.toSet
+
+    plan.transformAllExpressions { case pruning @ DynamicPruningExpression(in: InSubqueryExec) =>
+      in.plan match {
+        case subquery: SubqueryBroadcastExec =>
+          subquery.child match {
+            case exchange: BroadcastExchangeExec
+                if broadcasts.contains(sparkBroadcastKey(exchange)) =>
+              // Preserve the prepared child so Spark's final reuse rule can match the
+              // two native exchanges after it prepares the main plan's codegen stages.
+              val native =
+                Shims.get.createNativeBroadcastExchangeExec(exchange.mode, exchange.child)
+              val replacement =
+                subquery.withNewChildren(Seq(native)).asInstanceOf[BaseSubqueryExec]
+              DynamicPruningExpression(in.withNewPlan(replacement))
+            case _ => pruning
+          }
+        case _ => pruning
+      }
+    }
   }
 
   def convertSparkPlan(exec: SparkPlan): SparkPlan = {

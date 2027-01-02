@@ -25,7 +25,9 @@ import java.util.Comparator;
 import java.util.List;
 import org.apache.auron.flink.table.AuronFlinkTableTestBase;
 import org.apache.auron.flink.table.planner.UnsupportedFlinkNodeRecorder;
+import org.apache.flink.table.planner.factories.TestValuesTableFactory;
 import org.apache.flink.types.Row;
+import org.apache.flink.types.RowKind;
 import org.apache.flink.util.CollectionUtil;
 import org.junit.jupiter.api.Test;
 
@@ -316,5 +318,70 @@ public class AuronFlinkCalcITCase extends AuronFlinkTableTestBase {
                 .collect());
         rows.sort(Comparator.comparing(o -> (String) o.getField(0)));
         assertThat(rows).isEqualTo(Arrays.asList(Row.of("Hi")));
+    }
+
+    /** A projection over an updating aggregate keeps the change type of every row. */
+    @Test
+    public void testProjectionKeepsRowKinds() {
+        assertThat(collectNativeChangelog(
+                        "select k + 1, c from (select a % 2 as k, count(*) as c from src group by a % 2)"))
+                .containsExactly(
+                        Row.ofKind(RowKind.INSERT, 2, 1L),
+                        Row.ofKind(RowKind.INSERT, 1, 1L),
+                        Row.ofKind(RowKind.UPDATE_BEFORE, 2, 1L),
+                        Row.ofKind(RowKind.UPDATE_AFTER, 2, 2L),
+                        Row.ofKind(RowKind.UPDATE_BEFORE, 1, 1L),
+                        Row.ofKind(RowKind.UPDATE_AFTER, 1, 2L));
+    }
+
+    /**
+     * A filter that drops some of the changes removes their change types with them, so the rows it
+     * keeps still carry their own.
+     */
+    @Test
+    public void testFilterKeepsRowKindsOfRemainingRows() {
+        assertThat(collectNativeChangelog("select k, c from (select a % 2 as k, count(*) as c from src group by a % 2)"
+                        + " where k + c > 1"))
+                .containsExactly(
+                        Row.ofKind(RowKind.INSERT, 1, 1L),
+                        Row.ofKind(RowKind.UPDATE_BEFORE, 1, 1L),
+                        Row.ofKind(RowKind.UPDATE_AFTER, 1, 2L),
+                        Row.ofKind(RowKind.UPDATE_AFTER, 0, 2L));
+    }
+
+    /**
+     * User columns may have the names Auron would give its hidden change type column. The input takes
+     * the first candidate name and the output the second, so both have to be avoided.
+     */
+    @Test
+    public void testRowKindsWithUserColumnsNamedLikeTheHiddenColumn() {
+        assertThat(collectNativeChangelog("select `__auron_row_kind` + 1 as `__auron_row_kind_` from"
+                        + " (select a % 2 as k, count(*) as `__auron_row_kind` from src group by a % 2)"))
+                .containsExactly(
+                        Row.ofKind(RowKind.INSERT, 2L),
+                        Row.ofKind(RowKind.INSERT, 2L),
+                        Row.ofKind(RowKind.UPDATE_BEFORE, 2L),
+                        Row.ofKind(RowKind.UPDATE_AFTER, 3L),
+                        Row.ofKind(RowKind.UPDATE_BEFORE, 2L),
+                        Row.ofKind(RowKind.UPDATE_AFTER, 3L));
+    }
+
+    /**
+     * Runs {@code query} over a table {@code src} with the rows {@code a = 1, 2, 3, 4} and returns the
+     * changelog in emission order, after checking that no Calc fell back to Flink. A single subtask
+     * makes that order deterministic.
+     */
+    private List<Row> collectNativeChangelog(String query) {
+        environment.setParallelism(1);
+        String dataId = TestValuesTableFactory.registerData(Arrays.asList(row(1), row(2), row(3), row(4)));
+        tableEnvironment.executeSql(
+                "create table src (a int) with ('connector' = 'values', 'data-id' = '" + dataId + "')");
+        UnsupportedFlinkNodeRecorder.resetForTest();
+        List<Row> rows =
+                CollectionUtil.iteratorToList(tableEnvironment.executeSql(query).collect());
+        assertThat(UnsupportedFlinkNodeRecorder.peekEmitCount())
+                .as("a non-zero fallback count means a Calc did not run natively")
+                .isZero();
+        return rows;
     }
 }

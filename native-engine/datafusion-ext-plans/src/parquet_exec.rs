@@ -450,7 +450,6 @@ impl AsyncFileReader for ParquetFileReaderRef {
         ranges: Vec<Range<u64>>,
     ) -> BoxFuture<'_, datafusion::parquet::errors::Result<Vec<Bytes>>> {
         let max_over_read_size = conf::PARQUET_MAX_OVER_READ_SIZE.value().unwrap_or(16384) as usize;
-        let num_ranges = ranges.len();
         let (sorted_range_indices, sorted_ranges): (Vec<usize>, Vec<Range<u64>>) = ranges
             .into_iter()
             .enumerate()
@@ -498,31 +497,12 @@ impl AsyncFileReader for ParquetFileReaderRef {
             .map_err(|e| ParquetError::External(Box::new(e)))?;
 
             let merged_bytes = &*merged_bytes.lock();
-            let mut sorted_range_bytes = Vec::with_capacity(num_ranges);
-            let mut m = 0;
-            for range in sorted_ranges {
-                if range.is_empty() {
-                    sorted_range_bytes.push(Bytes::new());
-                    continue;
-                }
-                while merged_ranges[m].end <= range.start {
-                    m += 1;
-                }
-                let len = range.end - range.start;
-                if len < merged_ranges[m].end - merged_ranges[m].start {
-                    let offset = range.start - merged_ranges[m].start;
-                    sorted_range_bytes
-                        .push(merged_bytes[m].slice(offset as usize..(offset + len) as usize));
-                } else {
-                    sorted_range_bytes.push(merged_bytes[m].clone());
-                }
-            }
-
-            let mut range_bytes = Vec::with_capacity(num_ranges);
-            for i in 0..num_ranges {
-                range_bytes.push(sorted_range_bytes[sorted_range_indices[i]].clone());
-            }
-            Ok(range_bytes)
+            Ok(slice_merged_bytes(
+                sorted_range_indices,
+                sorted_ranges,
+                &merged_ranges,
+                merged_bytes,
+            ))
         }
         .boxed()
     }
@@ -625,6 +605,34 @@ impl AsyncFileReader for ParquetFileReaderRef {
     }
 }
 
+/// Slices each sorted range out of the merged reads, returning the results in
+/// request order.
+fn slice_merged_bytes(
+    sorted_range_indices: Vec<usize>,
+    sorted_ranges: Vec<Range<u64>>,
+    merged_ranges: &[Range<u64>],
+    merged_bytes: &[Bytes],
+) -> Vec<Bytes> {
+    let mut range_bytes = vec![Bytes::new(); sorted_ranges.len()];
+    let mut m = 0;
+    for (idx, range) in sorted_range_indices.into_iter().zip(sorted_ranges) {
+        if range.is_empty() {
+            continue;
+        }
+        while merged_ranges[m].end <= range.start {
+            m += 1;
+        }
+        let len = range.end - range.start;
+        if len < merged_ranges[m].end - merged_ranges[m].start {
+            let offset = range.start - merged_ranges[m].start;
+            range_bytes[idx] = merged_bytes[m].slice(offset as usize..(offset + len) as usize);
+        } else {
+            range_bytes[idx] = merged_bytes[m].clone();
+        }
+    }
+    range_bytes
+}
+
 #[allow(dead_code)]
 fn expr_contains_decimal_type(expr: &PhysicalExprRef, schema: &SchemaRef) -> Result<bool> {
     if matches!(expr.data_type(schema)?, DataType::Decimal128(..)) {
@@ -636,4 +644,24 @@ fn expr_contains_decimal_type(expr: &PhysicalExprRef, schema: &SchemaRef) -> Res
         }
     }
     Ok(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_slice_merged_bytes_in_request_order() {
+        let file = Bytes::from((0..100).collect::<Vec<u8>>());
+        let requests = [20..25, 60..70, 12..12, 0..10];
+
+        let range_bytes = slice_merged_bytes(
+            vec![3, 2, 0, 1],
+            vec![0..10, 12..12, 20..25, 60..70],
+            &[0..25, 60..70],
+            &[file.slice(0..25), file.slice(60..70)],
+        );
+
+        assert_eq!(range_bytes, requests.map(|range| file.slice(range)));
+    }
 }
